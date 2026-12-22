@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["spikes", "tools", "vendor", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Token code works on index ranges; iterator chains would hide that.
+[workspace.lints.clippy]
+needless_range_loop = "allow"

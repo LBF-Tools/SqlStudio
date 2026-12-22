@@ -1,0 +1,323 @@
+# SqlStudio: implementation plan
+
+Written for Claude to follow across sessions. Scope and budgets are in [PRODUCT.md](PRODUCT.md). Evidence is in `reports/` and `research_notes/`.
+
+**Status: milestone 0 in progress. Measurements are in [M0_RESULTS.md](M0_RESULTS.md). `crates/tsql` is the first product code.**
+
+---
+
+## 1. Decisions
+
+| Topic | Decision | Why | Fallback |
+|---|---|---|---|
+| Language | Rust, one process, no .NET shipped | Fastest measured option that still has ready-made parts | Avalonia with Native AOT |
+| UI | GPUI 0.3 + gpui-kit 1.1, versions pinned exactly | 299 ms launch and 66 MB private here, about half of WPF; includes editor, tree, docking, menus | `gpui-fast` build flag, then the language fallback |
+| Results grid | Our own, painted as **one** GPUI element | GPUI slows down badly with thousands of live elements, and the kit's table has no range selection | none; this is needed in any stack |
+| SQL driver | Microsoft `mssql-tds` `=0.5.0` behind our own trait | Only Rust driver found with per-statement results, continue-after-error, Windows sign-in, LocalDB and TDS 8 | ODBC Driver 18 |
+| T-SQL language | Our own lexer, statement splitter and scope builder | Existing Rust parsers fail on broken or procedural T-SQL | add `tree-sitter-mssql` for outline only |
+| Metadata and scripting | Direct catalog queries | SMO is .NET only | optional `SqlPackage` download for DACPAC |
+| Plan viewer | Port layout and rules from Microsoft's and Performance Studio's MIT code | Small, well-understood problem | none needed |
+| Updates and installer | Velopack, per user, no admin rights | Delta updates | Inno Setup |
+| Toolchain | GNU works today; move to MSVC if Build Tools get installed | GPUI only documents MSVC | stay on GNU |
+
+### Not proven yet
+
+Everything below rests on reading code and documentation, not on running it. Milestone 0 exists to settle these.
+
+1. `mssql-tds` against a real server: correctness, speed, cancellation. It compiles here, but nothing has called it yet. Two similar Rust apps (Locus and another "SqlStudio") reach SQL Server through a Go or .NET helper instead of a Rust driver, which is a warning sign.
+2. When `PRINT` and `RAISERROR ... WITH NOWAIT` messages arrive. The driver has no live callback.
+3. Scrolling a huge grid smoothly in GPUI.
+4. Typing latency in the gpui-kit editor with a large script.
+5. A scope builder that stays useful on broken SQL.
+
+### Licence rules
+
+- Safe to port from with attribution: SQL Tools Service, SMO, vscode-mssql, Performance Studio (all MIT), DBeaver (Apache-2.0).
+- **Never copy from:** OpenDBDiff (GPL-2.0), sp_WhoIsActive (GPL-3.0), PoorMansTSqlFormatter (AGPL), `stescobedo92/SqlStudio` (no licence found).
+- Don't ship `Microsoft.SqlServer.Types`; its terms forbid redistribution.
+- `cargo deny` checks licences and advisories from milestone 0.
+
+---
+
+## 2. Architecture
+
+```
+app            GPUI shell, editor host, grid, tree, plan view, dialogs
+ ├─ session    one actor per query tab: run, cancel, messages, history
+ │   ├─ tds        driver trait + mssql-tds adapter, connection strings
+ │   └─ results    column pages, spill file, formatting, copy, export
+ ├─ meta       catalog cache, object tree model, search, scripting
+ ├─ plan       showplan parser, layout, analysis rules
+ └─ tsql       lexer, batches, statements, scope, completion, formatter
+xtask          check, bench, seed, package
+```
+
+Rules:
+
+- Only `app` may depend on GPUI. Everything else is testable without a window, and survives a UI change.
+- `tsql` and `plan` do no I/O at all.
+- Only `tds` may name a driver type.
+- Crate names carry no product name.
+
+### Threads and data flow
+
+```
+UI thread ──commands──▶ session actor ──▶ driver task ──▶ SQL Server
+    ▲                                         │
+    └── snapshot + revision ◀── result store ◀┘   (bounded channel)
+```
+
+- GPUI owns the UI thread. A small tokio runtime runs everything else.
+- Each query tab is an actor that owns one non-pooled connection. A tab that fails cannot affect another. Tabs never reconnect silently, because temp tables and transactions would vanish.
+- Object Explorer and completion share a separate metadata connection per server and database, with a short lock timeout.
+- The UI reads immutable snapshots and repaints at most once per frame, however fast rows arrive.
+- When the result store is full, the reader stops and TCP slows the server down. The tab then shows "paused", because the server may be holding locks.
+
+### Result store
+
+- Pages of about 4,096 rows, stored by column: plain arrays for fixed-width types, offsets plus one byte buffer for text and binary, a bitmap for NULLs.
+- The driver decodes straight into pages through its `RowWriter`. Text is formatted only for visible cells.
+- Each tab has a memory budget (start at 256 MB). Older pages move to a temp file that Windows deletes on close.
+- Long values keep their first 64 KB in the page and the rest in the temp file, up to a configurable limit. A cut value is always marked, with its true length.
+- No row cap. Rows are streamed and virtualised.
+
+Type rules that must not be wrong: `decimal(38)` as a 128-bit integer plus scale; `money` as a scaled integer, never a float; `datetime` rounded to .000/.003/.007; `datetimeoffset` never converted to local time; `FOR XML` and `FOR JSON` fragments joined; `hierarchyid` and spatial shown as hex until a decoder exists.
+
+### Grid
+
+- One element paints backgrounds, lines and text for visible cells only.
+- Scroll position is a row number plus an offset. Total pixel height is never used, because 32-bit floats lose whole-pixel accuracy at roughly 760,000 rows.
+- Column positions are prefix sums, found by binary search.
+- Selection is a list of ranges, so selecting everything costs nothing.
+- Frozen header and row numbers, keyboard navigation, resize, auto-fit from visible rows.
+
+### T-SQL engine
+
+1. **Lexer:** incremental by line; handles nested comments, `[x]]y]`, `N'..'`, `#temp`, `@var`, `GO`. Drives colouring.
+2. **Batches and statements:** split on `GO` first, then on statement keywords outside parentheses. An error in one statement never affects another.
+3. **Scope builder:** for the statement at the caret, reads both directions and records sources, aliases, CTEs, derived tables and temp tables.
+4. **Ranking:** fits the context, then in scope, then linked by foreign key, then recently used, then match quality.
+5. **Never touches the network.** It shows what is cached and updates in place.
+
+The formatter changes only whitespace and keyword case. It compares tokens before and after, and refuses to change the text if they differ.
+
+### Metadata cache
+
+- Names load when a database is opened. Columns, keys and parameters follow in the background. Procedure text loads on demand.
+- The cache is saved to disk, so completion works immediately on the next launch.
+- Refresh uses `modify_date` plus an ID comparison, since `modify_date` does not reveal drops. It also runs after DDL executed from the app.
+- Missing permissions are normal. Show what is visible and say that some objects may be hidden.
+- Features are gated on version, then on whether the catalog column exists. Older servers must never see a query that uses a newer column.
+
+### Files and secrets
+
+- Data folder: `%LocalAppData%\<app id>`, where the app ID is a neutral constant, not "SqlStudio".
+- Connections and settings are readable JSON without secrets.
+- Passwords go in Windows Credential Manager.
+- Passwords and connection strings never reach logs, history or crash reports.
+
+---
+
+## 3. Working rules
+
+1. Work on the first unchecked item. Finish a milestone's exit criteria before starting the next.
+2. Write the test with the code. A bug fix starts with a failing test.
+3. Run `cargo xtask check` before calling anything done: format, clippy with warnings as errors, unit tests, `cargo deny`.
+4. Run `cargo xtask bench` after touching launch, grid, editor, driver or completion. Record the result in `docs/bench.csv`.
+5. A broken budget is fixed or raised with the user. It is never quietly relaxed.
+6. Check every server feature against a real SQL Server, not only a mock.
+7. Tick items here as they finish, and add surprises to the decision log.
+8. Upgrade GPUI, gpui-kit or `mssql-tds` only as its own change, with a full bench run.
+9. Ask before installing anything system-wide, committing or pushing.
+
+Tests by type:
+
+| What | How |
+|---|---|
+| `tsql` | Caret-marker cases (`SELECT o.| FROM dbo.Orders o`), each repeated with broken SQL above and below; fuzzing; comparison with ScriptDom in a development-only .NET tool |
+| `tds`, `session` | LocalDB; TCP, certificates and Strict encryption need Express or Developer edition |
+| `results` | Round-trip of every type at its limits; memory limits with generated data |
+| `meta` scripting | Script, create in an empty database, script again, compare; also compare with SMO in the development-only tool |
+| `plan` | Saved `.sqlplan` files, including unknown elements |
+| `app` | GPUI headless tests for behaviour; scripted real-window runs for timing |
+
+---
+
+## 4. Milestones
+
+### M0: prove the risky parts
+
+Goal: find out now if a main decision is wrong. The spike code is throwaway.
+
+**Setup**
+- [x] `git init`, workspace, toolchain pin, `xtask setup` and `xtask check`
+- [ ] `cargo deny`
+- [x] Turn `spikes/fxc-shim` into a build tool so GPUI builds from a clean checkout
+- [x] Install LocalDB 2025 CU3 or later (**needs user approval and admin rights**; the original 2025 build crashes on vector and regex)
+- [ ] `xtask seed`: a 50,000-object database, a table with every data type, and a 5-million-row table
+- [ ] `xtask bench`: interleaved launches, median and p99, memory, results appended to CSV
+- [x] Find out what fills the 34.5 MB GPUI exe: the bundled SQL grammar was 13 MB of it. Without it, 21.2 MB
+
+**Spike A: driver**
+- [x] Connect to LocalDB with Windows sign-in
+- [x] `SELECT 1; RAISERROR('e',16,1); SELECT 2` gives both results, in order, with the right line number
+- [x] Measure when a `NOWAIT` message arrives from inside a procedure with `NOCOUNT ON`
+- [x] Cancel a long scan and a `WAITFOR`, then reuse the connection
+- [x] Read 5 million mixed rows; compare time and memory with SqlClient 8
+- [x] Read one 500 MB value. Works, but needs chunked reads to avoid holding it twice
+- [x] Read every type in the type table correctly (one row, checked by eye; full round-trip tests come with `results` in M1)
+- [ ] Repeat these checks on the user's older server version, including encryption
+
+**Spike B: grid**
+- [x] 1M x 200 generated cells painted as one element, with range selection
+- [x] Measure scroll p99, and typing latency in a 50,000-line script
+- [ ] Try it over Remote Desktop, at 150% scaling and across two monitors
+
+**Spike C: completion**
+- [x] Lexer and splitter match ScriptDom on the research scripts. About 5.6 ms per MB, slightly over the 5 ms goal
+- [x] Scope builder passes 40 caret cases, including `SELECT o.| FROM dbo.Orders o` with broken SQL around it
+
+**Go or no-go**
+
+| Result | Then |
+|---|---|
+| Live messages need only a small driver patch | Carry a patched copy and request the feature upstream |
+| Live messages can't be patched in | ODBC won't help, it has the same limit. Test SqlClient's behaviour, then choose with the user between late messages and a small .NET helper process |
+| Cancelling loses connections, or types are wrong and can't be patched | Switch the adapter to ODBC Driver 18 and repeat spike A |
+| Grid misses 7 ms p99 | Profile, then try `gpui-fast`; if both fail, stop and review the UI choice with the user |
+| Rust driver is no faster than SqlClient | Continue; launch time and memory still justify Rust |
+| Scope builder is unreliable | Test `tree-sitter-mssql` as a second source |
+
+**Exit:** all three spikes measured, decisions in section 1 confirmed or changed, results shown to the user.
+
+### M1: connect, run, see results
+
+- [ ] Crates and dependency rules from section 2, checked by `xtask check`
+- [ ] App shell: window, docking, tabs, status bar, dark and light themes, command palette
+- [ ] Connection dialog: server, sign-in, database, encryption, certificate prompt; saved connections; Credential Manager. Encryption is always set explicitly, because the driver defaults to Strict and older servers reject it
+- [ ] Connection string parser with ADO.NET keywords
+- [ ] Session actor: connect, run, stream, cancel, close
+- [ ] Result store with paging, memory budget and spill file
+- [ ] Grid: scroll, select, copy, resize
+- [ ] Editor with our lexer's colouring; F5 on selection or all; `GO` and `GO n`
+- [ ] Messages with correct line numbers, including when only a selection was run
+
+**Exit:** connect to LocalDB, run a multi-batch script with errors, scroll 5 million rows, cancel midway. Launch, memory and grid budgets pass.
+
+### M2: comfortable all day
+
+- [ ] SSMS keymap from PRODUCT.md, user-configurable
+- [ ] SSMS session defaults, plus the "run like my application" toggle
+- [ ] Database switcher that follows `USE`
+- [ ] Open-transaction indicator, and a check with `@@TRANCOUNT` before closing a tab
+- [ ] Run current statement; parse only; query shortcuts such as Alt+F1
+- [ ] Open, save, encoding detection, recent files
+- [ ] Tabs and unsaved text restored after a crash
+- [ ] Query history: searchable, size-limited, can be turned off per connection
+- [ ] Results: sort, filter, find, selection totals, all copy formats, CSV, JSON and streamed Excel export, value viewer, results to text
+- [ ] UPDATE or DELETE without WHERE warning; production marking per connection
+- [ ] Snippets, comment and case commands
+
+**Exit:** the user does a normal day's querying in it and lists what sent them back to SSMS. That list is triaged before M3.
+
+### M3: Object Explorer and scripting
+
+- [ ] Metadata cache with disk snapshot and incremental refresh
+- [ ] Virtualised tree with lazy loading, filters, and a clear state for missing permissions
+- [ ] Instant search across every cached name
+- [ ] Select top N, script as SELECT, INSERT, UPDATE and EXEC, drag names into the editor
+- [ ] Script procedures, views, functions and triggers from their stored text, fixing the old name left behind by `sp_rename`
+- [ ] Table scripting: types, identity, computed columns, defaults, checks, keys, indexes, foreign keys, compression, partitions
+- [ ] `-- not scripted: <feature>` whenever something unsupported is present
+- [ ] Generate scripts for many objects in dependency order, with optional data
+
+**Exit:** the 50,000-object database opens without a UI pause. Every seeded table passes the round-trip test.
+
+### M4: completion and formatting
+
+- [ ] Completion through gpui-kit's `CompletionProvider`, with the ranking from section 2
+- [ ] Whole `JOIN` clauses from foreign keys; `*` and INSERT column-list expansion
+- [ ] Temp tables, table variables, CTEs, procedure parameters, cross-database names
+- [ ] Columns offered before FROM is written
+- [ ] Never replace text that already matches an alias in scope
+- [ ] Parameter help, hover details, go to definition
+- [ ] Formatter with the token check
+- [ ] Test syntax checking with `SET PARSEONLY` on a second connection; keep it only if it is fast
+
+**Exit:** 300 caret cases pass. Completion meets its budget with 50,000 objects. The formatter changes no tokens in any test script.
+
+### M5: execution plans
+
+- [ ] Capture estimated and actual plans, and always switch the plan mode off again, including after cancel or error. If that fails, close the session
+- [ ] Streaming plan parser that tolerates unknown elements
+- [ ] Layout and drawing with zoom, pan and visible-only painting
+- [ ] Node card: self time, share of query, actual versus estimated rows, warnings
+- [ ] Slowest five operators, list of warnings, missing-index script
+- [ ] Properties panel; open and save `.sqlplan`
+- [ ] Port the analysis rules worth having, with attribution
+
+**Exit:** all saved plans render. A 1,000-operator plan pans within the frame budget.
+
+### M6: data editing
+
+- [ ] Row identity: primary key, then a unique index without NULLs, otherwise read-only
+- [ ] Pending inserts, updates and deletes shown in colour; nothing sent until applied
+- [ ] SQL preview; apply in one transaction; exactly one row per statement or everything rolls back
+- [ ] Conflict detection with `rowversion`, otherwise original values
+- [ ] Identity, computed, generated and default columns; triggers; a separate set-NULL command
+- [ ] A row filter instead of a fixed top 200
+
+**Exit:** tests cover conflicts, triggers, composite keys and every editable type. No path writes without a preview.
+
+### M7: release 1.0
+
+- [ ] Final name, icon and app ID (**user decision**)
+- [ ] Import connections from `.regsrvr`, Azure Data Studio and VS Code, without passwords
+- [ ] Velopack installer and updates; code signing (**user decision**, needs a certificate; unsigned installers trigger SmartScreen)
+- [ ] Local crash reports with secrets removed; nothing is sent without consent
+- [ ] Accessibility pass with Narrator and keyboard only; high contrast
+- [ ] Soak test: 50 tabs, sleep and resume, network loss, server restart
+- [ ] Third-party notices, user guide, and a measured comparison with a current SSMS 22 on the same machine
+
+**Exit:** every budget in PRODUCT.md passes on a clean Windows install. No known data-loss bug.
+
+After 1.0, follow the list in PRODUCT.md.
+
+---
+
+## 5. Risks
+
+| Risk | Early sign | Response |
+|---|---|---|
+| `mssql-tds` changes often (five versions in 11 weeks) and takes no outside contributions | Upgrades break the adapter | Exact pin, one adapter crate, carry patches, ODBC fallback |
+| Messages arrive only when a call returns | Spike A | Small patched copy of the driver |
+| GPUI is pre-1.0 with open Windows bugs | Paint, focus or monitor issues | Exact pins; UI kept out of all other crates |
+| No GPU, or Remote Desktop | Spike B | Test early; tell the user the limits if it can't be fixed |
+| T-SQL edge cases never end | Caret cases keep failing | Every reported failure becomes a test case |
+| Table scripting is large (SMO's file alone is 5,176 lines) | Round-trip failures | Cover common tables first; name what is unsupported |
+| GNU builds are undocumented for GPUI | Odd link or crash issues | Install MSVC Build Tools |
+| Scope creep toward a full SSMS | 1.0 list grows | PRODUCT.md changes only with the user |
+
+## 6. Decisions needed from the user
+
+| Decision | Needed by | Recommendation |
+|---|---|---|
+| Install SQL Server LocalDB, or provide a test server | M0 | LocalDB 2025 CU3 or later |
+| Install MSVC Build Tools | Optional, before M7 | Yes, before the first release |
+| Which older SQL Server versions to support | M0 | Test the oldest one early; it decides protocol and encryption settings |
+| Public name | M7 | Decide early, it affects the app ID |
+| Open source or commercial, and which licence | Before publishing any code | none yet |
+| Code signing certificate | M7 | Needed for a smooth install |
+
+## 7. Decision log
+
+| Date | Decision |
+|---|---|
+| 2026-12-22 | User: local and older servers only for now; Azure and Entra are out of scope. The 1.0 feature list is approved as written |
+| 2026-12-22 | Driver confirmed on LocalDB 2025, with a small local patch for live messages. ODBC fallback not needed so far |
+| 2026-12-22 | gpui-kit's `tree-sitter-sql` feature stays off; colouring comes from `crates/tsql` |
+| 2026-12-22 | Grid text uses a glyph cache for ASCII and full shaping for the rest |
+| 2026-12-22 | User approved installing LocalDB 2025. Using KB5133577 (CU11 plus security fix, 17.0.5075.4) |
+| 2026-12-22 | Rust + GPUI chosen over .NET after local measurement; the user asked for performance to decide the stack |
+| 2026-12-22 | GPUI and `mssql-tds` confirmed to build with the GNU toolchain, so Visual Studio is optional |
+| 2026-12-22 | "SqlStudio" kept as a codename only, because the name is already in use |

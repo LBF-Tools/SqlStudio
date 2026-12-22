@@ -1,0 +1,111 @@
+# SqlStudio: product scope
+
+*SqlStudio is a codename. At least four live products are already called "SQL Studio", so the public name must change before release. The name lives in one constant and never appears in crate names, settings paths or file formats.*
+
+## What it is
+
+A native Windows client for Microsoft SQL Server, built for application developers. It opens in well under a second, installs without admin rights, and behaves like SSMS where habits matter.
+
+It replaces SSMS for a developer's normal day. It does not try to replace it for server administration.
+
+## Why it can be small
+
+About 14% of SSMS's core install (259 MB of roughly 1.8 GB) is SQL Server code. The rest is the Visual Studio shell, Roslyn, .NET runtimes, Git tooling and debuggers. Dropping that platform removes most of the size without removing developer features.
+
+## Principles
+
+1. **Speed is a feature with a budget.** Every budget below is measured by a script. A change that breaks one is a bug.
+2. **The UI thread never waits.** No network, disk or parsing work happens on it.
+3. **SSMS habits work on day one.** Same shortcuts, same F5 behaviour, same `GO` handling, same session defaults.
+4. **Never lie about data.** Truncated, partial, stale or unsupported things are labelled as such.
+5. **Nothing destructive happens silently.** Edits are previewed, unsafe statements are questioned, open transactions are visible.
+6. **SQL Server only.** Supporting many databases is how competing tools end up shallow.
+
+## Performance budgets
+
+These are targets, not results. "Today" is the GPUI spike on the development machine: an editor and a tree, with no driver, grid or connection.
+
+| Budget | Target | Today |
+|---|---|---|
+| Launch to first usable frame (warm, median) | 250 ms or less | 299 ms |
+| Private memory, one connection, idle | 100 MB or less | 66 MB |
+| Installer download | 20 MB or less | not built (exe is 34.5 MB) |
+| Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | not measured |
+| Key press to painted character, p99 | 16 ms or less | not measured |
+| Completion popup with 50,000 objects cached | 16 ms or less | not measured |
+| First rows on screen after they reach the client | 50 ms or less | not measured |
+| Cancel click to cancelled query, local server | 250 ms or less | not measured |
+| Longest UI-thread task in normal use | 8 ms or less | not measured |
+
+## Scope
+
+No usage survey of SSMS features was found. This tiering is a judgement based on what Microsoft put in its developer-focused VS Code extension and on what SSMS add-ins have sold for years. Revisit it once real people use the app.
+
+### 1.0: the daily driver
+
+| Area | Included |
+|---|---|
+| **Connect** | Saved and recent connections, groups and colours; Windows and SQL sign-in; encryption modes and certificate prompt; LocalDB and named instances; paste a connection string |
+| **Object Explorer** | Databases, tables, columns, keys, indexes, constraints, triggers, views, procedures, functions, types, sequences, synonyms; filter; instant search across all names |
+| **Editor** | Tabs, multi-cursor, block selection, folding, find and replace, comment/uncomment, snippets, formatter, line numbers; open and save `.sql`; tabs and unsaved text restored after a restart or crash |
+| **Completion** | Tables, columns, aliases, CTEs, temp tables, procedures and parameters; `JOIN` suggestions from foreign keys; `*` expansion; keeps working when other SQL in the file is broken |
+| **Run** | F5 for selection or all; run current statement (separate shortcut); `GO` and `GO n`; cancel; parse only; database switcher; visible open transactions; "run like my application" toggle (`ARITHABORT OFF`) |
+| **Results** | Several grids per run; range selection; Messages with correct line numbers; results to text; sort, filter and find on fetched rows; totals for the selection; copy as text, CSV, JSON, Markdown, `INSERT` or `IN` list; export to CSV, JSON and Excel; JSON, XML and long-text viewer |
+| **Plans** | Estimated and actual plans; time per operator; estimated versus actual rows; warnings; missing indexes; open and save `.sqlplan` |
+| **Data editing** | Edit rows in the grid, preview the exact SQL, apply in one transaction, detect conflicts |
+| **Scripting** | Script as CREATE, ALTER, DROP, SELECT, INSERT, UPDATE, EXEC; generate scripts for many objects, with data if wanted |
+| **Safety** | Warning for UPDATE or DELETE without WHERE; production marking per connection; query history |
+| **App** | Dark and light themes, SSMS keymap, per-user install, updates |
+
+### After 1.0, in rough order
+
+1. Activity view: sessions, blocking, kill
+2. Backup and restore dialogs
+3. Table designer
+4. Live query statistics, plan comparison, Query Store top queries
+5. Flat-file import
+6. SQLCMD mode, multi-server queries, client statistics
+7. SQL Agent: view jobs, start a job, read its history
+8. Live trace through Extended Events
+9. Read-only relationship diagram
+10. Compare two result sets; follow foreign keys from the grid
+11. Schema compare and DACPAC/BACPAC, through an optional download of Microsoft's `SqlPackage`
+12. Users, roles and permissions editing
+
+### Not planned
+
+SSAS, SSIS and SSRS; replication; Always On wizards; Maintenance Plans; Database Mail; Policy Management; Tuning Advisor; classic Profiler; project system; built-in Git, terminal or web browser. A T-SQL debugger is also out: SSMS dropped its own in version 18.
+
+## Supported servers
+
+| Server | Level |
+|---|---|
+| SQL Server 2025, including Express and LocalDB | Tested on every change |
+| Older versions the user runs (exact versions to be confirmed) | Tested before each milestone closes |
+| Azure SQL, Managed Instance, Fabric, and Entra sign-in | Out of scope for now (user decision, 2026-12-22) |
+
+## SSMS behaviour to keep
+
+| Shortcut | Action |
+|---|---|
+| F5, Ctrl+E, Alt+X | Run selection, or everything if nothing is selected |
+| Ctrl+F5 | Parse only |
+| Alt+Break | Cancel |
+| Ctrl+N | New query on the current connection |
+| Ctrl+R / F6 | Show or hide results / switch between editor and results |
+| Ctrl+L / Ctrl+M | Estimated plan / toggle actual plan |
+| Ctrl+D, Ctrl+T, Ctrl+Shift+F | Results to grid, text, file |
+| Alt+F1 | `sp_help` for the selected name |
+| Ctrl+1, Ctrl+2 | `sp_who`, `sp_lock`; user-configurable |
+| Ctrl+U | Jump to the database switcher |
+| Ctrl+K,Ctrl+C / Ctrl+K,Ctrl+U | Comment / uncomment |
+| Ctrl+Shift+U / Ctrl+Shift+L | Upper case / lower case |
+| Ctrl+Shift+R | Refresh the completion cache |
+| Ctrl+Shift+C | Copy with headers |
+| Ctrl+J | Open completion |
+| F8 | Object Explorer |
+| Shift+Alt+arrows | Block selection |
+
+Session defaults to keep: `ARITHABORT ON`, no execution timeout, one dedicated connection per tab, results to grid.
+
+Defaults to change on purpose: line numbers on, tab restore on, short tab titles, open transactions shown while they are open instead of only on close.

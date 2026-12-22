@@ -1,0 +1,9 @@
+[package]
+name = "tsql"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Tolerant T-SQL lexing, splitting and completion context. No I/O, no dependencies."
+
+[lints]
+workspace = true
