@@ -2,7 +2,7 @@
 
 Written for Claude to follow across sessions. Scope and budgets are in [PRODUCT.md](PRODUCT.md). Evidence is in `reports/` and `research_notes/`.
 
-**Status: milestone 0 in progress. Measurements are in [M0_RESULTS.md](M0_RESULTS.md). `crates/tsql` is the first product code.**
+**Status: M1 in progress. M0's main risks are settled ([M0_RESULTS.md](M0_RESULTS.md)); its open items need an older server or a person at the screen.**
 
 ---
 
@@ -71,13 +71,13 @@ UI thread ──commands──▶ session actor ──▶ driver task ──▶ 
 - Each query tab is an actor that owns one non-pooled connection. A tab that fails cannot affect another. Tabs never reconnect silently, because temp tables and transactions would vanish.
 - Object Explorer and completion share a separate metadata connection per server and database, with a short lock timeout.
 - The UI reads immutable snapshots and repaints at most once per frame, however fast rows arrive.
-- When the result store is full, the reader stops and TCP slows the server down. The tab then shows "paused", because the server may be holding locks.
+- The reader never pauses: rows past the memory budget go to disk, so the server is not held up.
 
 ### Result store
 
 - Pages of about 4,096 rows, stored by column: plain arrays for fixed-width types, offsets plus one byte buffer for text and binary, a bitmap for NULLs.
-- The driver decodes straight into pages through its `RowWriter`. Text is formatted only for visible cells.
-- Each tab has a memory budget (start at 256 MB). Older pages move to a temp file that Windows deletes on close.
+- The driver decodes straight into pages through its `RowWriter`. Text is stored as UTF-8. Other values are formatted only for visible cells.
+- Each run has a memory budget (256 MB). Pages past it go straight to a temp file that Windows deletes on close. Reading one back takes about 0.3 ms at worst, so the UI thread may do it.
 - Long values keep their first 64 KB in the page and the rest in the temp file, up to a configurable limit. A cut value is always marked, with its true length.
 - No row cap. Rows are streamed and virtualised.
 
@@ -155,7 +155,8 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 - [x] Turn `spikes/fxc-shim` into a build tool so GPUI builds from a clean checkout
 - [x] Install LocalDB 2025 CU3 or later (**needs user approval and admin rights**; the original 2025 build crashes on vector and regex)
 - [ ] `xtask seed`: a 50,000-object database, a table with every data type, and a 5-million-row table
-- [ ] `xtask bench`: interleaved launches, median and p99, memory, results appended to CSV
+- [x] `xtask bench`: launch time, memory and exe size, appended to `docs/bench.csv`
+- [ ] Extend it to grid scrolling, typing and completion
 - [x] Find out what fills the 34.5 MB GPUI exe: the bundled SQL grammar was 13 MB of it. Without it, 21.2 MB
 
 **Spike A: driver**
@@ -192,15 +193,21 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 
 ### M1: connect, run, see results
 
-- [ ] Crates and dependency rules from section 2, checked by `xtask check`
-- [ ] App shell: window, docking, tabs, status bar, dark and light themes, command palette
-- [ ] Connection dialog: server, sign-in, database, encryption, certificate prompt; saved connections; Credential Manager. Encryption is always set explicitly, because the driver defaults to Strict and older servers reject it
-- [ ] Connection string parser with ADO.NET keywords
-- [ ] Session actor: connect, run, stream, cancel, close
-- [ ] Result store with paging, memory budget and spill file
-- [ ] Grid: scroll, select, copy, resize
-- [ ] Editor with our lexer's colouring; F5 on selection or all; `GO` and `GO n`
-- [ ] Messages with correct line numbers, including when only a selection was run
+- [x] Crates from section 2 (`tsql`, `results`, `tds`, `session`, `profiles`, `app`)
+- [x] Dependency rules checked by `xtask check`
+- [x] App shell: window, tabs, status bar, dark and light themes
+- Docking moves to M3, when Object Explorer gives it something to dock. The command palette moves to M2
+- [x] Connection screen: server, sign-in, database, encryption, certificate prompt; saved connections; Credential Manager. Encryption is always set explicitly, because the driver defaults to Strict and older servers reject it
+- [x] Connection string parser with ADO.NET keywords; pasting one fills the form
+- [x] Session actor: connect, run, stream, cancel, close
+- [x] Result store with paging, memory budget and spill file
+- [x] Grid: scroll, select, copy, resize
+- [x] Editor with our lexer's colouring; F5 on selection or all; `GO` and `GO n`
+- [x] Messages with correct line numbers, including when only a selection was run
+
+- [ ] Alt+Break checked by hand; tests cannot press it
+- [ ] Launch, memory and 5-million-row timings repeated on a quiet machine. First look: about 278 ms to launch (budget 250 ms) and 61 MB, with other programs running
+- [ ] Tried against the user's older server
 
 **Exit:** connect to LocalDB, run a multi-batch script with errors, scroll 5 million rows, cancel midway. Launch, memory and grid budgets pass.
 
@@ -313,6 +320,9 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-22 | GPUI does not report the Break key. While a query runs, the app checks for Alt+Break itself. Shift+Esc also stops a query |
+| 2026-12-22 | Command line switches follow SSMS: `-S server -d database file.sql` |
+| 2026-12-22 | The data folder and stored passwords use the neutral ID `MsSqlDevClient` |
 | 2026-12-22 | User: local and older servers only for now; Azure and Entra are out of scope. The 1.0 feature list is approved as written |
 | 2026-12-22 | Driver confirmed on LocalDB 2025, with a small local patch for live messages. ODBC fallback not needed so far |
 | 2026-12-22 | gpui-kit's `tree-sitter-sql` feature stays off; colouring comes from `crates/tsql` |

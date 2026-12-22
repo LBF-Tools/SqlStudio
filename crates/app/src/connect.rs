@@ -1,0 +1,316 @@
+//! The connection screen: saved connections on the left, a form on the right.
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use profiles::{Encrypt, Profile, Profiles};
+use tds::{Auth, Options};
+
+pub enum FormEvent {
+    Connect(Options),
+}
+
+pub struct ConnectForm {
+    /// `None` when the saved list could not be read; it is then left alone.
+    profiles: Option<Profiles>,
+    server: Entity<InputState>,
+    database: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    windows_auth: bool,
+    encryption: Encrypt,
+    trust: bool,
+    save_password: bool,
+    busy: bool,
+    error: Option<SharedString>,
+    /// The last failure was an untrusted certificate, so offer to trust it.
+    certificate: bool,
+    _keys: Vec<Subscription>,
+}
+
+impl EventEmitter<FormEvent> for ConnectForm {}
+
+impl ConnectForm {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut field = |hint: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+        let (server, database, user, password) =
+            (field(r"localhost, .\SQLEXPRESS or (localdb)\MSSQLLocalDB"), field("Default"), field("sa"), field("Password"));
+        password.update(cx, |p, cx| p.set_masked(true, window, cx));
+        let keys = [&server, &database, &user, &password]
+            .map(|f| {
+                cx.subscribe_in(f, window, |f: &mut Self, _, e: &InputEvent, window, cx| match e {
+                    InputEvent::PressEnter { .. } => f.submit(cx),
+                    InputEvent::Change => f.paste_connection_string(window, cx),
+                    _ => {}
+                })
+            })
+            .into();
+        let (profiles, error) = match Profiles::load() {
+            Ok(p) => (Some(p), None),
+            Err(e) => (None, Some(format!("Saved connections could not be read, so nothing will be saved: {e}").into())),
+        };
+        let mut form = Self {
+            profiles,
+            server,
+            database,
+            user,
+            password,
+            windows_auth: true,
+            encryption: Encrypt::default(),
+            trust: false,
+            save_password: true,
+            busy: false,
+            error,
+            certificate: false,
+            _keys: keys,
+        };
+        if let Some(p) = form.profiles.as_ref().and_then(|p| p.list().first().cloned()) {
+            form.fill(&p, window, cx);
+        }
+        form
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.server.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn fill(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
+        let password = self.profiles.as_ref().and_then(|l| l.password(&p.id)).unwrap_or_default();
+        for (field, value) in [
+            (&self.server, &p.server),
+            (&self.database, &p.database),
+            (&self.user, p.user.as_ref().unwrap_or(&String::new())),
+            (&self.password, &password),
+        ] {
+            field.update(cx, |f, cx| f.set_value(value.clone(), window, cx));
+        }
+        self.windows_auth = p.user.is_none();
+        self.encryption = p.encryption;
+        self.trust = p.trust_certificate;
+        self.certificate = false;
+        cx.notify();
+    }
+
+    /// A connection string pasted into the server box fills the whole form.
+    fn paste_connection_string(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.server.read(cx).value();
+        if !(text.contains('=') && text.contains(';')) {
+            return;
+        }
+        match Options::parse(&text) {
+            Ok((o, ignored)) => {
+                let password = if let Auth::Sql { password, .. } = &o.auth { password.clone() } else { String::new() };
+                self.fill(&Profile::from_options(&o), window, cx);
+                self.password.update(cx, |f, cx| f.set_value(password, window, cx));
+                self.error = (!ignored.is_empty()).then(|| format!("Not used from the connection string: {}", ignored.join(", ")).into());
+            }
+            Err(e) => self.error = Some(e.to_string().into()),
+        }
+        cx.notify();
+    }
+
+    fn options(&self, cx: &App) -> Options {
+        let text = |f: &Entity<InputState>| f.read(cx).value().to_string();
+        let p = Profile {
+            server: text(&self.server).trim().into(),
+            database: text(&self.database).trim().into(),
+            user: (!self.windows_auth).then(|| text(&self.user).trim().to_string()),
+            encryption: self.encryption,
+            trust_certificate: self.trust,
+            ..Default::default()
+        };
+        let mut o = p.options(text(&self.password));
+        o.application = crate::APP_NAME.into();
+        o
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let o = self.options(cx);
+        if self.busy {
+            return;
+        }
+        if o.server.is_empty() {
+            self.error = Some("Enter a server name.".into());
+        } else {
+            self.busy = true;
+            self.error = None;
+            cx.emit(FormEvent::Connect(o));
+        }
+        cx.notify();
+    }
+
+    pub fn succeeded(&mut self, o: &Options, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.certificate = false;
+        let password = match &o.auth {
+            Auth::Sql { password, .. } if self.save_password => Some(password.as_str()),
+            _ => None,
+        };
+        let saved = self.profiles.as_mut().map(|p| p.remember(Profile::from_options(o), password));
+        self.error = saved.and_then(Result::err).map(|e| format!("Connected, but the connection could not be saved: {e}").into());
+        cx.notify();
+    }
+
+    pub fn failed(&mut self, text: String, certificate: bool, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.error = Some(text.into());
+        self.certificate = certificate && !self.trust;
+        cx.notify();
+    }
+
+    fn saved(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (hover, muted) = (cx.theme().list_hover, cx.theme().muted_foreground);
+        let list: Vec<Profile> = self.profiles.as_ref().map(|p| p.list().to_vec()).unwrap_or_default();
+        let empty = list.is_empty();
+        let rows = list.into_iter().enumerate().map(|(i, p)| {
+            let detail = format!(
+                "{}{}",
+                p.user.as_deref().unwrap_or("Windows sign-in"),
+                if p.database.is_empty() { String::new() } else { format!(" - {}", p.database) }
+            );
+            let (title, id, one) = (p.title().to_string(), p.id.clone(), p.clone());
+            div()
+                .id(("saved", i))
+                .group("saved")
+                .flex()
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|s| s.bg(hover))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().child(title))
+                        .child(div().text_xs().text_color(muted).truncate().child(detail)),
+                )
+                .child(Button::new(("remove", i)).label("Remove").xsmall().ghost().on_click(cx.listener(move |f, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(Err(e)) = f.profiles.as_mut().map(|p| p.remove(&id)) {
+                        f.error = Some(format!("Could not remove the connection: {e}").into());
+                    }
+                    cx.notify();
+                })))
+                .on_click(cx.listener(move |f, e: &ClickEvent, window, cx| {
+                    f.fill(&one, window, cx);
+                    f.error = None;
+                    if e.click_count() == 2 {
+                        f.submit(cx);
+                    }
+                }))
+        });
+        div()
+            .id("saved-list")
+            .w(px(280.0))
+            .h_full()
+            .p_2()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(div().px_3().py_2().text_sm().text_color(muted).child(if empty {
+                "Saved connections will appear here"
+            } else {
+                "Double-click to connect"
+            }))
+            .children(rows)
+    }
+}
+
+/// One of several exclusive options.
+fn choice(label: &'static str, on: bool) -> Button {
+    let b = Button::new(label).label(label).small().aria_selected(on);
+    if on { b.primary() } else { b.outline() }
+}
+
+impl Render for ConnectForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let row = |label: &'static str, field: AnyElement| {
+            div().flex().items_center().gap_3().child(div().w(px(110.0)).text_color(muted).child(label)).child(div().flex_1().child(field))
+        };
+        let auth = [("Windows", true), ("SQL Server", false)].map(|(label, on)| {
+            choice(label, self.windows_auth == on).on_click(cx.listener(move |f, _, _, cx| {
+                f.windows_auth = on;
+                cx.notify();
+            }))
+        });
+        let encrypt =
+            [("Mandatory", Encrypt::Mandatory), ("Optional", Encrypt::Optional), ("Strict (2022+)", Encrypt::Strict)].map(|(label, e)| {
+                choice(label, self.encryption == e).on_click(cx.listener(move |f, _, _, cx| {
+                    f.encryption = e;
+                    cx.notify();
+                }))
+            });
+        let form = div()
+            .w(px(520.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_xl().child("Connect to SQL Server"))
+            .child(row("Server", Input::new(&self.server).into_any_element()))
+            .child(row("Sign in with", div().flex().gap_1().children(auth).into_any_element()))
+            .when(!self.windows_auth, |d| {
+                d.child(row("User", Input::new(&self.user).into_any_element()))
+                    .child(row("Password", Input::new(&self.password).mask_toggle().into_any_element()))
+                    .child(row(
+                        "",
+                        Checkbox::new("save")
+                            .label("Remember password (Windows Credential Manager)")
+                            .checked(self.save_password)
+                            .on_click(cx.listener(|f, on: &bool, _, cx| {
+                                f.save_password = *on;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    ))
+            })
+            .child(row("Database", Input::new(&self.database).into_any_element()))
+            .child(row("Encryption", div().flex().gap_1().children(encrypt).into_any_element()))
+            .child(row(
+                "",
+                Checkbox::new("trust")
+                    .label("Trust the server's certificate without checking it")
+                    .checked(self.trust)
+                    .on_click(cx.listener(|f, on: &bool, _, cx| {
+                        f.trust = *on;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ))
+            .child(row(
+                "",
+                Button::new("connect")
+                    .label(if self.busy { "Connecting..." } else { "Connect" })
+                    .primary()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|f, _, _, cx| f.submit(cx)))
+                    .into_any_element(),
+            ))
+            .when_some(self.error.clone(), |d, e| d.child(row("", div().text_color(cx.theme().danger).child(e).into_any_element())))
+            .when(self.certificate, |d| {
+                let help = "Test and local servers often use a certificate Windows does not know. Trust it only if you know this server.";
+                d.child(row(
+                    "",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_sm().text_color(muted).child(help))
+                        .child(Button::new("trust-now").label("Trust this server and connect").small().outline().on_click(cx.listener(
+                            |f, _, _, cx| {
+                                f.trust = true;
+                                f.certificate = false;
+                                f.submit(cx);
+                            },
+                        )))
+                        .into_any_element(),
+                ))
+            });
+        div().size_full().flex().child(self.saved(cx)).child(div().id("form").flex_1().h_full().overflow_y_scroll().p_8().child(form))
+    }
+}

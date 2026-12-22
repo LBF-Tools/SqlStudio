@@ -16,3 +16,15 @@ strip = true
 # Token code works on index ranges; iterator chains would hide that.
 [workspace.lints.clippy]
 needless_range_loop = "allow"
+
+# Microsoft's driver with live server messages. See docs/M0_RESULTS.md.
+[patch.crates-io]
+mssql-tds = { path = "vendor/mssql-tds" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Debug information for the UI libraries makes every link slow.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

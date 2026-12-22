@@ -1,0 +1,18 @@
+[package]
+name = "session"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "One worker per query tab: runs scripts, cancels, and reports progress."
+
+[dependencies]
+results = { path = "../results" }
+tds = { path = "../tds" }
+tsql = { path = "../tsql" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "time"] }
+
+[lints]
+workspace = true

@@ -184,6 +184,147 @@ const RESERVED: &[&str] = &[
 /// Legal as names, but after a table they start the next clause.
 const NOT_ALIAS: &[&str] = &["APPLY", "OFFSET", "OUTPUT", "USING", "WINDOW"];
 
+/// Coloured as keywords although they are legal names.
+const SOFT: &[&str] = &[
+    "ABSOLUTE",
+    "ACTION",
+    "AFTER",
+    "ANSI_NULLS",
+    "ANSI_PADDING",
+    "ANSI_WARNINGS",
+    "APPLY",
+    "ARITHABORT",
+    "AT",
+    "AUTO",
+    "CATCH",
+    "COLUMNSTORE",
+    "COMMITTED",
+    "COMPRESSION",
+    "CONCAT_NULL_YIELDS_NULL",
+    "DATA_COMPRESSION",
+    "DELAY",
+    "DISABLE",
+    "DYNAMIC",
+    "ENABLE",
+    "ENCRYPTION",
+    "FAST_FORWARD",
+    "FILEGROUP",
+    "FIRST",
+    "FOLLOWING",
+    "FORCESEEK",
+    "FORWARD_ONLY",
+    "GENERATED",
+    "HASH",
+    "HINT",
+    "INCLUDE",
+    "INSTEAD",
+    "ISOLATION",
+    "KEYSET",
+    "LANGUAGE",
+    "LAST",
+    "LEVEL",
+    "LOCAL",
+    "LOGIN",
+    "LOOP",
+    "MATCHED",
+    "MAX",
+    "MAXDOP",
+    "MAXRECURSION",
+    "NEXT",
+    "NOCOUNT",
+    "NOEXPAND",
+    "NOLOCK",
+    "NOWAIT",
+    "OFFSET",
+    "ONLINE",
+    "ONLY",
+    "OUT",
+    "OUTPUT",
+    "PAGE",
+    "PARTITION",
+    "PATH",
+    "PERSISTED",
+    "PRECEDING",
+    "PRIOR",
+    "QUOTED_IDENTIFIER",
+    "RANGE",
+    "READONLY",
+    "READPAST",
+    "READ_ONLY",
+    "RECOMPILE",
+    "REPEATABLE",
+    "RETURNS",
+    "ROLE",
+    "ROLLUP",
+    "ROW",
+    "ROWLOCK",
+    "ROWS",
+    "SCHEMABINDING",
+    "SEQUENCE",
+    "SERIALIZABLE",
+    "SNAPSHOT",
+    "SOURCE",
+    "STATIC",
+    "SYNONYM",
+    "SYSTEM_TIME",
+    "TABLOCK",
+    "TABLOCKX",
+    "TARGET",
+    "THROW",
+    "TIES",
+    "TIME_ZONE",
+    "TRY",
+    "TYPE",
+    "UNBOUNDED",
+    "UNCOMMITTED",
+    "UPDLOCK",
+    "USING",
+    "WINDOW",
+    "XACT_ABORT",
+    "XLOCK",
+    "XML",
+    "ZONE",
+];
+
+const TYPES: &[&str] = &[
+    "BIGINT",
+    "BINARY",
+    "BIT",
+    "CHAR",
+    "DATE",
+    "DATETIME",
+    "DATETIME2",
+    "DATETIMEOFFSET",
+    "DECIMAL",
+    "FLOAT",
+    "GEOGRAPHY",
+    "GEOMETRY",
+    "HIERARCHYID",
+    "IMAGE",
+    "INT",
+    "JSON",
+    "MONEY",
+    "NCHAR",
+    "NTEXT",
+    "NUMERIC",
+    "NVARCHAR",
+    "REAL",
+    "ROWVERSION",
+    "SMALLDATETIME",
+    "SMALLINT",
+    "SMALLMONEY",
+    "SQL_VARIANT",
+    "SYSNAME",
+    "TEXT",
+    "TIME",
+    "TIMESTAMP",
+    "TINYINT",
+    "UNIQUEIDENTIFIER",
+    "VARBINARY",
+    "VARCHAR",
+    "VECTOR",
+];
+
 fn listed(list: &[&str], word: &str) -> bool {
     let mut buf = [0u8; 24];
     let Some(up) = buf.get_mut(..word.len()) else { return false };
@@ -200,12 +341,23 @@ pub fn can_be_alias(word: &str) -> bool {
     !is_reserved(word) && !listed(NOT_ALIAS, word)
 }
 
+/// For colouring only: includes words that may also be names.
+pub fn is_keyword(word: &str) -> bool {
+    is_reserved(word) || listed(SOFT, word)
+}
+
+pub fn is_type(word: &str) -> bool {
+    listed(TYPES, word)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn lists_are_sorted() {
         assert!(super::RESERVED.is_sorted());
         assert!(super::NOT_ALIAS.is_sorted());
+        assert!(super::SOFT.is_sorted());
+        assert!(super::TYPES.is_sorted());
         assert!(super::is_reserved("from") && !super::is_reserved("orders"));
     }
 }

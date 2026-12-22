@@ -4,11 +4,13 @@
 //! statements, and only the statement at the caret is analysed, so an error in
 //! one statement never affects another.
 
+pub mod classify;
 pub mod lexer;
 pub mod scope;
 pub mod split;
 mod words;
 
+pub use classify::{Class, classify};
 pub use lexer::{Kind, Token, lex};
 pub use scope::{Completion, Context, Source, SourceKind, complete};
 pub use split::{Batch, batches, statements};

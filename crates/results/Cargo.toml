@@ -1,0 +1,9 @@
+[package]
+name = "results"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Column store for query results: paged, spills to disk, formats on demand."
+
+[lints]
+workspace = true
