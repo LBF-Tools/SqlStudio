@@ -8,8 +8,10 @@ description = "The window. The only crate that knows about GPUI."
 [dependencies]
 # The bundled SQL grammar stays off: see docs/M0_RESULTS.md.
 gpui-kit = "=1.1.0"
+local = { path = "../local" }
 profiles = { path = "../profiles" }
 results = { path = "../results" }
+serde_json = "1"
 session = { path = "../session" }
 tds = { path = "../tds" }
 tokio = { version = "1", features = ["sync"] }

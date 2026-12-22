@@ -1,0 +1,245 @@
+//! Every command of the app in one table. The menus, the command palette, the
+//! shortcuts and the settings file all read it.
+
+use gpui_kit::component::GlobalState;
+use gpui_kit::*;
+use local::Settings;
+use std::rc::Rc;
+
+actions!(
+    app,
+    [
+        NewQuery,
+        NewConnection,
+        ChangeConnection,
+        OpenFile,
+        OpenRecent,
+        Save,
+        SaveAs,
+        CloseTab,
+        OpenSettings,
+        Comment,
+        Uncomment,
+        UpperCase,
+        LowerCase,
+        ExpandSnippet,
+        Execute,
+        ExecuteStatement,
+        Parse,
+        Stop,
+        ChooseDatabase,
+        LikeApplication,
+        ShowHistory,
+        ToggleResults,
+        SwitchPane,
+        ResultsToGrid,
+        ResultsToText,
+        FindInResults,
+        ViewValue,
+        SortAscending,
+        SortDescending,
+        KeepValue,
+        DropValue,
+        ShowAllRows,
+        Copy,
+        CopyWithHeaders,
+        CopyCsv,
+        CopyJson,
+        CopyMarkdown,
+        CopyInsert,
+        CopyInList,
+        SelectAll,
+        ExportCsv,
+        ExportExcel,
+        ExportJson,
+        ShowPalette,
+        NextTab,
+        PreviousTab,
+        ToggleTheme
+    ]
+);
+
+/// SQL bound to a key, such as Alt+F1.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = app, no_json)]
+pub struct RunShortcut {
+    pub sql: String,
+}
+
+/// Where a shortcut works.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Anywhere,
+    /// Anywhere in a query tab, the editor included.
+    Query,
+    Grid,
+}
+
+pub struct Command {
+    /// Names the command in the settings file.
+    pub id: &'static str,
+    pub label: &'static str,
+    /// The menu it is in. Empty for commands that need no menu.
+    pub menu: &'static str,
+    /// Starts a new group in its menu.
+    pub separate: bool,
+    pub scope: Scope,
+    pub keys: &'static [&'static str],
+    pub action: fn() -> Box<dyn Action>,
+}
+
+macro_rules! commands {
+    ($($menu:literal $scope:ident { $($id:literal $label:literal $action:ident [$($key:literal)*] $($separate:ident)?;)* })*) => {
+        &[$($(Command {
+            id: $id,
+            label: $label,
+            menu: $menu,
+            separate: commands!(@separate $($separate)?),
+            scope: Scope::$scope,
+            keys: &[$($key),*],
+            action: || Box::new($action),
+        }),*),*]
+    };
+    (@separate) => { false };
+    (@separate separate) => { true };
+}
+
+pub const COMMANDS: &[Command] = commands! {
+    "File" Anywhere {
+        "new-query" "New query" NewQuery ["ctrl-n"];
+        "new-connection" "New connection..." NewConnection ["ctrl-shift-n"];
+        "change-connection" "Change connection..." ChangeConnection [];
+        "open-file" "Open file..." OpenFile ["ctrl-o"] separate;
+        "open-recent" "Recent files..." OpenRecent [];
+        "save" "Save" Save ["ctrl-s"] separate;
+        "save-as" "Save as..." SaveAs [];
+        "close-tab" "Close tab" CloseTab ["ctrl-f4" "ctrl-w"];
+        "open-settings" "Settings file" OpenSettings [] separate;
+    }
+    "Edit" Query {
+        "comment" "Comment lines" Comment ["ctrl-k ctrl-c"];
+        "uncomment" "Uncomment lines" Uncomment ["ctrl-k ctrl-u"];
+        "upper-case" "Upper case" UpperCase ["ctrl-shift-u"] separate;
+        "lower-case" "Lower case" LowerCase ["ctrl-shift-l"];
+    }
+    "" Query {
+        "expand-snippet" "Expand snippet" ExpandSnippet ["tab"];
+    }
+    "Query" Query {
+        "execute" "Execute" Execute ["f5" "ctrl-e" "alt-x"];
+        "run-statement" "Execute statement at the caret" ExecuteStatement ["ctrl-enter"];
+        "parse" "Check syntax without running" Parse ["ctrl-f5"];
+        "stop" "Stop" Stop ["shift-escape"];
+        "choose-database" "Change database..." ChooseDatabase ["ctrl-u"] separate;
+        "like-application" "Run like my application (ARITHABORT OFF)" LikeApplication [];
+    }
+    "Query" Anywhere {
+        "history" "Query history..." ShowHistory ["ctrl-shift-h"] separate;
+    }
+    "Results" Query {
+        "results-to-grid" "Results to grid" ResultsToGrid ["ctrl-d"];
+        "results-to-text" "Results to text" ResultsToText ["ctrl-t"];
+        "toggle-results" "Show or hide results" ToggleResults ["ctrl-r"];
+        "switch-pane" "Switch between editor and results" SwitchPane ["f6"];
+        "export-csv" "Export to CSV..." ExportCsv ["ctrl-shift-f"] separate;
+        "export-excel" "Export to Excel..." ExportExcel [];
+        "export-json" "Export to JSON..." ExportJson [];
+    }
+    "Results" Grid {
+        "find-in-results" "Find in results" FindInResults ["ctrl-f"] separate;
+        "view-value" "View value" ViewValue ["enter"];
+        "sort-ascending" "Sort ascending" SortAscending [];
+        "sort-descending" "Sort descending" SortDescending [];
+        "keep-value" "Show only this value" KeepValue [];
+        "drop-value" "Hide this value" DropValue [];
+        "show-all-rows" "Clear sorting and filters" ShowAllRows [];
+        "copy" "Copy" Copy ["ctrl-c" "ctrl-insert"] separate;
+        "copy-with-headers" "Copy with headers" CopyWithHeaders ["ctrl-shift-c"];
+        "copy-csv" "Copy as CSV" CopyCsv [];
+        "copy-json" "Copy as JSON" CopyJson [];
+        "copy-markdown" "Copy as Markdown" CopyMarkdown [];
+        "copy-insert" "Copy as INSERT" CopyInsert [];
+        "copy-in-list" "Copy as IN list" CopyInList [];
+        "select-all" "Select all" SelectAll ["ctrl-a"];
+    }
+    "View" Anywhere {
+        "palette" "All commands..." ShowPalette ["ctrl-shift-p"];
+        "next-tab" "Next tab" NextTab ["ctrl-tab"] separate;
+        "previous-tab" "Previous tab" PreviousTab ["ctrl-shift-tab"];
+        "theme" "Dark or light" ToggleTheme [] separate;
+    }
+};
+
+const MENUS: [&str; 5] = ["File", "Edit", "Query", "Results", "View"];
+
+fn contexts(s: Scope) -> &'static [Option<&'static str>] {
+    match s {
+        Scope::Anywhere => &[None],
+        // The editor has shortcuts of its own, so ours are bound inside it too.
+        Scope::Query => &[Some("Query"), Some("Query > Input")],
+        Scope::Grid => &[Some("Grid")],
+    }
+}
+
+/// Fails if the key cannot be read. Settings are written by hand, so that must
+/// not end the app.
+fn binding(key: &str, action: &dyn Action, scope: Scope, cx: &App) -> Option<Vec<KeyBinding>> {
+    let one = |context: &Option<&str>| {
+        let context = context.and_then(|c| KeyBindingContextPredicate::parse(c).ok()).map(Rc::new);
+        KeyBinding::load(key, action.boxed_clone(), context, false, None, cx).ok()
+    };
+    if key.trim().is_empty() { None } else { contexts(scope).iter().map(one).collect() }
+}
+
+/// Binds the SSMS shortcuts with the user's changes. Returns what is wrong in
+/// the user's changes.
+pub fn bind(settings: &Settings, cx: &mut App) -> Vec<String> {
+    let (mut keys, mut wrong) = (vec![], vec![]);
+    let mut add = |key: &str, action: &dyn Action, scope, cx: &App| match binding(key, action, scope, cx) {
+        Some(k) => keys.extend(k),
+        None => wrong.push(format!("\"{key}\" is not a shortcut.")),
+    };
+    for c in COMMANDS {
+        for key in c.keys.iter().filter(|k| !settings.keys.contains_key(**k)) {
+            add(key, &*(c.action)(), c.scope, cx);
+        }
+    }
+    let mut unknown = vec![];
+    for (key, id) in settings.keys.iter().filter_map(|(k, id)| Some((k, id.as_ref()?))) {
+        match COMMANDS.iter().find(|c| c.id == id) {
+            Some(c) => add(key, &*(c.action)(), c.scope, cx),
+            None => unknown.push(format!("\"{id}\" is not a command.")),
+        }
+    }
+    for (key, sql) in settings.query_shortcuts() {
+        add(&key, &RunShortcut { sql }, Scope::Query, cx);
+    }
+    keys.push(KeyBinding::new("ctrl-c", Copy, Some("Messages")));
+    wrong.extend(unknown);
+    cx.bind_keys(keys);
+    wrong
+}
+
+/// A shortcut as people read it: `ctrl-k ctrl-c` is Ctrl+K, Ctrl+C.
+pub fn shown_key(key: &str) -> String {
+    let word = |w: &str| {
+        let mut c = w.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+    };
+    let one = |k: &str| k.split('-').map(word).collect::<Vec<_>>().join("+");
+    key.split_whitespace().map(one).collect::<Vec<_>>().join(", ")
+}
+
+pub fn install_menus(cx: &mut App) {
+    let menus = MENUS.map(|name| {
+        let mut items = vec![];
+        for c in COMMANDS.iter().filter(|c| c.menu == name) {
+            if c.separate {
+                items.push(MenuItem::separator());
+            }
+            items.push(MenuItem::Action { name: c.label.into(), action: (c.action)(), os_action: None, checked: false, disabled: false });
+        }
+        Menu::new(name).items(items).owned()
+    });
+    GlobalState::global_mut(cx).set_app_menus(menus.into());
+}

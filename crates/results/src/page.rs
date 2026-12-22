@@ -1,6 +1,7 @@
 //! An immutable block of rows, and its form on disk.
 
-use crate::value::{Column, Layout};
+use crate::store::Cell;
+use crate::value::{Column, Layout, Type, write_hex};
 
 #[derive(Debug, Default)]
 pub(crate) struct Page {
@@ -60,6 +61,31 @@ impl Data {
         let Values::Bytes { ends, data } = &self.values else { return &[] };
         let from = if row == 0 { 0 } else { ends[row - 1] as usize };
         &data[from..ends[row] as usize]
+    }
+
+    /// The place of a value that is not whole in this page.
+    pub fn long(&self, row: usize) -> Option<&Long> {
+        self.long.iter().find(|l| l.row as usize == row)
+    }
+
+    /// Appends the text of a value, cut at about `limit` bytes.
+    pub fn text(&self, ty: Type, row: usize, limit: usize, out: &mut String) -> Cell {
+        if self.is_null(row) {
+            return Cell::Null;
+        }
+        match &self.values {
+            Values::I64(v) => ty.write_i64(v[row], out),
+            Values::F64(v) => ty.write_f64(v[row], out),
+            Values::I128(v) => ty.write_i128(v[row], out),
+            Values::Bytes { .. } => {
+                let (kept, long) = (self.bytes(row), self.long(row));
+                let shown = write_bytes(ty, kept, limit, out);
+                if long.is_some() || shown < kept.len() {
+                    return Cell::Cut(long.map_or(kept.len() as u64, |l| l.len));
+                }
+            }
+        }
+        Cell::Value
     }
 
     fn size(&self) -> usize {
@@ -157,6 +183,24 @@ impl Page {
         }
         Some(page)
     }
+}
+
+/// Writes at most `limit` bytes of a value, never splitting a character.
+/// Returns how many were used.
+pub(crate) fn write_bytes(ty: Type, b: &[u8], limit: usize, out: &mut String) -> usize {
+    if ty == Type::Binary {
+        let n = b.len().min(limit / 2);
+        write_hex(&b[..n], out);
+        return n;
+    }
+    // The writer only accepts valid UTF-8, but may cut it anywhere.
+    let s = match std::str::from_utf8(b) {
+        Ok(s) => s,
+        Err(e) => std::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or_default(),
+    };
+    let n = s.floor_char_boundary(limit.min(s.len()));
+    out.push_str(&s[..n]);
+    n
 }
 
 fn put<T, const N: usize>(o: &mut Vec<u8>, v: impl IntoIterator<Item = T>, f: impl Fn(T) -> [u8; N]) {

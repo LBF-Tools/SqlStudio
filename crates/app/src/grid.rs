@@ -1,14 +1,19 @@
 //! The results grid. One element paints every visible cell itself, because
 //! GPUI slows down with thousands of live elements. See docs/M0_RESULTS.md.
 
-use crate::{Copy, CopyWithHeaders, SelectAll};
-use gpui_kit::component::ActiveTheme as _;
+use crate::commands::*;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use results::{Area, Cell, ResultSet, tab_separated};
+use results::{Area, Cell, Filter, Format, Job, Needle, ResultSet, Sort, Summary, Test, View, arrange, summarize, to_string};
 use std::cell::{Cell as Shared, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
 
 const ROW: f32 = 22.0;
 const HEAD: f32 = 26.0;
@@ -40,8 +45,43 @@ enum Drag {
     Sideways { grab: f32 },
 }
 
+pub enum GridEvent {
+    /// Totals, sorting or filters changed, so the status bar has news.
+    Changed,
+    /// The user wants to see a whole value.
+    Open {
+        title: String,
+        text: String,
+    },
+    Failed(String),
+}
+
+impl EventEmitter<GridEvent> for Grid {}
+
+/// Tells background work that nobody waits for it any more.
+type Stop = Arc<AtomicBool>;
+
+/// The search bar above the grid.
+struct Finder {
+    input: Entity<InputState>,
+    needle: Needle,
+    text: String,
+    /// Hide rows without a match.
+    only: bool,
+    /// Matching rows as shown, while the others are not hidden.
+    matches: Vec<u32>,
+    _events: Subscription,
+}
+
 pub struct Grid {
     set: Arc<ResultSet>,
+    view: View,
+    sort: Option<Sort>,
+    filters: Vec<Filter>,
+    finder: Option<Finder>,
+    arranging: Option<Stop>,
+    summary: Option<Summary>,
+    summing: Option<Stop>,
     /// Left edge of each column, and the right edge of the last.
     edges: Rc<Vec<f64>>,
     measured: bool,
@@ -60,6 +100,13 @@ impl Grid {
     pub fn new(set: Arc<ResultSet>, cx: &mut Context<Self>) -> Self {
         let edges = Rc::new((0..=set.columns().len()).map(|c| c as f64 * 120.0).collect());
         Self {
+            view: View::new(set.clone()),
+            sort: None,
+            filters: vec![],
+            finder: None,
+            arranging: None,
+            summary: None,
+            summing: None,
             set,
             edges,
             measured: false,
@@ -78,6 +125,43 @@ impl Grid {
         &self.set
     }
 
+    /// The rows as sorted and filtered now.
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    /// All rows are here now, so a search typed earlier can start.
+    pub fn finished(&mut self, cx: &mut Context<Self>) {
+        if self.finder.as_ref().is_some_and(|f| !f.text.is_empty()) && self.can_arrange() {
+            self.rearrange(cx);
+        }
+    }
+
+    /// Totals of the selection, and how many rows are shown.
+    pub fn status(&self) -> Option<String> {
+        let mut parts = vec![];
+        if self.arranging.is_some() {
+            parts.push("Sorting and filtering...".into());
+        } else if self.view.rows() != self.set.rows() {
+            parts.push(format!("{} of {} rows shown", grouped(self.view.rows()), grouped(self.set.rows())));
+        }
+        if let Some(s) = &self.summary {
+            let count = if s.nulls > 0 { format!("{} ({} NULL)", grouped(s.cells), grouped(s.nulls)) } else { grouped(s.cells) };
+            parts.push(format!("Count: {count}"));
+            if let Some(n) = &s.numbers {
+                let unknown = || "too large".to_string();
+                parts.push(format!("Sum: {}", n.sum.clone().unwrap_or_else(unknown)));
+                parts.push(format!("Average: {}", n.average.clone().unwrap_or_else(unknown)));
+                parts.push(format!("Min: {}  Max: {}", n.min, n.max));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("   "))
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus, cx);
     }
@@ -91,23 +175,23 @@ impl Grid {
 
     /// Width of the row number column.
     fn gutter(&self) -> f32 {
-        let digits = self.set.rows().max(1).ilog10() + 1;
+        let digits = self.view.rows().max(1).ilog10() + 1;
         digits.max(3) as f32 * 8.0 + 2.0 * PAD
     }
     fn width(&self) -> f64 {
         self.edges.last().copied().unwrap_or(0.0)
     }
     /// Size of the cell area, without header, row numbers and scrollbars.
-    fn view(&self) -> (f32, f32) {
+    fn room(&self) -> (f32, f32) {
         let b = self.bounds.get().size;
         let w = f32::from(b.width) - self.gutter() - BAR;
         let bottom = if self.width() > f64::from(w) { BAR } else { 0.0 };
         (w.max(1.0), (f32::from(b.height) - HEAD - bottom).max(1.0))
     }
     fn clamp(&mut self) {
-        let (w, h) = self.view();
+        let (w, h) = self.room();
         self.x = self.x.clamp(0.0, (self.width() - f64::from(w)).max(0.0));
-        let rows = self.set.rows();
+        let rows = self.view.rows();
         let fit = f64::from(h / ROW);
         let last = (rows as f64 - fit).max(0.0);
         if self.row as f64 + f64::from(self.offset / ROW) > last {
@@ -131,12 +215,12 @@ impl Grid {
         let b = self.bounds.get();
         let y = f32::from(p.y - b.origin.y) - HEAD + self.offset;
         let x = f64::from(f32::from(p.x - b.origin.x) - self.gutter()) + self.x;
-        let row = self.row.saturating_add_signed((y / ROW).floor() as i64).min(self.set.rows().saturating_sub(1));
+        let row = self.row.saturating_add_signed((y / ROW).floor() as i64).min(self.view.rows().saturating_sub(1));
         let column = self.edges.partition_point(|e| *e <= x).saturating_sub(1).min(self.set.columns().len().saturating_sub(1));
         (row, column)
     }
     fn reveal(&mut self, (row, column): Place) {
-        let (w, h) = self.view();
+        let (w, h) = self.room();
         let whole = (h / ROW).floor() as u64;
         if row <= self.row {
             (self.row, self.offset) = (row, 0.0);
@@ -149,8 +233,8 @@ impl Grid {
     }
     /// Vertical scrollbar thumb: top and height.
     fn thumb_v(&self) -> Option<Thumb> {
-        let (_, h) = self.view();
-        let rows = self.set.rows() as f64;
+        let (_, h) = self.room();
+        let rows = self.view.rows() as f64;
         let fit = f64::from(h / ROW);
         (rows > fit).then(|| {
             let size = ((fit / rows) as f32 * h).max(24.0);
@@ -159,7 +243,7 @@ impl Grid {
         })
     }
     fn thumb_h(&self) -> Option<Thumb> {
-        let (w, _) = self.view();
+        let (w, _) = self.room();
         let all = self.width();
         (all > f64::from(w)).then(|| {
             let size = ((f64::from(w) / all) as f32 * w).max(24.0);
@@ -173,6 +257,16 @@ impl Grid {
             return;
         }
         self.measured = true;
+        let mut edges = vec![0.0];
+        for c in 0..self.set.columns().len() {
+            let w = self.fitting(c, 0, 120, g).clamp(MIN_COLUMN + 24.0, MAX_AUTO);
+            edges.push(edges[c] + f64::from(w));
+        }
+        self.edges = Rc::new(edges);
+    }
+
+    /// The width that fits a column's name and 60 rows from `from` on.
+    fn fitting(&self, c: usize, from: u64, limit: usize, g: &Glyphs) -> f32 {
         let text_width = |s: &str| -> f32 {
             // Exact for ASCII. Others are estimated: Asian text and emoji are wide.
             let width = |c: char| match c {
@@ -182,26 +276,292 @@ impl Grid {
             };
             s.chars().map(width).sum()
         };
-        let (mut edges, mut text) = (vec![0.0], String::new());
-        for (c, column) in self.set.columns().iter().enumerate() {
-            let mut w = text_width(shown_name(&column.name));
-            for r in 0..self.set.rows().min(60) {
-                self.set.text(r, c, 120, &mut text);
-                w = w.max(text_width(&text));
-            }
-            edges.push(edges[c] + f64::from((w + 2.0 * PAD + 4.0).clamp(MIN_COLUMN + 24.0, MAX_AUTO)));
+        let (mut w, mut text) = (text_width(shown_name(&self.set.columns()[c].name)), String::new());
+        for r in from..self.view.rows().min(from + 60) {
+            self.view.text(r, c, limit, &mut text);
+            w = w.max(text_width(&text));
         }
+        w + 2.0 * PAD + 4.0
+    }
+
+    fn set_width(&mut self, column: usize, width: f32) {
+        let mut edges = (*self.edges).clone();
+        let change = f64::from(width.max(MIN_COLUMN)) - (edges[column + 1] - edges[column]);
+        edges[column + 1..].iter_mut().for_each(|e| *e += change);
         self.edges = Rc::new(edges);
+    }
+
+    // ---- Sorting, filters and search ------------------------------------------
+
+    fn can_arrange(&self) -> bool {
+        self.set.is_finished() && self.set.rows() > 0
+    }
+
+    /// Works out the shown rows again in the background. A newer request makes
+    /// an older one stop.
+    fn rearrange(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.arranging.take() {
+            old.store(true, Relaxed);
+        }
+        let mut filters = self.filters.clone();
+        let search = self.finder.as_ref().filter(|f| !f.text.is_empty());
+        let find = search.map(|f| Filter { column: None, test: Test::Contains(f.text.clone()) });
+        let only = search.is_some_and(|f| f.only);
+        if let (true, Some(f)) = (only, find.clone()) {
+            filters.push(f);
+        }
+        let plain = filters.is_empty() && self.sort.is_none();
+        let find = find.filter(|_| !only);
+        if plain && find.is_none() {
+            self.arranged(None, vec![], cx);
+            return;
+        }
+        let stop = Stop::default();
+        self.arranging = Some(stop.clone());
+        let (set, sort, mine) = (self.set.clone(), self.sort, stop.clone());
+        let work = cx.background_executor().spawn(async move {
+            let order = if plain { None } else { Some(arrange(&set, &filters, sort, &stop)?) };
+            let Some(find) = find else { return Ok((order, vec![])) };
+            filters.push(find);
+            // The same order with fewer rows, so each match lies further down.
+            let mut matches = arrange(&set, &filters, sort, &stop)?;
+            if let Some(order) = &order {
+                let mut at = 0;
+                for m in &mut matches {
+                    at += order[at..].iter().position(|r| r == m).unwrap_or(0);
+                    *m = at as u32;
+                }
+            }
+            std::io::Result::Ok((order, matches))
+        });
+        cx.spawn(async move |this, cx| {
+            let done = work.await;
+            let _ = this.update(cx, |g, cx| {
+                if !g.arranging.as_ref().is_some_and(|a| Arc::ptr_eq(a, &mine)) {
+                    return; // no longer wanted
+                }
+                g.arranging = None;
+                match done {
+                    Ok((order, matches)) => g.arranged(order, matches, cx),
+                    Err(e) => {
+                        cx.emit(GridEvent::Failed(format!("The rows could not be sorted or filtered: {e}")));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.emit(GridEvent::Changed);
+        cx.notify();
+    }
+
+    fn arranged(&mut self, order: Option<Vec<u32>>, matches: Vec<u32>, cx: &mut Context<Self>) {
+        let was = self.view.is_arranged() || order.is_some();
+        self.view = match order {
+            Some(o) => View::arranged(self.set.clone(), Arc::new(o)),
+            None => View::new(self.set.clone()),
+        };
+        if let Some(f) = &mut self.finder {
+            f.matches = matches;
+        }
+        if was {
+            // The old selection would now mean other rows.
+            let column = self.head.1;
+            (self.anchor, self.head, self.row, self.offset) = (None, (0, column), 0, 0.0);
+            self.selected(cx);
+        }
+        self.clamp();
+        cx.emit(GridEvent::Changed);
+        cx.notify();
+    }
+
+    fn sort_by(&mut self, column: usize, descending: Option<bool>, cx: &mut Context<Self>) {
+        if self.can_arrange() {
+            self.head.1 = column;
+            self.sort = descending.map(|descending| Sort { column, descending });
+            self.rearrange(cx);
+        }
+    }
+
+    /// Shows only the rows with the current cell's value, or only the others.
+    fn filter_by_value(&mut self, keep: bool, cx: &mut Context<Self>) {
+        if !self.can_arrange() || self.anchor.is_none() || self.head.0 >= self.view.rows() {
+            return;
+        }
+        match self.view.full_text(self.head.0, self.head.1) {
+            Ok(value) => {
+                let test = if keep { Test::Is(value) } else { Test::IsNot(value) };
+                self.filters.push(Filter { column: Some(self.head.1), test });
+                self.rearrange(cx);
+            }
+            Err(e) => cx.emit(GridEvent::Failed(format!("The value could not be read: {e}"))),
+        }
+    }
+
+    fn show_all(&mut self, cx: &mut Context<Self>) {
+        (self.sort, self.filters) = (None, vec![]);
+        if let Some(f) = &mut self.finder {
+            f.only = false;
+        }
+        self.rearrange(cx);
+    }
+
+    fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finder.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in all columns"));
+            let events = cx.subscribe_in(&input, window, |g: &mut Self, input, e: &InputEvent, _, cx| match e {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    if let Some(f) = &mut g.finder {
+                        f.needle = Needle::new(&text);
+                        f.text = text;
+                    }
+                    if g.can_arrange() {
+                        g.rearrange(cx);
+                    }
+                }
+                InputEvent::PressEnter { shift, .. } => g.next_match(!shift, cx),
+                _ => {}
+            });
+            self.finder =
+                Some(Finder { input, needle: Needle::new(""), text: String::new(), only: false, matches: vec![], _events: events });
+        }
+        if let Some(f) = &self.finder {
+            f.input.update(cx, |i, cx| i.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn close_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finder = None;
+        self.focus(window, cx);
+        self.rearrange(cx);
+    }
+
+    /// Selects the next matching cell, going around at the end.
+    fn next_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(f) = self.finder.as_ref().filter(|f| !f.text.is_empty()) else { return };
+        let columns = self.set.columns().len();
+        let mut text = String::new();
+        let mut hits = |row: u64| -> Vec<usize> {
+            let hit = |c: &usize| match self.view.text(row, *c, usize::MAX, &mut text) {
+                Cell::Value => f.needle.is_in(&text),
+                Cell::Cut(_) => self.view.full_text(row, *c).ok().flatten().is_some_and(|t| f.needle.is_in(&t)),
+                _ => false,
+            };
+            (0..columns).filter(hit).collect()
+        };
+        let (row, column) = self.head;
+        let from = self.anchor.map_or(0, |_| if forward { column + 1 } else { column });
+        // First the rest of this row, then the next row with a match.
+        let here = if row < self.view.rows() { hits(row) } else { vec![] };
+        let beside = if forward { here.into_iter().find(|c| *c >= from) } else { here.into_iter().rfind(|c| *c < from) };
+        let to = if let Some(c) = beside {
+            Some((row, c))
+        } else {
+            let count = if f.only { self.view.rows() } else { f.matches.len() as u64 };
+            let at = |i: u64| if f.only { i } else { u64::from(f.matches[i as usize]) };
+            let first_after = if f.only { row + 1 } else { f.matches.partition_point(|m| u64::from(*m) <= row) as u64 };
+            let first_here = if f.only { row } else { f.matches.partition_point(|m| u64::from(*m) < row) as u64 };
+            (count > 0).then(|| {
+                let next = if forward { first_after % count } else { (first_here + count - 1) % count };
+                let row = at(next);
+                let found = hits(row);
+                (row, if forward { found.first() } else { found.last() }.copied().unwrap_or(0))
+            })
+        };
+        if let Some(to) = to {
+            (self.anchor, self.head) = (Some(to), to);
+            self.reveal(to);
+            self.selected(cx);
+            cx.notify();
+        }
+    }
+
+    /// Adds up the selection, once it has stayed the same for a moment.
+    fn selected(&mut self, cx: &mut Context<Self>) {
+        const PAUSE: Duration = Duration::from_millis(120);
+        if let Some(old) = self.summing.take() {
+            old.store(true, Relaxed);
+        }
+        if self.summary.take().is_some() {
+            cx.emit(GridEvent::Changed);
+        }
+        let Some(area) = self.selection().filter(|a| a.rows.end() > a.rows.start() || a.columns.end() > a.columns.start()) else { return };
+        let stop = Stop::default();
+        self.summing = Some(stop.clone());
+        let view = self.view.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            if stop.load(Relaxed) {
+                return;
+            }
+            let s = stop.clone();
+            let sum = cx.background_executor().spawn(async move { summarize(&view, &area, &s) }).await;
+            let _ = this.update(cx, |g, cx| {
+                if !stop.load(Relaxed) {
+                    g.summary = sum.ok();
+                    cx.emit(GridEvent::Changed);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the whole value and hands it to the tab.
+    fn view_value(&mut self, cx: &mut Context<Self>) {
+        let (row, column) = self.head;
+        if self.anchor.is_none() || row >= self.view.rows() {
+            return;
+        }
+        let (view, name) = (self.view.clone(), shown_name(&self.set.columns()[column].name).to_string());
+        let read = cx.background_executor().spawn(async move { view.full_text(row, column) });
+        cx.spawn(async move |this, cx| {
+            let text = read.await;
+            let _ = this.update(cx, |_, cx| {
+                cx.emit(match text {
+                    Ok(t) => {
+                        GridEvent::Open { title: format!("{name}, row {}", grouped(row + 1)), text: t.unwrap_or_else(|| "NULL".into()) }
+                    }
+                    Err(e) => GridEvent::Failed(format!("The value could not be read: {e}")),
+                });
+            });
+        })
+        .detach();
     }
 
     // ---- Input ---------------------------------------------------------------
 
-    fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Selects what a right click is about, so that the menu can act on it.
+    fn right_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus(window, cx);
         let b = self.bounds.get();
         let (x, y) = (f32::from(e.position.x - b.origin.x), f32::from(e.position.y - b.origin.y));
-        let ((w, h), gutter) = (self.view(), self.gutter());
-        let rows = self.set.rows();
+        if self.view.rows() == 0 || x < self.gutter() {
+            return;
+        }
+        let at = self.cell_at(e.position);
+        let inside = self.selection().is_some_and(|s| s.rows.contains(&at.0) && s.columns.contains(&at.1));
+        if y < HEAD {
+            (self.anchor, self.head) = (Some((self.view.rows() - 1, at.1)), (0, at.1));
+        } else if !inside {
+            (self.anchor, self.head) = (Some(at), at);
+        }
+        self.selected(cx);
+        cx.notify();
+    }
+
+    fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.press(e, window, cx);
+        self.selected(cx);
+    }
+
+    fn press(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
+        let b = self.bounds.get();
+        let (x, y) = (f32::from(e.position.x - b.origin.x), f32::from(e.position.y - b.origin.y));
+        let ((w, h), gutter) = (self.room(), self.gutter());
+        let rows = self.view.rows();
         cx.notify();
         if x >= gutter + w && y >= HEAD {
             if let Some((top, size)) = self.thumb_v() {
@@ -228,9 +588,23 @@ impl Grid {
             }
             let at = f64::from(x - gutter) + self.x;
             if let Some(i) = (0..columns).find(|i| (self.edges[i + 1] - at).abs() < 4.0) {
+                if e.click_count == 2 {
+                    let width = self.fitting(i, self.row, 2000, &glyphs(window)).min(self.room().0);
+                    self.set_width(i, width);
+                    return;
+                }
                 self.drag = Some(Drag::Column { index: i, from: x, width: (self.edges[i + 1] - self.edges[i]) as f32 });
             } else if rows > 0 && at < self.width() {
                 let c = self.cell_at(e.position).1;
+                if e.click_count == 2 {
+                    // Ascending, descending, then as it came.
+                    let next = match self.sort.filter(|s| s.column == c) {
+                        None => Some(false),
+                        Some(s) => (!s.descending).then_some(true),
+                    };
+                    self.sort_by(c, next, cx);
+                    return;
+                }
                 let from = if e.modifiers.shift { self.anchor.map_or(c, |a| a.1) } else { c };
                 (self.anchor, self.head) = (Some((0, from)), (rows - 1, c));
             }
@@ -248,6 +622,10 @@ impl Grid {
                 self.anchor = Some(at);
             }
             self.head = at;
+            if e.click_count == 2 {
+                self.view_value(cx);
+                return;
+            }
             self.drag = Some(Drag::Cells);
         }
     }
@@ -255,7 +633,7 @@ impl Grid {
     fn drag_to(&mut self, p: Point<Pixels>) {
         let b = self.bounds.get();
         let (x, y) = (f32::from(p.x - b.origin.x), f32::from(p.y - b.origin.y));
-        let (w, h) = self.view();
+        let (w, h) = self.room();
         match self.drag {
             Some(Drag::Cells) => {
                 self.head = self.cell_at(p);
@@ -263,15 +641,12 @@ impl Grid {
                 self.reveal(self.head);
             }
             Some(Drag::Column { index, from, width }) => {
-                let mut edges = (*self.edges).clone();
-                let change = f64::from((width + x - from).max(MIN_COLUMN)) - (edges[index + 1] - edges[index]);
-                edges[index + 1..].iter_mut().for_each(|e| *e += change);
-                self.edges = Rc::new(edges);
+                self.set_width(index, width + x - from);
             }
             Some(Drag::Vertical { grab }) => {
                 if let Some((_, size)) = self.thumb_v() {
                     let part = f64::from(((y - HEAD - grab) / (h - size)).clamp(0.0, 1.0));
-                    let top = part * (self.set.rows() as f64 - f64::from(h / ROW));
+                    let top = part * (self.view.rows() as f64 - f64::from(h / ROW));
                     (self.row, self.offset) = (top as u64, (top.fract() * f64::from(ROW)) as f32);
                 }
             }
@@ -287,18 +662,18 @@ impl Grid {
     }
 
     fn select_all(&mut self) {
-        if self.set.rows() > 0 {
-            (self.anchor, self.head) = (Some((0, 0)), (self.set.rows() - 1, self.set.columns().len() - 1));
+        if self.view.rows() > 0 {
+            (self.anchor, self.head) = (Some((0, 0)), (self.view.rows() - 1, self.set.columns().len() - 1));
         }
     }
 
     fn key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
-        let (rows, columns) = (self.set.rows(), self.set.columns().len());
+        let (rows, columns) = (self.view.rows(), self.set.columns().len());
         let m = e.keystroke.modifiers;
         if rows == 0 || m.alt {
             return;
         }
-        let page = ((self.view().1 / ROW) as u64).max(2) - 1;
+        let page = ((self.room().1 / ROW) as u64).max(2) - 1;
         let (r, c) = self.head;
         let to = match (e.keystroke.key.as_str(), m.control) {
             ("up", false) => (r.saturating_sub(1), c),
@@ -323,22 +698,115 @@ impl Grid {
         }
         self.head = to;
         self.reveal(to);
+        self.selected(cx);
         cx.stop_propagation();
         cx.notify();
     }
 
     /// Copies off the UI thread, since the selection may be millions of rows.
-    fn copy(&mut self, headers: bool, cx: &mut Context<Self>) {
+    fn copy(&mut self, format: Format, headers: bool, cx: &mut Context<Self>) {
         let Some(area) = self.selection() else { return };
-        let set = self.set.clone();
-        let text = cx.background_executor().spawn(async move { tab_separated(&set, &area, headers) });
-        cx.spawn(async move |_, cx| {
-            if let Ok(text) = text.await {
-                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+        let view = self.view.clone();
+        let text = cx.background_executor().spawn(async move { to_string(&view, &area, format, headers, &Job::default()) });
+        cx.spawn(async move |this, cx| match text.await {
+            Ok(text) => cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text))),
+            Err(e) => {
+                let _ = this.update(cx, |_, cx| cx.emit(GridEvent::Failed(format!("The cells could not be copied: {e}"))));
             }
         })
         .detach();
     }
+
+    fn find_bar(&self, f: &Finder, cx: &mut Context<Self>) -> impl IntoElement {
+        let found = if f.only { self.view.rows() } else { f.matches.len() as u64 };
+        let note = if !self.can_arrange() {
+            "Available when the query has finished".into()
+        } else if f.text.is_empty() {
+            String::new()
+        } else if self.arranging.is_some() {
+            "Searching...".into()
+        } else if found == 1 {
+            "1 row".into()
+        } else {
+            format!("{} rows", grouped(found))
+        };
+        let step = |id: &'static str, label: &'static str, tip: &'static str| Button::new(id).label(label).tooltip(tip).small().ghost();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .key_context("GridFinder")
+            .on_action(cx.listener(|g, _: &gpui_kit::base::input::Escape, window, cx| g.close_finder(window, cx)))
+            .child(div().w(px(260.0)).child(Input::new(&f.input).small()))
+            .child(
+                step("find-previous", "Previous", "Previous match (Shift+Enter)")
+                    .disabled(found == 0)
+                    .on_click(cx.listener(|g, _, _, cx| g.next_match(false, cx))),
+            )
+            .child(
+                step("find-next", "Next", "Next match (Enter)")
+                    .disabled(found == 0)
+                    .on_click(cx.listener(|g, _, _, cx| g.next_match(true, cx))),
+            )
+            .child({
+                let b = Button::new("find-only").label("Only matching rows").small().aria_selected(f.only);
+                let b = if f.only { b.primary() } else { b.ghost() };
+                b.on_click(cx.listener(|g, _, _, cx| {
+                    if let Some(f) = &mut g.finder {
+                        f.only = !f.only;
+                    }
+                    if g.can_arrange() {
+                        g.rearrange(cx);
+                    }
+                }))
+            })
+            .child(div().px_2().text_xs().text_color(cx.theme().muted_foreground).child(note))
+            .child(div().flex_1())
+            .child(step("find-close", "Close", "Close (Esc)").on_click(cx.listener(|g, _, window, cx| g.close_finder(window, cx))))
+    }
+
+    fn menu(&self, menu: PopupMenu) -> PopupMenu {
+        let (arrange, changed) = (self.can_arrange(), self.sort.is_some() || !self.filters.is_empty() || self.view.is_arranged());
+        menu.action_context(self.focus.clone())
+            .menu("Copy", Box::new(Copy))
+            .menu("Copy with headers", Box::new(CopyWithHeaders))
+            .menu("Copy as CSV", Box::new(CopyCsv))
+            .menu("Copy as JSON", Box::new(CopyJson))
+            .menu("Copy as Markdown", Box::new(CopyMarkdown))
+            .menu("Copy as INSERT", Box::new(CopyInsert))
+            .menu("Copy as IN list", Box::new(CopyInList))
+            .separator()
+            .menu("View value", Box::new(ViewValue))
+            .menu("Find...", Box::new(FindInResults))
+            .separator()
+            .menu_with_enable("Sort ascending", Box::new(SortAscending), arrange)
+            .menu_with_enable("Sort descending", Box::new(SortDescending), arrange)
+            .menu_with_enable("Show only this value", Box::new(KeepValue), arrange)
+            .menu_with_enable("Hide this value", Box::new(DropValue), arrange)
+            .menu_with_enable("Clear sorting and filters", Box::new(ShowAllRows), changed)
+            .separator()
+            .menu("Export to CSV...", Box::new(ExportCsv))
+            .menu("Export to Excel...", Box::new(ExportExcel))
+            .menu("Export to JSON...", Box::new(ExportJson))
+    }
+}
+
+/// Digits in groups of three.
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl Render for Grid {
@@ -347,7 +815,10 @@ impl Render for Grid {
         self.measure(&glyphs);
         self.clamp();
         let paint = Painter {
-            set: self.set.clone(),
+            data: self.view.clone(),
+            sort: self.sort,
+            filtered: self.filters.iter().filter_map(|f| f.column).collect(),
+            needle: self.finder.as_ref().filter(|f| !f.text.is_empty()).map(|f| f.needle.clone()),
             edges: self.edges.clone(),
             row: self.row,
             offset: self.offset,
@@ -357,23 +828,38 @@ impl Render for Grid {
             gutter: self.gutter(),
             vertical: self.thumb_v(),
             sideways: self.thumb_h(),
-            view: self.view(),
+            view: self.room(),
             focused: self.focus.is_focused(window),
             glyphs,
         };
         let bounds = self.bounds.clone();
         let resizing = matches!(self.drag, Some(Drag::Column { .. }));
-        div()
+        let me = cx.entity().downgrade();
+        let cells = div()
+            .id("cells")
             .size_full()
             .key_context("Grid")
             .track_focus(&self.focus)
             .when(resizing, |d| d.cursor_col_resize())
-            .on_action(cx.listener(|g, _: &Copy, _, cx| g.copy(false, cx)))
-            .on_action(cx.listener(|g, _: &CopyWithHeaders, _, cx| g.copy(true, cx)))
+            .on_action(cx.listener(|g, _: &Copy, _, cx| g.copy(Format::Tabs, false, cx)))
+            .on_action(cx.listener(|g, _: &CopyWithHeaders, _, cx| g.copy(Format::Tabs, true, cx)))
+            .on_action(cx.listener(|g, _: &CopyCsv, _, cx| g.copy(Format::Csv, true, cx)))
+            .on_action(cx.listener(|g, _: &CopyJson, _, cx| g.copy(Format::Json, true, cx)))
+            .on_action(cx.listener(|g, _: &CopyMarkdown, _, cx| g.copy(Format::Markdown, true, cx)))
+            .on_action(cx.listener(|g, _: &CopyInsert, _, cx| g.copy(Format::Insert, true, cx)))
+            .on_action(cx.listener(|g, _: &CopyInList, _, cx| g.copy(Format::InList, false, cx)))
             .on_action(cx.listener(|g, _: &SelectAll, _, cx| {
                 g.select_all();
+                g.selected(cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|g, _: &ViewValue, _, cx| g.view_value(cx)))
+            .on_action(cx.listener(|g, _: &SortAscending, _, cx| g.sort_by(g.head.1, Some(false), cx)))
+            .on_action(cx.listener(|g, _: &SortDescending, _, cx| g.sort_by(g.head.1, Some(true), cx)))
+            .on_action(cx.listener(|g, _: &KeepValue, _, cx| g.filter_by_value(true, cx)))
+            .on_action(cx.listener(|g, _: &DropValue, _, cx| g.filter_by_value(false, cx)))
+            .on_action(cx.listener(|g, _: &ShowAllRows, _, cx| g.show_all(cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::right_mouse_down))
             .on_key_down(cx.listener(|g, e: &KeyDownEvent, _, cx| g.key(e, cx)))
             .on_scroll(cx.listener(|g, e: &ScrollEvent, _, cx| {
                 let d = e.delta.pixel_delta(px(ROW * 3.0));
@@ -394,7 +880,11 @@ impl Render for Grid {
             .on_mouse_move(cx.listener(|g, e: &MouseMoveEvent, _, cx| {
                 if g.drag.is_some() {
                     if e.pressed_button == Some(MouseButton::Left) {
-                        g.drag_to(e.position)
+                        let before = g.head;
+                        g.drag_to(e.position);
+                        if g.head != before {
+                            g.selected(cx);
+                        }
                     } else {
                         g.drag = None
                     }
@@ -415,12 +905,26 @@ impl Render for Grid {
                 )
                 .size_full(),
             )
+            .context_menu(move |menu, _, cx| match me.upgrade() {
+                Some(g) => g.read(cx).menu(menu),
+                None => menu,
+            });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .on_action(cx.listener(|g, _: &FindInResults, window, cx| g.open_finder(window, cx)))
+            .children(self.finder.as_ref().map(|f| self.find_bar(f, cx).into_any_element()))
+            .child(div().flex_1().min_h_0().child(cells))
     }
 }
 
 /// Everything one frame needs.
 struct Painter {
-    set: Arc<ResultSet>,
+    data: View,
+    sort: Option<Sort>,
+    filtered: Vec<usize>,
+    needle: Option<Needle>,
     edges: Rc<Vec<f64>>,
     row: u64,
     offset: f32,
@@ -455,15 +959,15 @@ impl Painter {
         }
         let t = cx.theme();
         let (back, fore, dim, line, head, pick) = (t.background, t.foreground, t.muted_foreground, t.border, t.table_head, t.selection);
-        let (thumb, ring) = (t.scrollbar_thumb, t.ring);
+        let (thumb, ring, mark) = (t.scrollbar_thumb, t.ring, t.warning);
         let (ox, oy, w, h) = (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height));
         let (cells_x, cells_y) = (ox + self.gutter, oy + HEAD);
         let (view_w, view_h) = self.view;
         window.paint_quad(fill(b, back));
 
-        let rows = (((view_h + self.offset) / ROW).ceil() as u64).min(self.set.rows().saturating_sub(self.row));
+        let rows = (((view_h + self.offset) / ROW).ceil() as u64).min(self.data.rows().saturating_sub(self.row));
         let first = self.edges.partition_point(|e| *e <= self.x).saturating_sub(1);
-        let last = self.edges.partition_point(|e| *e < self.x + f64::from(view_w)).min(self.set.columns().len());
+        let last = self.edges.partition_point(|e| *e < self.x + f64::from(view_w)).min(self.data.columns().len());
         let left = |c: usize| cells_x + (self.edges[c] - self.x) as f32;
         let top = |i: u64| cells_y - self.offset + i as f32 * ROW;
         let wide = |c: usize| (self.edges[c + 1] - self.edges[c]) as f32;
@@ -484,9 +988,14 @@ impl Painter {
             }
             for c in first..last {
                 window.paint_quad(fill(rect(left(c) + wide(c) - 1.0, cells_y, 1.0, top(rows) - cells_y), line.opacity(0.5)));
-                let number = self.set.columns()[c].ty.is_number();
+                let number = self.data.columns()[c].ty.is_number();
                 for i in 0..rows {
-                    let state = self.set.text(self.row + i, c, CELL_TEXT, &mut text);
+                    let state = self.data.text(self.row + i, c, CELL_TEXT, &mut text);
+                    let found = self.needle.as_ref().is_some_and(|n| matches!(state, Cell::Value | Cell::Cut(_)) && n.is_in(&text));
+                    if found {
+                        let b = rect(left(c) + 2.0, top(i) + 2.0, wide(c) - 5.0, ROW - 5.0);
+                        window.paint_quad(fill(b, mark.opacity(0.35)).corner_radii(px(2.0)));
+                    }
                     let (s, color) = match state {
                         Cell::Null => ("NULL", dim),
                         Cell::Unreadable => ("(could not be read)", dim),
@@ -502,9 +1011,19 @@ impl Painter {
         clip(rect(ox, oy, w, HEAD), window, |window| window.paint_quad(fill(rect(ox, oy, w, HEAD), head)));
         clip(rect(cells_x, oy, view_w, HEAD), window, |window| {
             for c in first..last {
-                let name = &self.set.columns()[c].name;
+                let name = &self.data.columns()[c].name;
                 let (name, color) = (shown_name(name), if name.is_empty() { dim } else { fore });
-                self.text(name, left(c) + PAD, oy, wide(c) - 2.0 * PAD, HEAD, false, color, window, cx);
+                let sign = match self.sort.filter(|s| s.column == c) {
+                    Some(s) if s.descending => " \u{25BC}",
+                    Some(_) => " \u{25B2}",
+                    None => "",
+                };
+                let sign = format!("{sign}{}", if self.filtered.contains(&c) { " \u{2022}" } else { "" });
+                let room = if sign.is_empty() { 0.0 } else { 14.0 * (sign.chars().count() / 2) as f32 };
+                self.text(name, left(c) + PAD, oy, wide(c) - 2.0 * PAD - room, HEAD, false, color, window, cx);
+                if !sign.is_empty() {
+                    self.text(&sign, left(c) + wide(c) - PAD - room, oy, room, HEAD, false, dim, window, cx);
+                }
                 window.paint_quad(fill(rect(left(c) + wide(c) - 1.0, oy + 5.0, 1.0, HEAD - 10.0), line));
             }
         });
@@ -611,7 +1130,7 @@ mod tests {
     fn grid(rows: u64, cx: &mut TestAppContext) -> (Entity<Grid>, &mut VisualTestContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::keys(cx);
+            bind(&local::Settings::default(), cx);
         });
         let columns = [("Id", Type::Integer), ("Name", Type::Text), ("Note", Type::Text)];
         let columns = columns.map(|(n, ty)| Column { name: n.into(), type_name: String::new(), ty, nullable: true });
@@ -672,7 +1191,7 @@ mod tests {
         cx.simulate_keystrokes("ctrl-end ctrl-c");
         assert_eq!(copied(cx), "سلام");
         g.read_with(cx, |g, _| {
-            let shown = g.row + (g.view().1 / ROW).ceil() as u64;
+            let shown = g.row + (g.room().1 / ROW).ceil() as u64;
             assert!(shown >= 99_999 && g.row < 100_000, "the last row is on screen: {}", g.row);
         });
         cx.simulate_keystrokes("ctrl-home up left ctrl-c");
@@ -751,5 +1270,96 @@ mod tests {
             cx.simulate_click(p, Modifiers::none());
         }
         assert_eq!(g.read_with(cx, |g, _| g.selection()), None);
+    }
+
+    fn settle(g: &Entity<Grid>, cx: &mut VisualTestContext) {
+        let start = std::time::Instant::now();
+        while g.read_with(cx, |g, _| g.arranging.is_some()) {
+            cx.run_until_parked();
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn sorts_and_filters_what_is_shown(cx: &mut TestAppContext) {
+        let (g, cx) = grid(1000, cx);
+        let first = at(&g, 0, 0, cx);
+        cx.simulate_click(first, Modifiers::none());
+        cx.dispatch_action(SortDescending);
+        settle(&g, cx);
+        cx.simulate_keystrokes("ctrl-home ctrl-c");
+        assert_eq!(copied(cx), "1000");
+        // Its note is the text that every other row has. Hide those.
+        cx.simulate_keystrokes("right right ctrl-c");
+        assert_eq!(copied(cx), "سلام");
+        cx.dispatch_action(DropValue);
+        settle(&g, cx);
+        assert_eq!(g.read_with(cx, |g, _| (g.view.rows(), g.status().unwrap())), (500, "500 of 1,000 rows shown".into()));
+        cx.simulate_keystrokes("ctrl-home ctrl-c");
+        assert_eq!(copied(cx), "999");
+        cx.dispatch_action(ShowAllRows);
+        settle(&g, cx);
+        cx.simulate_keystrokes("ctrl-home ctrl-c");
+        assert_eq!((copied(cx).as_str(), g.read_with(cx, |g, _| g.view.rows())), ("1", 1000));
+    }
+
+    #[gpui::test]
+    fn finds_cells_and_can_hide_the_rest(cx: &mut TestAppContext) {
+        let (g, cx) = grid(1000, cx);
+        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_input("NAME 99");
+        settle(&g, cx);
+        assert_eq!(g.read_with(cx, |g, _| g.finder.as_ref().unwrap().matches.len()), 11);
+        let mut go = |keys: &str| {
+            cx.simulate_keystrokes(keys);
+            g.read_with(cx, |g, _| g.head)
+        };
+        assert_eq!(go("enter"), (98, 1));
+        assert_eq!(go("enter"), (989, 1));
+        assert_eq!(go("shift-enter"), (98, 1));
+        assert_eq!(go("shift-enter"), (998, 1), "around the end");
+        assert_eq!(go("enter"), (98, 1));
+        g.update(cx, |g, cx| {
+            g.finder.as_mut().unwrap().only = true;
+            g.rearrange(cx);
+        });
+        settle(&g, cx);
+        assert_eq!(g.read_with(cx, |g, _| g.view.rows()), 11);
+        cx.simulate_keystrokes("escape");
+        settle(&g, cx);
+        assert!(g.read_with(cx, |g, _| g.finder.is_none() && g.view.rows() == 1000));
+    }
+
+    #[gpui::test]
+    fn the_selection_is_added_up(cx: &mut TestAppContext) {
+        let (g, cx) = grid(10, cx);
+        let (from, to) = (at(&g, 0, 0, cx), at(&g, 3, 0, cx));
+        cx.simulate_click(from, Modifiers::none());
+        settle(&g, cx);
+        assert_eq!(g.read_with(cx, |g, _| g.status()), None, "one cell needs no totals");
+        cx.simulate_click(to, Modifiers { shift: true, ..Default::default() });
+        settle(&g, cx);
+        assert_eq!(g.read_with(cx, |g, _| g.status()).unwrap(), "Count: 4   Sum: 10   Average: 2.5   Min: 1  Max: 4");
+    }
+
+    #[gpui::test]
+    fn whole_values_are_handed_over(cx: &mut TestAppContext) {
+        let (g, cx) = grid(10, cx);
+        let seen = Rc::new(RefCell::new(vec![]));
+        let s = seen.clone();
+        let _listening = cx.update(|_, cx| {
+            cx.subscribe(&g, move |_, e: &GridEvent, _| {
+                if let GridEvent::Open { title, text } = e {
+                    s.borrow_mut().push(format!("{title}: {text}"));
+                }
+            })
+        });
+        let p = at(&g, 1, 1, cx);
+        cx.simulate_click(p, Modifiers::none());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(*seen.borrow(), ["Name, row 2: name 2"]);
     }
 }

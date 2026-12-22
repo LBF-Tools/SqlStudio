@@ -86,6 +86,8 @@ pub fn statements(src: &str, t: &[Token]) -> Vec<Range<usize>> {
                             s.main = w
                         }
                         "SET" => s.set = true,
+                        // `DECLARE c CURSOR FOR WITH ...` goes on like any other CTE.
+                        "WITH" if s.verb == "DECLARE" => s.verb = w,
                         _ => {}
                     }
                 }
@@ -209,15 +211,20 @@ fn begins_new(src: &str, t: &[Token], i: usize, w: &str, s: &State) -> bool {
                     | "CUBE"
             );
             let shape = t.get(i + 2).is_some_and(|n| n.kind == Kind::Open || word(Some(n)) == "AS");
-            !feeds && named && !option && shape
+            !feeds && named && !option && shape && !(verb == "DECLARE" && before == "FOR")
         }
         "ALTER" | "DROP" => {
-            verb != "ALTER" || !matches!(after.as_str(), "COLUMN" | "CONSTRAINT" | "PERIOD" | "INDEX" | "MEMBER" | "PARTITION")
+            let part = matches!(
+                after.as_str(),
+                "COLUMN" | "CONSTRAINT" | "PERIOD" | "INDEX" | "MEMBER" | "PARTITION" | "FILE" | "ENCRYPTION" | "CONTRACT"
+            );
+            verb != "ALTER" || !(part || prev.kind == Kind::Comma)
         }
+        "ROLLBACK" => !(verb == "ALTER" && before == "WITH"),
         "EXEC" | "EXECUTE" => !(feeds || before == "WITH" || (ddl && prev.kind == Kind::Comma)),
         "IF" => !(verb == "DROP" && after == "EXISTS"),
         "FETCH" => !matches!(before, "ROW" | "ROWS"),
-        "MERGE" => after != "JOIN" && after != "UNION",
+        "MERGE" => after != "JOIN" && after != "UNION" && !(verb == "ALTER" && prev.kind == Kind::Close),
         "BEGIN" | "END" | "ELSE" => true,
         _ => prev.kind != Kind::Dot,
     }
@@ -253,6 +260,12 @@ mod tests {
             "GRANT SELECT, INSERT ON dbo.T TO u",
             "SELECT a FROM dbo.T INNER MERGE JOIN dbo.U ON 1 = 1 OPTION (USE HINT ('x'))",
             "CREATE TRIGGER t ON dbo.T AFTER INSERT, UPDATE, DELETE AS",
+            "ALTER DATABASE d SET SINGLE_USER WITH ROLLBACK IMMEDIATE",
+            "ALTER DATABASE d SET SINGLE_USER WITH ROLLBACK AFTER 10 SECONDS",
+            "DECLARE c CURSOR FOR WITH a (x) AS (SELECT 1) SELECT x FROM a",
+            "ALTER PARTITION FUNCTION f () MERGE RANGE (10)",
+            "ALTER MASTER KEY DROP ENCRYPTION BY PASSWORD = 'x'",
+            "ALTER SERVICE s (ADD CONTRACT a, DROP CONTRACT b)",
         ] {
             assert_eq!(cut(s), s);
         }

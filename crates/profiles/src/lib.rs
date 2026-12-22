@@ -27,6 +27,11 @@ pub struct Profile {
     pub user: Option<String>,
     pub encryption: Encrypt,
     pub trust_certificate: bool,
+    /// Shown in red, and risky statements ask first. Applies to every
+    /// connection to the same server.
+    pub production: bool,
+    /// Queries run here are not written to the history.
+    pub no_history: bool,
     /// Seconds since 1970, for sorting by last use.
     pub last_used: u64,
 }
@@ -76,8 +81,12 @@ impl Profile {
         }
     }
 
+    fn same_server(&self, other: &Self) -> bool {
+        self.server.eq_ignore_ascii_case(&other.server)
+    }
+
     fn same_place(&self, other: &Self) -> bool {
-        self.server.eq_ignore_ascii_case(&other.server) && self.database.eq_ignore_ascii_case(&other.database) && self.user == other.user
+        self.same_server(other) && self.database.eq_ignore_ascii_case(&other.database) && self.user == other.user
     }
 }
 
@@ -89,10 +98,9 @@ pub struct Profiles {
 }
 
 impl Profiles {
-    /// The user's own list.
-    pub fn load() -> io::Result<Self> {
-        let dir = std::env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))?;
-        Self::open(&Path::new(&dir).join(APP_ID).join("connections.json"))
+    /// The list in the app's data folder.
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        Self::open(&dir.join("connections.json"))
     }
 
     /// A missing file is an empty list. An unreadable one is an error, so it is
@@ -130,6 +138,9 @@ impl Profiles {
                 self.list.push(profile.clone());
             }
         }
+        for p in self.list.iter_mut().filter(|p| p.same_server(&profile)) {
+            p.production = profile.production;
+        }
         self.sort();
         self.save()?;
         match (&profile.user, password) {
@@ -149,22 +160,60 @@ impl Profiles {
         secret::read(id)
     }
 
+    /// How a server is marked: production, and without history. `None` for a
+    /// server that was never used.
+    pub fn marks(&self, server: &str) -> Option<(bool, bool)> {
+        self.list.iter().find(|p| p.server.eq_ignore_ascii_case(server.trim())).map(|p| (p.production, p.no_history))
+    }
+
+    /// Fills in what is known about a connection made elsewhere, for example on
+    /// the command line: its marks, and the saved password if it has one.
+    pub fn complete(&self, profile: &mut Profile) -> Option<String> {
+        if let Some((production, no_history)) = self.marks(&profile.server) {
+            (profile.production, profile.no_history) = (production, no_history);
+        }
+        // Another database on the same server uses the same sign-in.
+        let place = self.list.iter().filter(|p| p.same_server(profile) && p.user == profile.user);
+        let found = place.max_by_key(|p| p.same_place(profile))?;
+        profile.no_history = found.no_history;
+        self.password(&found.id)
+    }
+
     fn sort(&mut self) {
         self.list.sort_by_key(|p| std::cmp::Reverse(p.last_used));
     }
 
     /// Writes a new file and swaps it in, so a crash cannot leave half a list.
     fn save(&self) -> io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let new = self.path.with_extension("json.new");
-        let mut f = std::fs::File::create(&new)?;
-        f.write_all(&serde_json::to_vec_pretty(&self.list)?)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(new, &self.path)
+        write_safely(&self.path, &serde_json::to_vec_pretty(&self.list)?)
     }
+}
+
+/// The app's data folder for this user.
+pub fn data_folder() -> io::Result<PathBuf> {
+    let dir = std::env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))?;
+    Ok(Path::new(&dir).join(APP_ID))
+}
+
+/// Writes beside the file and swaps it in, so that a crash or a full disk
+/// leaves the old file whole.
+pub fn write_safely(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.new", std::process::id()));
+    let new = path.with_file_name(name);
+    let written = (|| {
+        let mut f = std::fs::File::create(&new)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    let swapped = written.and_then(|()| std::fs::rename(&new, path));
+    if swapped.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    swapped
 }
 
 #[cfg(test)]
@@ -207,6 +256,24 @@ mod tests {
         p.remember(sql("ONE"), None).unwrap();
         let p = Profiles::open(&t.0).unwrap();
         assert_eq!((p.list().len(), p.list()[0].title()), (1, "Shop"));
+    }
+
+    #[test]
+    fn marks_belong_to_the_server() {
+        let t = Temp::new("marks");
+        let mut p = Profiles::open(&t.0).unwrap();
+        p.remember(sql("one"), Some("secret")).unwrap();
+        p.remember(Profile { database: "Shop".into(), production: true, ..sql("One") }, None).unwrap();
+        assert!(p.list().iter().all(|p| p.production));
+        let mut new = Profile { database: "Other".into(), ..sql("ONE") };
+        assert_eq!(p.complete(&mut new), None, "the latest entry has no password");
+        assert!(new.production);
+        let mut same = sql("one");
+        assert_eq!(p.complete(&mut same).as_deref(), Some("secret"));
+        assert_eq!(p.complete(&mut sql("two")), None);
+        for id in p.list().iter().map(|p| p.id.clone()).collect::<Vec<_>>() {
+            p.remove(&id).unwrap();
+        }
     }
 
     #[test]

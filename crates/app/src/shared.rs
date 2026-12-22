@@ -1,0 +1,63 @@
+//! What every part of the window needs: settings, history and the data folder.
+
+use gpui_kit::{App, BorrowAppContext as _, Global};
+use local::{Entry, History, Recent, Settings, SettingsFile};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+pub struct Shared {
+    /// `%LocalAppData%\MsSqlDevClient`, or a temporary folder in tests.
+    pub folder: PathBuf,
+    pub file: SettingsFile,
+    pub recent: Recent,
+    /// Filled in by a background thread, since the file may be large.
+    pub history: Arc<Mutex<Option<History>>>,
+}
+
+impl Global for Shared {}
+
+impl Shared {
+    /// Returns a message for the user if the settings have a mistake.
+    pub fn load(folder: PathBuf, cx: &mut App) -> Option<String> {
+        let (file, error) = SettingsFile::load(&folder.join("settings.json"));
+        let (history, limits, path) = (Arc::new(Mutex::new(None)), file.settings.history, folder.join("history.jsonl"));
+        let h = history.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut h = h.lock().unwrap_or_else(PoisonError::into_inner);
+                *h = History::open(&path, limits.entries, limits.megabytes << 20).ok();
+            })
+            .detach();
+        cx.set_global(Self { recent: Recent::load(&folder.join("recent.json")), folder, file, history });
+        error
+    }
+
+    pub fn settings(cx: &App) -> &Settings {
+        &cx.global::<Self>().file.settings
+    }
+
+    /// Changes one setting in the file.
+    pub fn set(key: &str, value: impl Into<serde_json::Value>, cx: &mut App) -> Result<(), String> {
+        cx.update_global(|s: &mut Self, _| s.file.set(key, value.into()))
+    }
+
+    pub fn remember_file(path: &std::path::Path, cx: &mut App) {
+        cx.update_global(|s: &mut Self, _| s.recent.add(path));
+    }
+
+    /// Adds to the history without making the window wait for the disk.
+    pub fn record(e: Entry, cx: &mut App) {
+        let s = cx.global::<Self>();
+        if !s.file.settings.history.enabled {
+            return;
+        }
+        let h = s.history.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Some(h) = h.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+                    let _ = h.add(e);
+                }
+            })
+            .detach();
+    }
+}

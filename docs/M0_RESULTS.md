@@ -124,3 +124,15 @@ Deliberate differences from ScriptDom: `END`, `ELSE` and `BEGIN CATCH` start the
 - Any server other than LocalDB 2025
 - TCP, certificates, encryption and older server versions
 - Remote Desktop, second monitor, 150% scaling
+
+### Update from M2: early cancels under load
+
+The full test run failed now and then because a cancel had no effect. Two causes, both measured:
+
+| Case | Before | Now |
+|---|---|---|
+| Our process gets no CPU for 60 to 120 ms before it sends | 21 of 24 cancels ignored | none, because the time counts from when the batch has been sent |
+| Cancel while a 30-million-character script is being sent | connection lost | cancelled, connection kept |
+| Three test suites at once on a busy computer, 120 early cancels per round | failed in 2 of 5 rounds | no failure in 29 rounds |
+
+The hold is a margin, not a guarantee. If a server needs longer than that to begin a batch, Stop works from the second press on: it disconnects.

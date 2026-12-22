@@ -20,6 +20,12 @@ foreach (var f in args.Skip(1)) {
   string Before(int o) => sql.Substring(Math.Max(0, o - 70), Math.Min(70, o)).Replace("\r", "").Replace("\n", "~").Replace("    ", " ").Replace("  ", " ");
   foreach (var x in extraS.Where(x => char.IsLetter(sql[x]) && !System.Text.RegularExpressions.Regex.IsMatch(sql.Substring(x, 5), "^(END|ELSE|BEGIN)", System.Text.RegularExpressions.RegexOptions.IgnoreCase)).Take(5)) Console.WriteLine($"   EXTRA  {Before(x)} >>> {Show(x)[..Math.Min(26, Show(x).Length)]}");
   foreach (var x in missS.Take(3)) Console.WriteLine($"   MISSED {Before(x)} >>> {Show(x)[..Math.Min(26, Show(x).Length)]}");
+  // Whole statements, as "run current statement" cuts them. The final semicolon may differ.
+  var mineW = outp.Where(l => l[0] == 'W').Select(l => l.Split(' ')).Select(p => (map[int.Parse(p[1])], sql[..map[int.Parse(p[2])]].TrimEnd(';', ' ', '\r', '\n', '\t').Length)).ToHashSet();
+  var refW = ((TSqlScript)frag).Batches.SelectMany(b => b.Statements).Select(s => (s.StartOffset, sql[..(s.StartOffset + s.FragmentLength)].TrimEnd(';', ' ', '\r', '\n', '\t').Length)).ToList();
+  var missW = refW.Where(w => !mineW.Contains(w)).ToList();
+  Console.WriteLine($"   whole statements {refW.Count}, ours {mineW.Count}, differ {missW.Count}");
+  foreach (var w in missW.Take(4)) Console.WriteLine($"   WHOLE {Show(w.Item1)} ... {Show(Math.Max(0, w.Item2 - 40))}");
   File.Delete(tmp);
 }
 class Starts : TSqlFragmentVisitor { public HashSet<int> At = []; public override void Visit(TSqlStatement s) => At.Add(s.StartOffset); }

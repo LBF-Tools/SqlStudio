@@ -10,14 +10,14 @@ pub use options::{Auth, Encryption, Options, ParseError};
 
 use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
 use mssql_tds::connection::tds_client::{
-    BatchErrorMode, BufferedRowPoll, ExecuteOptions, InfoListener, ResultSet as _, StatementResult, TdsClient,
+    BatchErrorMode, BufferedRowPoll, ExecuteOptions, InfoListener, ResultSet as _, SentListener, StatementResult, TdsClient,
 };
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::{CancelHandle, EncryptionSetting};
 use mssql_tds::error::Error as Driver;
 use results::{ResultSet, Storage};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -28,8 +28,16 @@ const PUBLISH_EVERY: Duration = Duration::from_millis(15);
 /// can take a while. Giving up earlier would throw the connection away.
 const CONFIRM_CANCEL_SECONDS: u32 = 120;
 /// SQL Server ignores a cancel that arrives before it has begun the batch, and
-/// then runs the batch to its end. Measured on LocalDB 2025.
-const EARLIEST_CANCEL: Duration = Duration::from_millis(50);
+/// then runs the batch to its end. Counts from when the batch has been sent:
+/// sending takes a while for a large script, a slow network or a busy computer.
+///
+/// An idle LocalDB 2025 begins within 5 ms, but one under heavy load sometimes
+/// needed more than 50 ms. Nobody presses Stop within this time of starting, so
+/// a generous value costs nothing.
+const EARLIEST_CANCEL: Duration = Duration::from_millis(250);
+/// The server reads the whole batch before it begins, so large ones get more
+/// time: 50 ms for every million bytes.
+const BYTES_PER_MILLISECOND: usize = 20_000;
 
 /// Something the server sent, in the order it arrived.
 #[derive(Clone, Debug)]
@@ -131,18 +139,23 @@ impl Cancel {
         *self.0.borrow()
     }
 
-    /// Passes the request on to the driver, but not before `earliest`.
-    fn forward(&self, earliest: Instant) -> Forward {
+    /// Passes the request on to the driver. For a batch, `sent` says when it was
+    /// sent, and the request waits until some time after that.
+    fn forward(&self, sent: Option<(watch::Receiver<Option<Instant>>, Duration)>) -> Forward {
         let mut handle = CancelHandle::new();
         handle.set_cancel_timeout_secs(CONFIRM_CANCEL_SECONDS);
         let handle = Arc::new(handle);
         let (mut request, driver) = (self.0.subscribe(), handle.clone());
         // Its own task: a query that streams rows may not pause to look.
         let task = tokio::spawn(async move {
-            if request.wait_for(|c| *c).await.is_ok() {
-                tokio::time::sleep_until(earliest.into()).await;
-                driver.cancel();
+            if request.wait_for(|c| *c).await.is_err() {
+                return;
             }
+            if let Some((mut sent, wait)) = sent {
+                let Some(at) = sent.wait_for(Option::is_some).await.ok().and_then(|s| *s) else { return };
+                tokio::time::sleep_until((at + wait).into()).await;
+            }
+            driver.cancel();
         });
         Forward { handle, task }
     }
@@ -165,6 +178,10 @@ type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 pub struct Connection {
     client: TdsClient,
     emit: Emit,
+    /// Collects the events of a quiet request instead of emitting them.
+    quiet: Arc<Mutex<Option<Vec<Event>>>>,
+    /// When the current batch had been sent.
+    sent: watch::Sender<Option<Instant>>,
 }
 
 impl Connection {
@@ -192,12 +209,20 @@ impl Connection {
             Encryption::Strict => EncryptionSetting::Strict,
         };
         c.encryption_options.trust_server_certificate = o.trust_certificate;
-        let connecting = cancel.forward(Instant::now());
+        let connecting = cancel.forward(None);
         let mut client = TdsConnectionProvider {}.create_client(c, &o.server, Some(&connecting.handle)).await?;
-        client.execute(SESSION_SETTINGS.into(), ()).await?;
+        let settings = format!("{SESSION_SETTINGS} SET ARITHABORT {};", if o.like_application { "OFF" } else { "ON" });
+        client.execute(settings, ()).await?;
         client.close_query().await?;
 
-        let emit: Emit = Arc::new(emit);
+        let quiet = Arc::new(Mutex::new(None::<Vec<Event>>));
+        let q = quiet.clone();
+        let emit: Emit = Arc::new(move |e| {
+            if let Some(kept) = &mut *q.lock().unwrap_or_else(PoisonError::into_inner) {
+                return kept.push(e);
+            }
+            emit(e);
+        });
         let live = emit.clone();
         client.set_info_listener(Some(InfoListener::new(move |m| {
             // "Changed database context" and "Changed language": SSMS hides them too.
@@ -212,7 +237,23 @@ impl Connection {
                 }));
             }
         })));
-        Ok(Self { client, emit })
+        let sent = watch::Sender::new(None);
+        let s = sent.clone();
+        client.set_sent_listener(Some(SentListener::new(move || {
+            s.send_replace(Some(Instant::now()));
+        })));
+        Ok(Self { client, emit, quiet, sent })
+    }
+
+    /// Runs something the user did not write. What it produces is returned
+    /// instead of emitted, and the first server error becomes the result.
+    pub async fn run_quietly(&mut self, sql: &str, cancel: &Cancel) -> Result<Vec<Event>, Error> {
+        *self.quiet.lock().unwrap_or_else(PoisonError::into_inner) = Some(vec![]);
+        let done = self.run(sql, cancel, &Arc::new(Storage::new(1 << 20))).await;
+        let events = self.quiet.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
+        done?;
+        let error = events.iter().find_map(|e| if let Event::Message(m) = e { m.is_error().then(|| m.clone()) } else { None });
+        error.map_or(Ok(events), |m| Err(Error::Server(vec![m])))
     }
 
     /// Runs one batch to its end. Errors inside the batch are events, because
@@ -230,7 +271,9 @@ impl Connection {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let cancel = cancel.forward(Instant::now() + EARLIEST_CANCEL);
+        self.sent.send_replace(None);
+        let wait = EARLIEST_CANCEL + Duration::from_millis((sql.len() / BYTES_PER_MILLISECOND) as u64);
+        let cancel = cancel.forward(Some((self.sent.subscribe(), wait)));
         let options = ExecuteOptions { cancel: Some(&cancel.handle), on_error: BatchErrorMode::Continue, ..Default::default() };
         let mut next = self.client.execute(sql.into(), options).await;
         loop {
@@ -335,9 +378,9 @@ impl Connection {
     }
 }
 
-/// What SSMS sets on every query window. `ARITHABORT ON` matters most: it
-/// decides which cached plan a query gets.
+/// What SSMS sets on every query window, except `ARITHABORT`: applications
+/// leave that off, and it decides which cached plan a query gets.
 const SESSION_SETTINGS: &str = "SET ROWCOUNT 0; SET TEXTSIZE 2147483647; SET NOCOUNT OFF; SET CONCAT_NULL_YIELDS_NULL ON; \
-    SET ARITHABORT ON; SET LOCK_TIMEOUT -1; SET QUERY_GOVERNOR_COST_LIMIT 0; SET DEADLOCK_PRIORITY NORMAL; \
+    SET LOCK_TIMEOUT -1; SET QUERY_GOVERNOR_COST_LIMIT 0; SET DEADLOCK_PRIORITY NORMAL; \
     SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET ANSI_NULLS ON; SET ANSI_NULL_DFLT_ON ON; SET ANSI_PADDING ON; \
     SET ANSI_WARNINGS ON; SET CURSOR_CLOSE_ON_COMMIT OFF; SET IMPLICIT_TRANSACTIONS OFF; SET QUOTED_IDENTIFIER ON;";

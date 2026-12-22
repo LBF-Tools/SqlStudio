@@ -638,6 +638,22 @@ impl std::fmt::Debug for InfoListener {
     }
 }
 
+/// LOCAL PATCH (cancel while sending): see [`TdsClient::set_sent_listener`].
+pub struct SentListener(Box<dyn Fn() + Send + Sync>);
+
+impl SentListener {
+    /// Wraps a callback.
+    pub fn new(callback: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Box::new(callback))
+    }
+}
+
+impl std::fmt::Debug for SentListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SentListener")
+    }
+}
+
 /// Active TDS connection to a SQL Server instance.
 ///
 /// Created by [`TdsConnectionProvider::create_client()`](crate::connection_provider::tds_connection_provider::TdsConnectionProvider::create_client).
@@ -710,6 +726,8 @@ pub struct TdsClient {
     info_messages: Vec<SqlInfoMessage>,
     // LOCAL PATCH (live messages): called as each INFO token arrives.
     info_listener: Option<InfoListener>,
+    // LOCAL PATCH (cancel while sending): called when a batch has been sent.
+    sent_listener: Option<SentListener>,
     next_diagnostic_ordinal: u64,
     /// Whether the work most recently completed on this connection substituted
     /// a character the narrow encoding it was sent in could not represent.
@@ -912,6 +930,7 @@ impl TdsClient {
             return_values: Vec::new(),
             info_messages: Vec::new(),
             info_listener: None,
+            sent_listener: None,
             next_diagnostic_ordinal: 0,
             code_page_conversion_loss: false,
             prepared_param_encryption: HashMap::new(),
@@ -1984,6 +2003,10 @@ impl TdsClient {
         let serialize_result = batch.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         self.finish_send(serialize_result, message).await?;
+        // LOCAL PATCH (cancel while sending)
+        if let Some(listener) = &self.sent_listener {
+            (listener.0)();
+        }
         if let Some(start) = send_started {
             self.update_remaining_timeout(start);
         }
@@ -9485,6 +9508,13 @@ impl TdsClient {
     /// The listener runs on the reading task and must not block.
     pub fn set_info_listener(&mut self, listener: Option<InfoListener>) {
         self.info_listener = listener;
+    }
+
+    /// LOCAL PATCH (cancel while sending): calls `listener` when the last byte of
+    /// a query batch has been handed to the network. The server ignores a cancel
+    /// that comes right behind the batch, so callers need to know this moment.
+    pub fn set_sent_listener(&mut self, listener: Option<SentListener>) {
+        self.sent_listener = listener;
     }
 
     pub(crate) fn extend_info_messages(&mut self, messages: Vec<SqlInfoMessage>) {

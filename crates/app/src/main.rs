@@ -1,51 +1,43 @@
 //! A light, fast SQL Server client.
 #![windows_subsystem = "windows"]
 
+mod ask;
 mod bench;
+mod commands;
 mod connect;
+mod edit;
 mod grid;
 mod highlight;
+mod picker;
 mod query;
+mod shared;
+mod viewer;
 mod workspace;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use session::Engine;
+use shared::Shared;
+use std::path::PathBuf;
 use tds::{Auth, Encryption, Options};
 use workspace::Workspace;
 
 /// The only place the product name appears. It will change before release.
 pub const APP_NAME: &str = "SqlStudio";
 
-actions!(
-    app,
-    [
-        Execute,
-        Stop,
-        NewQuery,
-        NewConnection,
-        CloseTab,
-        NextTab,
-        PreviousTab,
-        ToggleResults,
-        SwitchPane,
-        ToggleTheme,
-        Copy,
-        CopyWithHeaders,
-        SelectAll
-    ]
-);
-
 /// What the command line asked for. The switches match SSMS:
 /// `-S server -d database -E file.sql`.
 #[derive(Default)]
 pub struct Start {
     pub options: Option<Options>,
-    pub text: Option<String>,
+    /// Files to open.
+    pub files: Vec<PathBuf>,
     /// Run the file once connected (`-run`).
     pub run: bool,
+    /// What is wrong in the settings file.
+    pub problems: Vec<String>,
     /// Measure the launch, write it here and exit (`-bench`).
-    pub bench: Option<std::path::PathBuf>,
+    pub bench: Option<PathBuf>,
 }
 
 impl Start {
@@ -60,7 +52,7 @@ impl Start {
                 "-C" => trust = true,
                 "-run" => s.run = true,
                 "-bench" => s.bench = args.next().map(Into::into),
-                file => s.text = std::fs::read_to_string(file).ok().map(|t| t.trim_start_matches('\u{feff}').to_string()),
+                file => s.files.push(file.into()),
             }
         }
         s.options = server.map(|server| {
@@ -74,39 +66,51 @@ impl Start {
     }
 }
 
-fn keys(cx: &mut App) {
-    // SSMS shortcuts. The editor's own bindings are more specific, so the ones
-    // it also uses are bound inside it.
-    let mut keys = vec![
-        KeyBinding::new("ctrl-n", NewQuery, None),
-        KeyBinding::new("ctrl-shift-n", NewConnection, None),
-        KeyBinding::new("ctrl-f4", CloseTab, None),
-        KeyBinding::new("ctrl-w", CloseTab, None),
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-        KeyBinding::new("ctrl-c", Copy, Some("Grid")),
-        KeyBinding::new("ctrl-shift-c", CopyWithHeaders, Some("Grid")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("Grid")),
-        KeyBinding::new("ctrl-c", Copy, Some("Messages")),
-    ];
-    for context in ["Query", "Query > Input"] {
-        for key in ["f5", "ctrl-e", "alt-x"] {
-            keys.push(KeyBinding::new(key, Execute, Some(context)));
-        }
-        keys.push(KeyBinding::new("shift-escape", Stop, Some(context)));
-        keys.push(KeyBinding::new("ctrl-r", ToggleResults, Some(context)));
-        keys.push(KeyBinding::new("f6", SwitchPane, Some(context)));
-    }
-    cx.bind_keys(keys);
+/// Dark or light, as the settings say.
+pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
+    let mode = match Shared::settings(cx).theme {
+        local::Theme::Dark => ThemeMode::Dark,
+        local::Theme::Light => ThemeMode::Light,
+    };
+    Theme::change(mode, window, cx);
 }
+
+// Pictures the UI kit draws in its own buttons and menus.
+gpui_kit::assets::icon_assets!(
+    Icons,
+    [
+        CaseSensitive,
+        Check,
+        ChevronDown,
+        ChevronLeft,
+        ChevronRight,
+        ChevronUp,
+        CircleCheck,
+        CircleX,
+        Close,
+        Eye,
+        EyeOff,
+        Info,
+        Loader,
+        LoaderCircle,
+        Replace,
+        Search,
+        TriangleAlert,
+        WholeWord
+    ]
+);
 
 fn main() {
     let mut start = Start::read(std::env::args().skip(1));
     let engine = Engine::new().expect("Windows could not start the network threads");
-    gpui_kit::application().run(move |cx| {
+    gpui_kit::application().with_assets(Icons).run(move |cx| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
-        keys(cx);
+        let problem = Shared::load(profiles::data_folder().unwrap_or_else(|_| std::env::temp_dir()), cx);
+        apply_theme(None, cx);
+        let settings = Shared::settings(cx).clone();
+        start.problems.extend(problem);
+        start.problems.extend(commands::bind(&settings, cx));
+        commands::install_menus(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

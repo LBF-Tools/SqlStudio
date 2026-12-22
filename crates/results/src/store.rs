@@ -1,8 +1,8 @@
 //! One result set: a writer appends, readers format cells.
 
-use crate::page::{Data, Long, Page, Values};
+use crate::page::{Data, Long, Page, Values, write_bytes};
 use crate::spill::Storage;
-use crate::value::{Column, Type, write_hex};
+use crate::value::{Column, Type};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -76,44 +76,52 @@ impl ResultSet {
     pub fn text(&self, row: u64, column: usize, limit: usize, out: &mut String) -> Cell {
         out.clear();
         let Some((page, r)) = self.page_at(row) else { return Cell::Unreadable };
-        let (data, ty) = (&page.columns[column], self.columns[column].ty);
-        if data.is_null(r) {
-            return Cell::Null;
-        }
-        match &data.values {
-            Values::I64(v) => ty.write_i64(v[r], out),
-            Values::F64(v) => ty.write_f64(v[r], out),
-            Values::I128(v) => ty.write_i128(v[r], out),
-            Values::Bytes { .. } => {
-                let kept = data.bytes(r);
-                let long = data.long.iter().find(|l| l.row as usize == r);
-                let shown = write_bytes(ty, kept, limit, out);
-                if long.is_some() || shown < kept.len() {
-                    return Cell::Cut(long.map_or(kept.len() as u64, |l| l.len));
-                }
-            }
-        }
-        Cell::Value
+        page.columns[column].text(self.columns[column].ty, r, limit, out)
     }
 
     /// The whole text of a cell, however long. `None` for NULL. May read the disk.
     pub fn full_text(&self, row: u64, column: usize) -> io::Result<Option<String>> {
         let (page, r) = self.page_at(row).ok_or(io::ErrorKind::NotFound)?;
-        let data = &page.columns[column];
         let mut out = String::new();
-        if let Some(l) = data.long.iter().find(|l| l.row as usize == r) {
-            let all = self.storage.read(l.offset, usize::try_from(l.len).map_err(io::Error::other)?)?;
-            write_bytes(self.columns[column].ty, &all, usize::MAX, &mut out);
-            return Ok(Some(out));
-        }
-        match self.text(row, column, usize::MAX, &mut out) {
-            Cell::Null => Ok(None),
-            Cell::Unreadable => Err(io::ErrorKind::InvalidData.into()),
-            _ => Ok(Some(out)),
-        }
+        Ok(self.whole(&page, r, column, &mut out)?.then_some(out))
     }
 
-    fn page_at(&self, row: u64) -> Option<(Arc<Page>, usize)> {
+    /// Replaces `out` with a complete value. Returns false for NULL.
+    pub(crate) fn whole(&self, page: &Page, r: usize, column: usize, out: &mut String) -> io::Result<bool> {
+        out.clear();
+        let (data, ty) = (&page.columns[column], self.columns[column].ty);
+        if let Some(l) = data.long(r) {
+            let all = self.storage.read(l.offset, usize::try_from(l.len).map_err(io::Error::other)?)?;
+            write_bytes(ty, &all, usize::MAX, out);
+            return Ok(true);
+        }
+        Ok(data.text(ty, r, usize::MAX, out) != Cell::Null)
+    }
+
+    /// About how many bytes a row takes, long values included.
+    pub(crate) fn row_size(&self) -> u64 {
+        (self.storage.memory_used() as u64 + self.storage.disk_used()) / self.rows().max(1)
+    }
+
+    pub(crate) fn page_count(&self) -> usize {
+        self.pages.read().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// First row of a page, and the page. Does not disturb the cache, so
+    /// reading everything once keeps what is on screen in memory.
+    pub(crate) fn page(&self, n: usize) -> io::Result<(u64, Arc<Page>)> {
+        let pages = self.pages.read().unwrap_or_else(PoisonError::into_inner);
+        let (first, slot) = pages.get(n).ok_or(io::ErrorKind::NotFound)?;
+        let (first, offset, len) = match slot {
+            Slot::Memory(p) => return Ok((*first, p.clone())),
+            Slot::Disk { offset, len } => (*first, *offset, *len),
+        };
+        drop(pages);
+        let page = Page::from_bytes(&self.columns, &self.storage.read(offset, len)?).ok_or(io::ErrorKind::InvalidData)?;
+        Ok((first, Arc::new(page)))
+    }
+
+    pub(crate) fn page_at(&self, row: u64) -> Option<(Arc<Page>, usize)> {
         let pages = self.pages.read().unwrap_or_else(PoisonError::into_inner);
         let n = pages.partition_point(|p| p.0 <= row).checked_sub(1)?;
         let r = (row - pages[n].0) as usize;
@@ -139,24 +147,6 @@ impl Drop for ResultSet {
         let held = pages.iter().map(|p| if let Slot::Memory(p) = &p.1 { p.size() } else { 0 }).sum();
         self.storage.release(held);
     }
-}
-
-/// Writes at most `limit` bytes of a value, never splitting a character.
-/// Returns how many were used.
-fn write_bytes(ty: Type, b: &[u8], limit: usize, out: &mut String) -> usize {
-    if ty == Type::Binary {
-        let n = b.len().min(limit / 2);
-        write_hex(&b[..n], out);
-        return n;
-    }
-    // The writer only accepts valid UTF-8, but may cut it anywhere.
-    let s = match std::str::from_utf8(b) {
-        Ok(s) => s,
-        Err(e) => std::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or_default(),
-    };
-    let n = s.floor_char_boundary(limit.min(s.len()));
-    out.push_str(&s[..n]);
-    n
 }
 
 /// Appends rows. Push one value per column, then call [`end_row`](Self::end_row).

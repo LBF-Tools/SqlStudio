@@ -25,7 +25,7 @@ fn open(e: &Engine) -> (Session, UnboundedReceiver<Update>) {
 
 /// Runs a script to its end and returns a line per interesting update.
 fn talk(s: &Session, rx: &mut UnboundedReceiver<Update>, text: &str, first_line: u32) -> (Vec<String>, Outcome) {
-    assert!(s.run(Script { text: text.into(), first_line }));
+    assert!(s.run(Script { text: text.into(), first_line: Some(first_line), parse_only: false }));
     let mut out = vec![];
     loop {
         match next(rx) {
@@ -65,8 +65,8 @@ fn errors_inside_procedures_keep_their_own_line() {
 fn cancel_stops_the_whole_script_and_only_that_script() {
     let e = Engine::new().unwrap();
     let (s, mut rx) = open(&e);
-    assert!(s.run(Script { text: "WAITFOR DELAY '00:00:20'\nGO\nPRINT 'must not run'".into(), first_line: 0 }));
-    assert!(!s.run(Script { text: "SELECT 1".into(), first_line: 0 }), "one script at a time");
+    assert!(s.run(Script { text: "WAITFOR DELAY '00:00:20'\nGO\nPRINT 'must not run'".into(), ..Default::default() }));
+    assert!(!s.run(Script { text: "SELECT 1".into(), ..Default::default() }), "one script at a time");
     std::thread::sleep(Duration::from_millis(200));
     s.cancel();
     loop {
@@ -88,7 +88,7 @@ fn cancel_stops_the_whole_script_and_only_that_script() {
 fn a_lost_connection_ends_only_its_own_session() {
     let e = Engine::new().unwrap();
     let ((a, mut rx_a), (b, mut rx_b)) = (open(&e), open(&e));
-    assert!(a.run(Script { text: "SELECT @@SPID AS id".into(), first_line: 0 }));
+    assert!(a.run(Script { text: "SELECT @@SPID AS id".into(), ..Default::default() }));
     let id = loop {
         if let Update::Results(r) = next(&mut rx_a) {
             while !r.is_finished() {
@@ -103,7 +103,7 @@ fn a_lost_connection_ends_only_its_own_session() {
     talk(&b, &mut rx_b, &format!("KILL {id}"), 0);
     let (got, outcome) = talk(&a, &mut rx_a, "SELECT 1", 0);
     assert_eq!((got.len(), outcome), (1, Outcome::Lost));
-    assert!(!a.run(Script { text: "SELECT 1".into(), first_line: 0 }) || rx_a.blocking_recv().is_none());
+    assert!(!a.run(Script { text: "SELECT 1".into(), ..Default::default() }) || rx_a.blocking_recv().is_none());
     assert_eq!(talk(&b, &mut rx_b, "SELECT 1 AS ok", 0).0, ["results ok"]);
 }
 
@@ -111,7 +111,7 @@ fn a_lost_connection_ends_only_its_own_session() {
 fn disconnecting_does_not_wait_for_the_server() {
     let e = Engine::new().unwrap();
     let (s, mut rx) = open(&e);
-    assert!(s.run(Script { text: "WAITFOR DELAY '00:00:20'".into(), first_line: 0 }));
+    assert!(s.run(Script { text: "WAITFOR DELAY '00:00:20'".into(), ..Default::default() }));
     std::thread::sleep(Duration::from_millis(100));
     s.disconnect();
     loop {
@@ -128,10 +128,63 @@ fn disconnecting_does_not_wait_for_the_server() {
 fn closing_a_tab_disconnects() {
     let e = Engine::new().unwrap();
     let ((a, _rx), (b, mut rx_b)) = (open(&e), open(&e));
-    a.run(Script { text: "WAITFOR DELAY '00:00:20' -- closing-test".into(), first_line: 0 });
+    a.run(Script { text: "WAITFOR DELAY '00:00:20' -- closing-test".into(), ..Default::default() });
     std::thread::sleep(Duration::from_millis(200));
     drop(a);
     std::thread::sleep(Duration::from_millis(400));
     let q = "IF EXISTS (SELECT 1 FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t WHERE r.session_id <> @@SPID AND t.text LIKE '%closing-test%') PRINT 'still running' ELSE PRINT 'gone'";
     assert_eq!(talk(&b, &mut rx_b, q, 0).0, ["gone"]);
+}
+
+#[test]
+fn checking_the_syntax_runs_nothing() {
+    let e = Engine::new().unwrap();
+    let (s, mut rx) = open(&e);
+    talk(&s, &mut rx, "CREATE TABLE #t (a int)", 0);
+    let mut check = |text: &str| {
+        assert!(s.run(Script { text: text.into(), first_line: Some(0), parse_only: true }));
+        let mut out = vec![];
+        loop {
+            match next(&mut rx) {
+                Update::Message(n) => out.push(n.heading().unwrap_or(n.message.text)),
+                Update::Results(_) => panic!("it ran"),
+                Update::Finished { outcome, .. } => return (out, outcome),
+                _ => {}
+            }
+        }
+    };
+    assert_eq!(check("INSERT #t VALUES (1)\nGO 5\nSELECT * FROM no_such_table"), (vec![], Outcome::Completed));
+    let (errors, outcome) = check("SELECT 1\nGO\nSELEC 2 FROM\nGO\nINSERT #t VALUES (2)");
+    assert_eq!((errors.len(), outcome), (1, Outcome::Errors), "{errors:?}");
+    assert!(errors[0].ends_with("Line 3"), "{errors:?}");
+    assert_eq!(check("SET PARSEONLY OFF\nINSERT #t VALUES (3)").1, Outcome::Errors);
+    // Nothing went in, and the session runs things again.
+    assert_eq!(talk(&s, &mut rx, "IF EXISTS (SELECT 1 FROM #t) PRINT 'it ran' ELSE PRINT 'empty'", 0).0, ["empty"]);
+}
+
+#[test]
+fn our_own_requests_do_not_disturb_the_session() {
+    let e = Engine::new().unwrap();
+    let (s, mut rx) = open(&e);
+    s.run_quietly("USE master".into());
+    assert!(matches!(next(&mut rx), Update::State { database, .. } if database == "master"));
+    s.run_quietly("USE no_such_database".into());
+    assert!(matches!(next(&mut rx), Update::State { database, .. } if database == "master"));
+    assert!(matches!(next(&mut rx), Update::Refused(t) if t.contains("no_such_database")));
+    assert_eq!(s.has_transaction().blocking_recv(), Ok(false));
+    talk(&s, &mut rx, "BEGIN TRAN", 0);
+    assert_eq!(s.has_transaction().blocking_recv(), Ok(true));
+    // Nobody executes a query now, so only the driver knows.
+    talk(&s, &mut rx, "SET NOEXEC ON", 0);
+    assert_eq!(s.has_transaction().blocking_recv(), Ok(true));
+}
+
+#[test]
+fn a_separate_query_answers_while_the_session_works() {
+    let e = Engine::new().unwrap();
+    let (s, _rx) = open(&e);
+    assert!(s.run(Script { text: "WAITFOR DELAY '00:00:20'".into(), ..Default::default() }));
+    let rows = e.query(options(), "SELECT name, NULL FROM sys.databases WHERE database_id = 1").blocking_recv().unwrap();
+    assert_eq!(rows, Ok(vec![vec![Some("master".into()), None]]));
+    assert!(e.query(options(), "SELECT 1/0").blocking_recv().unwrap().unwrap_err().contains("Divide by zero"));
 }

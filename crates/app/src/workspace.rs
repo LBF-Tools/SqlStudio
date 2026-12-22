@@ -1,53 +1,133 @@
-//! The main window: toolbar, tabs and status bar.
+//! The main window: menu, toolbar, tabs and status bar.
 
-use crate::connect::{ConnectForm, FormEvent};
+use crate::ask::{ask, notice};
+use crate::commands::*;
+use crate::connect::{ConnectForm, FormEvent, Login};
+use crate::picker::{self, Item};
 use crate::query::{QueryTab, Status, TabEvent};
-use crate::{CloseTab, NewConnection, NewQuery, NextTab, PreviousTab, Start, ToggleTheme};
+use crate::shared::Shared;
+use crate::{Start, viewer};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use local::{Draft, Drafts, Entry, Script as File};
+use profiles::Profile;
 use session::{Engine, Outcome};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use tds::Options;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Unsaved text is written this long after the last change.
+const SAFE_AFTER: Duration = Duration::from_millis(800);
+
+/// A tab that is connecting because of the form.
+struct Trying {
+    tab: Entity<QueryTab>,
+    /// It goes away again if it cannot connect.
+    new: bool,
+}
 
 pub struct Workspace {
     engine: Rc<Engine>,
     form: Entity<ConnectForm>,
+    menu: Entity<AppMenuBar>,
     tabs: Vec<Entity<QueryTab>>,
     active: usize,
     /// The connection screen covers the tabs.
     connecting: bool,
-    /// A tab opened from the form; it goes away again if it cannot connect.
-    trying: Option<Entity<QueryTab>>,
+    /// The tab the connection screen is for, or `None` for a new one.
+    target: Option<Entity<QueryTab>>,
+    trying: Option<Trying>,
     opened: u32,
     focus: FocusHandle,
     start: Start,
+    /// While the files of the command line open: the connection named there.
+    named: Option<Option<Login>>,
+    drafts: Option<Arc<Mutex<Drafts>>>,
+    /// Waits for a pause in typing. Replacing it starts the wait again.
+    keeping: Option<Task<()>>,
+    /// The user has agreed to lose what closing the window ends.
+    closing: bool,
     subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(engine: Engine, start: Start, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let form = cx.new(|cx| ConnectForm::new(window, cx));
-        let events = cx.subscribe_in(&form, window, |w: &mut Self, _, FormEvent::Connect(o): &FormEvent, window, cx| {
-            w.try_connect(o.clone(), window, cx)
+        let events = cx.subscribe_in(&form, window, |w: &mut Self, _, e: &FormEvent, window, cx| match e {
+            FormEvent::Connect(login) => w.try_connect(login.clone(), window, cx),
+            FormEvent::Cancel => w.leave_form(window, cx),
+        });
+        let activated = cx.observe_window_activation(window, |w: &mut Self, window, cx| {
+            if window.is_window_active() {
+                w.refresh_settings(window, cx);
+            }
+        });
+        let quit = cx.on_app_quit(|w: &mut Self, cx| {
+            w.keep_now(cx);
+            async {}
         });
         form.update(cx, |f, cx| f.focus(window, cx));
+        let (drafts, left) = match Drafts::start(&cx.global::<Shared>().folder.join("tabs")) {
+            Ok((d, left)) => (Some(Arc::new(Mutex::new(d))), left),
+            Err(e) => {
+                notice(format!("Unsaved text cannot be kept safe: {e}"), true, window, cx);
+                (None, vec![])
+            }
+        };
         let mut w = Self {
             engine: Rc::new(engine),
             form,
+            menu: AppMenuBar::new(cx),
             tabs: vec![],
             active: 0,
             connecting: true,
+            target: None,
             trying: None,
             opened: 0,
             focus: cx.focus_handle(),
             start,
-            subscriptions: vec![events],
+            named: None,
+            drafts,
+            keeping: None,
+            closing: false,
+            subscriptions: vec![events, activated, quit],
         };
-        if let Some(o) = w.start.options.clone() {
-            w.try_connect(o, window, cx);
+        let me = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| me.update(cx, |w, cx| w.may_close(window, cx)).unwrap_or(true));
+        std::mem::take(&mut w.start.problems).into_iter().for_each(|p| notice(p, true, window, cx));
+        w.restore(left, window, cx);
+        let named = w.start.options.take().map(|o| w.form.read(cx).complete(Profile::from_options(&o)));
+        let files = std::mem::take(&mut w.start.files);
+        if files.is_empty() {
+            if let Some(login) = named {
+                w.try_connect(login, window, cx);
+            }
+            return w;
+        }
+        // Files go to the server that was named with them, never to that of a
+        // tab left from last time.
+        w.named = Some(named.clone());
+        for f in &files {
+            w.open_file(f, window, cx);
+            // It may have been open last time, with another connection.
+            if let (Some(login), Some(tab)) = (named.clone().filter(|l| !l.lacks_password()), w.current().cloned())
+                && tab.read(cx).status == Status::Offline
+            {
+                tab.update(cx, |t, cx| t.connect(login, cx));
+            }
+        }
+        w.named = None;
+        if let (Some(login), Some(tab)) = (named, w.current().cloned()) {
+            if login.lacks_password() {
+                w.show_form(Some(tab), window, cx);
+            } else {
+                w.trying = Some(Trying { tab, new: false });
+            }
         }
         w
     }
@@ -56,108 +136,582 @@ impl Workspace {
         if self.connecting { None } else { self.tabs.get(self.active) }
     }
 
-    fn make_tab(&mut self, o: Options, text: String, window: &mut Window, cx: &mut Context<Self>) -> Entity<QueryTab> {
+    fn make_tab(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> Entity<QueryTab> {
         self.opened += 1;
         let title = SharedString::from(format!("Query {}", self.opened));
         let engine = self.engine.clone();
-        let tab = cx.new(|cx| QueryTab::new(title, o, text, engine, window, cx));
+        let tab = cx.new(|cx| QueryTab::new(title, text, engine, window, cx));
         self.subscriptions.push(cx.subscribe_in(&tab, window, Self::tab_event));
         tab
     }
 
-    fn try_connect(&mut self, o: Options, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.start.text.take().unwrap_or_default();
-        self.trying = Some(self.make_tab(o, text, window, cx));
+    // ---- Connecting ----------------------------------------------------------
+
+    fn try_connect(&mut self, login: Login, window: &mut Window, cx: &mut Context<Self>) {
+        let (tab, new) = match self.target.clone() {
+            Some(t) => (t, false),
+            None => (self.make_tab(String::new(), window, cx), true),
+        };
+        tab.update(cx, |t, cx| t.connect(login, cx));
+        self.trying = Some(Trying { tab, new });
         cx.notify();
     }
 
+    /// Opens the connection screen for a new tab, or for one that has none.
+    fn show_form(&mut self, target: Option<Entity<QueryTab>>, window: &mut Window, cx: &mut Context<Self>) {
+        self.connecting = true;
+        let title = target.as_ref().map(|t| t.read(cx).title.clone());
+        let login = target.as_ref().and_then(|t| t.read(cx).login.clone());
+        self.target = target;
+        let can_cancel = !self.tabs.is_empty();
+        self.form.update(cx, |f, cx| {
+            (f.target, f.can_cancel) = (title, can_cancel);
+            f.focus(window, cx);
+            if let Some(l) = &login {
+                f.show(l, window, cx);
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn leave_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = self.target.take() {
+            t.update(cx, |t, _| t.forget_queued());
+        }
+        if !self.tabs.is_empty() {
+            self.activate(self.active, window, cx);
+        }
+    }
+
     fn tab_event(&mut self, tab: &Entity<QueryTab>, e: &TabEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let trying = self.trying.as_ref() == Some(tab);
+        let trying = self.trying.as_ref().is_some_and(|t| &t.tab == tab);
         match e {
-            TabEvent::Connected if trying => {
-                self.trying = None;
-                let o = tab.read(cx).options.clone();
-                self.form.update(cx, |f, cx| f.succeeded(&o, cx));
-                self.tabs.push(tab.clone());
-                self.activate(self.tabs.len() - 1, window, cx);
-                if std::mem::take(&mut self.start.run) {
-                    tab.update(cx, |t, cx| t.execute(cx));
+            TabEvent::Connected => {
+                if trying {
+                    self.trying = None;
+                    self.target = None;
+                    if let Some(login) = tab.read(cx).login.clone() {
+                        self.form.update(cx, |f, cx| f.succeeded(&login, cx));
+                    }
+                    let at = self.tabs.iter().position(|t| t == tab).unwrap_or_else(|| {
+                        self.tabs.push(tab.clone());
+                        self.tabs.len() - 1
+                    });
+                    self.activate(at, window, cx);
+                    if std::mem::take(&mut self.start.run) {
+                        tab.update(cx, |t, cx| t.execute(window, cx));
+                    }
                 }
+                self.keep_soon(cx);
             }
             TabEvent::ConnectFailed { text, certificate } if trying => {
-                self.start.text = Some(tab.read(cx).editor.read(cx).value().to_string()).filter(|t| !t.is_empty());
-                self.trying = None;
+                let new = self.trying.take().is_some_and(|t| t.new);
+                if !new && !self.connecting {
+                    self.show_form(Some(tab.clone()), window, cx);
+                }
                 self.form.update(cx, |f, cx| f.failed(text.clone(), *certificate, cx));
             }
-            _ => {}
+            // The tab shows a failed attempt to connect again by itself.
+            TabEvent::ConnectFailed { .. } | TabEvent::Changed => {}
+            TabEvent::NeedsConnection => self.show_form(Some(tab.clone()), window, cx),
+            TabEvent::Edited => self.keep_soon(cx),
+            TabEvent::Notice { text, error } => notice(text.clone(), *error, window, cx),
+            TabEvent::OpenValue { title, text } => viewer::open(title.clone(), text.clone(), window, cx),
         }
         cx.notify();
     }
+
+    fn choose_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const NAMES: &str = "SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 ORDER BY name";
+        let Some(tab) = self.current().cloned() else { return };
+        let Some(login) = tab.read(cx).login.clone().filter(|l| !l.lacks_password()) else {
+            self.show_form(Some(tab), window, cx);
+            return;
+        };
+        if tab.read(cx).status == Status::Running {
+            notice("Wait until the query has finished to change the database.".into(), false, window, cx);
+            return;
+        }
+        let names = self.engine.query(login.options(""), NAMES);
+        cx.spawn_in(window, async move |_, cx| {
+            let names = names.await.unwrap_or_else(|_| Err("the app is closing".into()));
+            let _ = cx.update(|window, cx| match names {
+                Ok(rows) => {
+                    let now = tab.read(cx).database.clone();
+                    let names = rows.into_iter().filter_map(|mut r| r.pop().flatten());
+                    let items = names.map(|n| Item {
+                        detail: if n == now { "current".into() } else { "".into() },
+                        label: n.clone().into(),
+                        value: n,
+                    });
+                    let choose = move |name: String, _: &mut Window, cx: &mut App| tab.update(cx, |t, cx| t.use_database(&name, cx));
+                    picker::open("Change database", items.collect(), None, choose, window, cx);
+                }
+                Err(e) => notice(format!("The databases could not be listed: {e}"), true, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    // ---- Tabs ----------------------------------------------------------------
 
     fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.connecting = false;
         self.active = i.min(self.tabs.len().saturating_sub(1));
-        match self.tabs.get(self.active) {
-            Some(t) => t.read(cx).editor.clone().update(cx, |e, cx| e.focus(window, cx)),
+        match self.tabs.get(self.active).cloned() {
+            Some(t) => {
+                window.set_window_title(&format!("{} - {}", t.read(cx).title, crate::APP_NAME));
+                t.read(cx).editor.clone().update(cx, |e, cx| e.focus(window, cx));
+            }
             None => {
-                self.connecting = true;
-                self.form.update(cx, |f, cx| f.focus(window, cx));
+                window.set_window_title(crate::APP_NAME);
+                self.show_form(None, window, cx);
             }
         }
+        self.keep_soon(cx);
         cx.notify();
     }
 
-    /// Another tab on the same server and database.
+    /// Another tab with the same connection.
     fn new_query(&mut self, _: &NewQuery, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self.tabs.get(self.active) else { return };
-        let (mut o, database) = (t.read(cx).options.clone(), t.read(cx).database.clone());
-        o.database = database;
-        let tab = self.make_tab(o, String::new(), window, cx);
-        self.tabs.push(tab);
-        self.activate(self.tabs.len() - 1, window, cx);
+        self.add_tab(String::new(), window, cx);
     }
 
+    /// Adds a tab that connects like the current one, if that has a connection.
+    fn add_tab(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> Entity<QueryTab> {
+        let like = match &self.named {
+            Some(named) => named.clone().map(|l| (l.clone(), l.profile.database, false)),
+            None => {
+                let now = self.tabs.get(self.active).map(|t| t.read(cx));
+                now.and_then(|t| Some((t.login.clone()?, t.database.clone(), t.like_application)))
+            }
+        };
+        let tab = self.make_tab(text, window, cx);
+        if let Some((mut login, database, like_application)) = like {
+            login.profile.database = database;
+            tab.update(cx, |t, cx| {
+                t.like_application = like_application;
+                if login.lacks_password() { t.set_login(login) } else { t.connect(login, cx) }
+            });
+        }
+        self.tabs.push(tab.clone());
+        self.activate(self.tabs.len() - 1, window, cx);
+        tab
+    }
+
+    /// Closes a tab, after questions about what would be lost.
     fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(i) else { return };
+        const PATIENCE: Duration = Duration::from_millis(1500);
+        let Some(tab) = self.tabs.get(i).cloned() else { return };
+        let Some(answer) = tab.read(cx).ask_for_transaction() else {
+            let open = tab.read(cx).in_transaction;
+            self.ask_to_close(tab, open, window, cx);
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let timer = cx.background_executor().timer(PATIENCE);
+            let mut answer = std::pin::pin!(answer);
+            let mut timer = std::pin::pin!(timer);
+            let open = std::future::poll_fn(|c| {
+                use std::{future::Future as _, task::Poll};
+                match answer.as_mut().poll(c) {
+                    Poll::Ready(r) => Poll::Ready(r.ok()),
+                    Poll::Pending => timer.as_mut().poll(c).map(|()| None),
+                }
+            })
+            .await;
+            let _ = this.update_in(cx, |w, window, cx| {
+                // Without an answer, believe what the connection last said.
+                let open = open.unwrap_or(tab.read(cx).in_transaction);
+                w.ask_to_close(tab, open, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn ask_to_close(&mut self, tab: Entity<QueryTab>, transaction: bool, window: &mut Window, cx: &mut Context<Self>) {
         let t = tab.read(cx);
-        let text = t.edited && !t.editor.read(cx).value().trim().is_empty();
         let mut losses = vec![];
-        if t.in_transaction {
+        if transaction {
             losses.push("It has an open transaction, which will be rolled back.");
         }
         if t.status == Status::Running {
             losses.push("Its query is still running and will be cancelled.");
         }
-        if text {
-            losses.push("Its text is not saved and will be lost.");
-        }
-        if losses.is_empty() {
-            self.remove(i, window, cx);
+        let unsaved = t.edited && (t.file.is_some() || !t.text(cx).trim().is_empty());
+        if losses.is_empty() && !unsaved {
+            self.remove(&tab, window, cx);
             return;
         }
-        let (id, title, why, me) = (tab.entity_id(), format!("Close {}?", t.title), losses.join(" "), cx.entity());
-        window.open_alert_dialog(cx, move |d, _, _| {
-            let me = me.clone();
-            d.confirm().title(title.clone()).description(why.clone()).ok_text("Close").on_ok(move |_, window, cx| {
-                me.update(cx, |w, cx| {
-                    if let Some(i) = w.tabs.iter().position(|t| t.entity_id() == id) {
-                        w.remove(i, window, cx);
-                    }
-                });
-                true
-            })
+        let (title, me) = (t.title.clone(), cx.entity().downgrade());
+        if !unsaved {
+            ask(format!("Close {title}?"), losses.iter().map(ToString::to_string).collect(), "Close", window, cx, move |window, cx| {
+                let _ = me.update(cx, |w, cx| w.remove(&tab, window, cx));
+            });
+            return;
+        }
+        losses.insert(0, "Its text has not been saved.");
+        let why = losses.join(" ");
+        window.open_dialog(cx, move |d, _, _| {
+            let act = |id: &'static str, save: Option<bool>| {
+                let (me, tab) = (me.clone(), tab.clone());
+                Button::new(id).label(id).on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let _ = me.update(cx, |w, cx| match save {
+                        Some(true) => w.save(tab.clone(), false, true, window, cx),
+                        Some(false) => w.remove(&tab, window, cx),
+                        None => {}
+                    });
+                })
+            };
+            d.title(format!("Save {title} before closing?")).w(px(460.0)).child(why.clone()).footer(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(act("Cancel", None).ghost())
+                    .child(act("Don't save", Some(false)).outline())
+                    .child(act("Save", Some(true)).primary()),
+            )
         });
     }
 
-    fn remove(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove(&mut self, tab: &Entity<QueryTab>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.tabs.iter().position(|t| t == tab) else { return };
         self.tabs.remove(i); // dropping the tab disconnects it
         let next = if i < self.active { self.active - 1 } else { self.active };
         self.activate(next, window, cx);
     }
 
+    /// Text is kept for the next start, so only work on servers is asked about.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.keep_now(cx);
+        let count = |f: &dyn Fn(&QueryTab) -> bool| self.tabs.iter().filter(|t| f(t.read(cx))).count();
+        let (open, running) = (count(&|t| t.in_transaction), count(&|t| t.status == Status::Running));
+        if self.closing || open + running == 0 {
+            return true;
+        }
+        let mut losses = vec![];
+        let tabs = |n: usize| if n == 1 { "1 tab has".to_string() } else { format!("{n} tabs have") };
+        if open > 0 {
+            losses.push(format!("{} an open transaction, which will be rolled back.", tabs(open)));
+        }
+        if running > 0 {
+            losses.push(format!("{} a running query, which will be cancelled.", tabs(running)));
+        }
+        let me = cx.entity().downgrade();
+        ask(format!("Close {}?", crate::APP_NAME), losses, "Close", window, cx, move |window, cx| {
+            let _ = me.update(cx, |w, _| w.closing = true);
+            window.remove_window();
+        });
+        false
+    }
+
+    // ---- Files ---------------------------------------------------------------
+
+    fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let asked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = asked.await else { return };
+            let _ = this.update_in(cx, |w, window, cx| paths.iter().for_each(|p| w.open_file(p, window, cx)));
+        })
+        .detach();
+    }
+
+    pub fn open_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        let same = |t: &Entity<QueryTab>| {
+            let file = t.read(cx).file.as_ref().map(|f| f.path.to_string_lossy().to_lowercase());
+            file.is_some_and(|f| f == path.to_string_lossy().to_lowercase())
+        };
+        if let Some(i) = self.tabs.iter().position(same) {
+            self.activate(i, window, cx);
+            return;
+        }
+        match File::open(&path) {
+            Ok((file, text)) => {
+                let tab = self.add_tab(text, window, cx);
+                tab.update(cx, |t, _| {
+                    t.title = file.name().into();
+                    t.file = Some(file);
+                });
+                Shared::remember_file(&path, cx);
+                self.activate(self.active, window, cx);
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    cx.update_global(|s: &mut Shared, _| s.recent.remove(&path));
+                }
+                notice(format!("{} could not be opened: {e}", path.display()), true, window, cx);
+            }
+        }
+    }
+
+    fn open_recent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = cx.global::<Shared>().recent.files().iter().map(|f| Item {
+            label: f.file_name().unwrap_or_default().to_string_lossy().into_owned().into(),
+            detail: f.parent().unwrap_or(f).display().to_string().into(),
+            value: f.clone(),
+        });
+        let (items, me) = (items.collect(), cx.entity().downgrade());
+        let choose = move |path: PathBuf, window: &mut Window, cx: &mut App| {
+            let _ = me.update(cx, |w, cx| w.open_file(&path, window, cx));
+        };
+        picker::open("Open a recent file", items, None, choose, window, cx);
+    }
+
+    /// Saves a tab, asking for a name when it has none or `rename` is set.
+    fn save(&mut self, tab: Entity<QueryTab>, rename: bool, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let t = tab.read(cx);
+        if let Some(f) = t.file.clone().filter(|_| !rename) {
+            if !f.changed_outside() {
+                self.write_file(tab, f, close, window, cx);
+                return;
+            }
+            let (me, name) = (cx.entity().downgrade(), f.name());
+            let why = "Another program has changed or deleted this file since it was opened here. Saving replaces it with your text.";
+            ask(format!("Replace {name}?"), vec![why.into()], "Replace", window, cx, move |window, cx| {
+                let _ = me.update(cx, |w, cx| w.write_file(tab.clone(), f.clone(), close, window, cx));
+            });
+            return;
+        }
+        let name = if t.title.to_lowercase().ends_with(".sql") { t.title.to_string() } else { format!("{}.sql", t.title) };
+        let asked = cx.prompt_for_new_path(&t.folder(), Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = asked.await else { return };
+            let _ = this.update_in(cx, |w, window, cx| w.save_as(tab, path, close, window, cx));
+        })
+        .detach();
+    }
+
+    fn save_as(&mut self, tab: Entity<QueryTab>, mut path: PathBuf, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let named = path.extension().is_some();
+        if !named {
+            path.set_extension("sql");
+        }
+        let file = match &tab.read(cx).file {
+            Some(f) => f.renamed(path.clone()),
+            None => File::new(path.clone()),
+        };
+        // Windows has asked about the name as typed, but not about ours.
+        if !named && path.exists() {
+            let me = cx.entity().downgrade();
+            ask(format!("Replace {}?", file.name()), vec!["The file already exists.".into()], "Replace", window, cx, move |window, cx| {
+                let _ = me.update(cx, |w, cx| w.write_file(tab.clone(), file.clone(), close, window, cx));
+            });
+            return;
+        }
+        self.write_file(tab, file, close, window, cx);
+    }
+
+    /// Writes off the UI thread, since the file may be on a slow network.
+    fn write_file(&mut self, tab: Entity<QueryTab>, mut file: File, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, revision) = (tab.read(cx).text(cx), tab.read(cx).revision);
+        let work = cx.background_executor().spawn(async move {
+            let done = file.save(&text);
+            (file, done)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (file, done) = work.await;
+            let _ = this.update_in(cx, |w, window, cx| {
+                match done {
+                    Ok(switched) => {
+                        if let Some(e) = switched {
+                            let text =
+                                format!("{} was saved as {}, because its old encoding cannot hold all of the text.", file.name(), e.name());
+                            notice(text, false, window, cx);
+                        }
+                        Shared::remember_file(&file.path, cx);
+                        let settings = file.path == cx.global::<Shared>().file.path;
+                        tab.update(cx, |t, cx| {
+                            t.title = file.name().into();
+                            t.file = Some(file);
+                            // Typing went on while the file was written.
+                            t.edited = t.revision != revision;
+                            cx.notify();
+                        });
+                        if settings {
+                            w.refresh_settings(window, cx);
+                        }
+                        if close && !tab.read(cx).edited {
+                            w.remove(&tab, window, cx);
+                        } else if w.current() == Some(&tab) {
+                            window.set_window_title(&format!("{} - {}", tab.read(cx).title, crate::APP_NAME));
+                        }
+                    }
+                    Err(e) => notice(format!("{} could not be saved: {e}", file.path.display()), true, window, cx),
+                }
+                w.keep_soon(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- Keeping tabs safe -----------------------------------------------------
+
+    fn restore(&mut self, left: Vec<Draft>, window: &mut Window, cx: &mut Context<Self>) {
+        let (mut active, mut missing) = (None, vec![]);
+        for d in left {
+            let (mut file, mut text) = (None, d.text);
+            if let Some(path) = &d.path {
+                match File::open(path) {
+                    Ok((f, on_disk)) => {
+                        if !d.edited {
+                            text = on_disk;
+                        }
+                        file = Some(f);
+                    }
+                    // Unsaved text comes back even without its file.
+                    Err(_) if d.edited => file = Some(File::new(path.clone())),
+                    Err(_) => {
+                        missing.push(path.display().to_string());
+                        continue;
+                    }
+                }
+            }
+            let tab = self.make_tab(text, window, cx);
+            let login = d.connection.map(|p| self.form.read(cx).complete(p));
+            // "Query 7" must not be handed out again.
+            if let Some(n) = d.title.strip_prefix("Query ").and_then(|n| n.parse::<u32>().ok()) {
+                self.opened = self.opened.max(n);
+            }
+            tab.update(cx, |t, cx| {
+                (t.title, t.file, t.edited) = (d.title.into(), file, d.edited);
+                if let Some(l) = login {
+                    t.set_login(l);
+                }
+                t.editor.update(cx, |e, cx| e.set_selected_range(d.caret..d.caret, cx));
+            });
+            if d.active {
+                active = Some(self.tabs.len());
+            }
+            self.tabs.push(tab);
+        }
+        if !missing.is_empty() {
+            notice(format!("No longer there, so not opened again: {}", missing.join(", ")), false, window, cx);
+        }
+        if !self.tabs.is_empty() {
+            self.activate(active.unwrap_or(0), window, cx);
+        }
+    }
+
+    fn keep_soon(&mut self, cx: &mut Context<Self>) {
+        self.keeping = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAFE_AFTER).await;
+            let Ok(Some((drafts, tabs))) = this.update(cx, |w, cx| w.tabs_to_keep(cx)) else { return };
+            // Making the texts and writing them may take a while.
+            cx.background_executor()
+                .spawn(async move {
+                    let tabs: Vec<Draft> = tabs.into_iter().map(|(d, text)| Draft { text: text.to_string(), ..d }).collect();
+                    let _ = drafts.lock().unwrap_or_else(PoisonError::into_inner).save(&tabs);
+                })
+                .detach();
+        }));
+    }
+
+    fn keep_now(&mut self, cx: &mut Context<Self>) {
+        self.keeping = None;
+        if let Some((drafts, tabs)) = self.tabs_to_keep(cx) {
+            let tabs: Vec<Draft> = tabs.into_iter().map(|(d, text)| Draft { text: text.to_string(), ..d }).collect();
+            let _ = drafts.lock().unwrap_or_else(PoisonError::into_inner).save(&tabs);
+        }
+    }
+
+    #[expect(clippy::type_complexity, reason = "used twice, right above")]
+    fn tabs_to_keep(&self, cx: &App) -> Option<(Arc<Mutex<Drafts>>, Vec<(Draft, gpui_kit::component::Rope)>)> {
+        let drafts = self.drafts.clone()?;
+        let tabs = self.tabs.iter().enumerate().map(|(i, tab)| {
+            let t = tab.read(cx);
+            let e = t.editor.read(cx);
+            let connection = t.login.as_ref().map(|l| Profile { database: t.database.clone(), ..l.profile.clone() });
+            let d = Draft {
+                id: tab.entity_id().as_u64(),
+                title: t.title.to_string(),
+                path: t.file.as_ref().map(|f| f.path.clone()),
+                edited: t.edited || (t.file.is_none() && e.text().len() > 0),
+                connection,
+                caret: e.cursor(),
+                active: i == self.active,
+                text: String::new(),
+            };
+            // Copying a rope copies a pointer.
+            (d, e.text().clone())
+        });
+        Some((drafts, tabs.collect()))
+    }
+
+    // ---- History, commands, settings --------------------------------------------
+
+    fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const MOST: usize = 200;
+        let history = cx.global::<Shared>().history.clone();
+        let search: picker::Search<Entry> = Rc::new(move |words, cx| {
+            let history = history.clone();
+            cx.background_executor().spawn(async move {
+                let h = history.lock().unwrap_or_else(PoisonError::into_inner);
+                let found = h.as_ref().map(|h| h.search(&words, MOST)).unwrap_or_default();
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                found.into_iter().map(|e| history_item(e, now)).collect()
+            })
+        });
+        let me = cx.entity().downgrade();
+        let choose = move |e: Entry, window: &mut Window, cx: &mut App| {
+            let _ = me.update(cx, |w, cx| {
+                let tab = w.add_tab(e.sql.clone(), window, cx);
+                tab.update(cx, |t, _| t.edited = true);
+            });
+        };
+        picker::open("Search the history: words from the query, the server or the database", vec![], Some(search), choose, window, cx);
+    }
+
+    fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keys = &Shared::settings(cx).keys;
+        let items = COMMANDS.iter().filter(|c| !c.menu.is_empty()).map(|c| {
+            let own = keys.iter().find(|(_, id)| id.as_deref() == Some(c.id)).map(|(k, _)| k.as_str());
+            let key = own.or_else(|| c.keys.iter().copied().find(|k| !keys.contains_key(*k)));
+            Item {
+                label: format!("{}: {}", c.menu, c.label.trim_end_matches("...")).into(),
+                detail: shown_key(key.unwrap_or_default()).into(),
+                value: c.action,
+            }
+        });
+        let choose = |action: fn() -> Box<dyn Action>, window: &mut Window, cx: &mut App| window.dispatch_action(action(), cx);
+        picker::open("Type a command", items.collect(), None, choose, window, cx);
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match cx.update_global(|s: &mut Shared, _| s.file.write_all_settings().map(|()| s.file.path.clone())) {
+            Ok(path) => self.open_file(&path, window, cx),
+            Err(e) => notice(e, true, window, cx),
+        }
+    }
+
+    /// Takes over changes made to the settings file.
+    fn refresh_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match cx.update_global(|s: &mut Shared, _| s.file.refresh()) {
+            Ok(false) => {}
+            Ok(true) => {
+                crate::apply_theme(Some(window), cx);
+                let settings = Shared::settings(cx).clone();
+                let wrong = bind(&settings, cx);
+                if !wrong.is_empty() {
+                    notice(wrong.join(" "), true, window, cx);
+                }
+                cx.notify();
+            }
+            Err(e) => notice(e, true, window, cx),
+        }
+    }
+
+    // ---- Drawing -------------------------------------------------------------
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = self.current().map(|t| t.read(cx).status);
-        let running = status == Some(Status::Running);
+        let tab = self.current().map(|t| t.read(cx));
+        let status = tab.map(|t| t.status);
+        let busy = status == Some(Status::Running) || tab.is_some_and(|t| t.exporting().is_some());
+        let database =
+            tab.filter(|t| t.login.is_some()).map(|t| if t.database.is_empty() { "Default database".into() } else { t.database.clone() });
         let act = |id: &'static str, tip: &'static str| Button::new(id).label(id).tooltip(tip).small().ghost();
         div()
             .flex()
@@ -168,36 +722,42 @@ impl Workspace {
             .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(act("Connect", "New connection (Ctrl+Shift+N)").on_click(|_, w, cx| w.dispatch_action(Box::new(NewConnection), cx)))
-            .child(
-                act("New query", "New query on this connection (Ctrl+N)")
-                    .disabled(self.tabs.is_empty())
-                    .on_click(|_, w, cx| w.dispatch_action(Box::new(NewQuery), cx)),
-            )
+            .child(div().flex_none().w(px(270.0)).child(self.menu.clone()))
             .child(div().w(px(1.0)).h(px(16.0)).bg(cx.theme().border))
+            .child(act("New query", "New query on this connection (Ctrl+N)").on_click(|_, w, cx| w.dispatch_action(Box::new(NewQuery), cx)))
             .child(
                 Button::new("execute")
                     .label("Execute")
                     .tooltip("Run the selection, or everything (F5)")
                     .small()
                     .primary()
-                    .disabled(status.is_none() || running || status == Some(Status::Connecting))
-                    .on_click(cx.listener(|w, _, _, cx| {
+                    .disabled(!matches!(status, Some(Status::Ready | Status::Offline)))
+                    .on_click(cx.listener(|w, _, window, cx| {
                         if let Some(t) = w.current().cloned() {
-                            t.update(cx, |t, cx| t.execute(cx));
+                            t.update(cx, |t, cx| t.execute(window, cx));
                         }
                     })),
             )
-            .child(act("Stop", "Cancel the query (Alt+Break or Shift+Esc)").disabled(!running).on_click(cx.listener(|w, _, _, cx| {
+            .child(act("Stop", "Cancel the query (Alt+Break or Shift+Esc)").disabled(!busy).on_click(cx.listener(|w, _, _, cx| {
                 if let Some(t) = w.current().cloned() {
                     t.update(cx, |t, _| t.stop());
                 }
             })))
+            .children(database.map(|name| {
+                Button::new("database")
+                    .label(name)
+                    .tooltip("Change database (Ctrl+U)")
+                    .small()
+                    .outline()
+                    .dropdown_caret(true)
+                    .on_click(cx.listener(|w, _, window, cx| w.choose_database(window, cx)))
+            }))
             .child(div().flex_1())
-            .child(act("Theme", "Switch between dark and light").on_click(|_, w, cx| w.dispatch_action(Box::new(ToggleTheme), cx)))
+            .child(act("Commands", "Find any command (Ctrl+Shift+P)").on_click(cx.listener(|w, _, window, cx| w.show_palette(window, cx))))
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
         let tabs = self.tabs.iter().enumerate().map(|(i, t)| {
             let t = t.read(cx);
             let mark = if t.in_transaction {
@@ -211,7 +771,10 @@ impl Workspace {
                 cx.stop_propagation();
                 w.close(i, window, cx);
             }));
-            Tab::new().label(format!("{}{mark}", t.title)).suffix(close)
+            Tab::new()
+                .when(t.is_production(), |b| b.prefix(div().pl_2().child(div().size(px(8.0)).rounded_full().bg(danger))))
+                .label(format!("{}{mark}", t.title))
+                .suffix(close)
         });
         TabBar::new("tabs")
             .children(tabs)
@@ -220,7 +783,8 @@ impl Workspace {
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let (muted, danger, on_danger) = (cx.theme().muted_foreground, cx.theme().danger, cx.theme().danger_foreground);
+        let production = self.current().is_some_and(|t| t.read(cx).is_production());
         let bar = div()
             .flex()
             .flex_none()
@@ -231,33 +795,53 @@ impl Workspace {
             .text_xs()
             .border_t_1()
             .border_color(cx.theme().border)
-            .text_color(muted);
+            .text_color(if production { on_danger } else { muted })
+            .when(production, |b| b.bg(danger).child(div().font_weight(FontWeight::BOLD).child("PRODUCTION")));
         let Some(tab) = self.current() else { return bar.child("Not connected") };
         let t = tab.read(cx);
+        let exporting = t.exporting();
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
-            (Status::Offline, _) => "Disconnected",
+            (Status::Offline, _) if t.info.is_some() => "Disconnected",
+            (Status::Offline, _) => "Not connected. Running a query connects.",
             (_, Some(Outcome::Completed)) => "Completed",
             (_, Some(Outcome::Errors)) => "Completed with errors",
             (_, Some(Outcome::Cancelled)) => "Cancelled",
             _ => "Ready",
         };
         let version = t.info.as_ref().and_then(|i| i.version).map(|(a, b, c)| format!("{a}.{b}.{c}"));
-        let user = if let tds::Auth::Sql { user, .. } = &t.options.auth { user.clone() } else { "Windows sign-in".into() };
-        let encrypted = t.info.as_ref().is_some_and(|i| i.encrypted);
-        bar.child(state)
-            .when(t.in_transaction, |b| b.child(div().text_color(cx.theme().warning).child("Open transaction")))
+        let user = t.login.as_ref().map(|l| l.profile.user.clone().unwrap_or("Windows sign-in".into()));
+        let encrypted = t.info.as_ref().map(|i| if i.encrypted { "Encrypted" } else { "Not encrypted" });
+        let warning = if production { on_danger } else { cx.theme().warning };
+        bar.child(exporting.unwrap_or_else(|| state.into()))
+            .when(t.in_transaction, |b| b.child(div().text_color(warning).child("Open transaction")))
+            .when(t.like_application, |b| b.child(div().text_color(warning).child("Settings of an application")))
             .child(div().flex_1())
-            .children(t.row_count(cx).map(|n| format!("{n} {}", if n == 1 { "row" } else { "rows" })))
+            .children(t.grid_status(cx))
+            .children(t.row_count(cx).map(|n| format!("{} {}", crate::grid::grouped(n), if n == 1 { "row" } else { "rows" })))
             .children(t.elapsed().map(|e| {
                 format!("{:02}:{:02}:{:02}.{:03}", e.as_secs() / 3600, e.as_secs() / 60 % 60, e.as_secs() % 60, e.subsec_millis())
             }))
-            .child(t.database.clone())
-            .child(user)
-            .child(format!("{}{}", t.options.server, version.map(|v| format!(" ({v})")).unwrap_or_default()))
-            .child(if encrypted { "Encrypted" } else { "Not encrypted" })
+            .children(user)
+            .children(t.login.as_ref().map(|l| format!("{}{}", l.profile.server, version.map(|v| format!(" ({v})")).unwrap_or_default())))
+            .children(encrypted)
     }
+}
+
+fn history_item(e: Entry, now: u64) -> Item<Entry> {
+    const SHOWN: usize = 200;
+    let line = e.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label = line[..line.floor_char_boundary(SHOWN)].to_string();
+    let ago = now.saturating_sub(e.time);
+    let ago = match ago {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", ago / 60),
+        3600..86_400 => format!("{} h ago", ago / 3600),
+        _ => format!("{} days ago", ago / 86_400),
+    };
+    let failed = if e.outcome == "completed" { String::new() } else { format!("{}, ", e.outcome) };
+    Item { label: label.into(), detail: format!("{failed}{}, {}, {ago}", e.database, e.server).into(), value: e }
 }
 
 impl Render for Workspace {
@@ -276,14 +860,37 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::new_query))
-            .on_action(cx.listener(|w, _: &NewConnection, window, cx| {
-                w.connecting = true;
-                w.form.update(cx, |f, cx| f.focus(window, cx));
-                cx.notify();
+            .on_action(cx.listener(|w, _: &NewConnection, window, cx| w.show_form(None, window, cx)))
+            .on_action(cx.listener(|w, _: &ChangeConnection, window, cx| {
+                if let Some(t) = w.current().cloned() {
+                    if t.read(cx).status == Status::Running {
+                        notice("Wait until the query has finished to change the connection.".into(), false, window, cx);
+                    } else {
+                        w.show_form(Some(t), window, cx);
+                    }
+                }
             }))
-            .on_action(cx.listener(|w, _: &CloseTab, window, cx| {
-                if w.connecting && !w.tabs.is_empty() { w.activate(w.active, window, cx) } else { w.close(w.active, window, cx) }
+            .on_action(cx.listener(|w, _: &OpenFile, window, cx| w.choose_file(window, cx)))
+            .on_action(cx.listener(|w, _: &OpenRecent, window, cx| w.open_recent(window, cx)))
+            .on_action(cx.listener(|w, _: &Save, window, cx| {
+                if let Some(t) = w.current().cloned() {
+                    w.save(t, false, false, window, cx);
+                }
             }))
+            .on_action(cx.listener(|w, _: &SaveAs, window, cx| {
+                if let Some(t) = w.current().cloned() {
+                    w.save(t, true, false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|w, _: &OpenSettings, window, cx| w.open_settings(window, cx)))
+            .on_action(cx.listener(|w, _: &ChooseDatabase, window, cx| w.choose_database(window, cx)))
+            .on_action(cx.listener(|w, _: &ShowHistory, window, cx| w.show_history(window, cx)))
+            .on_action(cx.listener(|w, _: &ShowPalette, window, cx| w.show_palette(window, cx)))
+            .on_action(cx.listener(
+                |w, _: &CloseTab, window, cx| {
+                    if w.connecting { w.leave_form(window, cx) } else { w.close(w.active, window, cx) }
+                },
+            ))
             .on_action(cx.listener(|w, _: &NextTab, window, cx| {
                 if !w.tabs.is_empty() {
                     w.activate((w.active + 1) % w.tabs.len(), window, cx)
@@ -295,9 +902,17 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {
-                let mode = if cx.theme().is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
-                Theme::change(mode, Some(window), cx);
+                let theme = if cx.theme().is_dark() { "light" } else { "dark" };
+                if let Err(e) = Shared::set("theme", theme, cx) {
+                    // Switch anyway, even if it cannot be remembered.
+                    let mode = if cx.theme().is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
+                    Theme::change(mode, Some(window), cx);
+                    notice(e, true, window, cx);
+                } else {
+                    crate::apply_theme(Some(window), cx);
+                }
             }))
+            .on_drop(cx.listener(|w, files: &ExternalPaths, window, cx| files.paths().iter().for_each(|f| w.open_file(f, window, cx))))
             .child(self.toolbar(cx))
             .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
             .child(div().flex_1().min_h_0().child(content))
@@ -313,24 +928,115 @@ mod tests {
     // GPUI exports a macro of the same name through the glob above.
     use std::prelude::v1::test;
     use std::time::{Duration, Instant};
-    use tds::Encryption;
+    use tds::{Encryption, Options};
 
-    fn open<'a>(text: &str, run: bool, cx: &'a mut TestAppContext) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    /// A data folder that goes away with the test.
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            static SWEEP: std::sync::Once = std::sync::Once::new();
+            // A folder still in use when its test ends goes with a later run.
+            SWEEP.call_once(|| {
+                let old = |e: &std::fs::DirEntry| {
+                    let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
+                    e.file_name().to_string_lossy().starts_with("app-test-") && age.is_some_and(|a| a > Duration::from_secs(600))
+                };
+                for e in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(old) {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            });
+            // Windows uses process numbers again, so the time is part of the name.
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("app-test-{now}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+        fn file(&self, name: &str, text: &str) -> PathBuf {
+            std::fs::write(self.0.join(name), text).unwrap();
+            self.0.join(name)
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn server() -> Options {
+        let mut o = Options::new(std::env::var("TEST_SQL_SERVER").unwrap_or(r"(localdb)\SqlStudioDev".into()));
+        (o.database, o.encryption, o.connect_timeout) = ("tempdb".into(), Encryption::Optional, 60);
+        o
+    }
+
+    fn start<'a>(folder: &Folder, start: Start, cx: &'a mut TestAppContext) -> (Entity<Workspace>, &'a mut VisualTestContext) {
         cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::keys(cx);
+            assert_eq!(Shared::load(folder.0.clone(), cx), None);
+            assert_eq!(bind(&Shared::settings(cx).clone(), cx), [""; 0]);
+            install_menus(cx);
         });
-        let mut o = Options::new(std::env::var("TEST_SQL_SERVER").unwrap_or(r"(localdb)\SqlStudioDev".into()));
-        (o.database, o.encryption, o.connect_timeout) = ("tempdb".into(), Encryption::Optional, 60);
-        let start = Start { options: Some(o), text: Some(text.into()), run, bench: None };
         let window = cx.add_window(|window, cx| {
             gpui_kit::component::Root::new(cx.new(|cx| Workspace::new(Engine::new().unwrap(), start, window, cx)), window, cx)
         });
         let w = window.read_with(cx, |r, _| r.view().clone().downcast::<Workspace>().unwrap()).unwrap();
-        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
-        wait(&w, cx, |w, _| !w.tabs.is_empty());
+        (w, VisualTestContext::from_window(window.into(), cx).into_mut())
+    }
+
+    fn open_in<'a>(folder: &Folder, text: &str, run: bool, cx: &'a mut TestAppContext) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        let (w, cx) = start(folder, Start { options: Some(server()), ..Default::default() }, cx);
+        wait(&w, cx, |w, _| !w.connecting && !w.tabs.is_empty());
+        set_text(&w, text, cx);
+        if run {
+            cx.simulate_keystrokes("f5");
+        }
         (w, cx)
+    }
+
+    thread_local!(static FOLDERS: std::cell::RefCell<Vec<Folder>> = const { std::cell::RefCell::new(vec![]) });
+
+    /// The folder goes away with the test's thread.
+    fn open<'a>(text: &str, run: bool, cx: &'a mut TestAppContext) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        let folder = Folder::new();
+        let r = open_in(&folder, text, run, cx);
+        FOLDERS.with_borrow_mut(|f| f.push(folder));
+        r
+    }
+
+    fn tab(w: &Entity<Workspace>, cx: &VisualTestContext) -> Entity<QueryTab> {
+        w.read_with(cx, |w, _| w.tabs[w.active].clone())
+    }
+    fn set_text(w: &Entity<Workspace>, text: &str, cx: &mut VisualTestContext) {
+        let e = tab(w, cx).read_with(cx, |t, _| t.editor.clone());
+        e.update_in(cx, |e, window, cx| e.set_value(text.to_string(), window, cx));
+    }
+    fn text(w: &Entity<Workspace>, cx: &VisualTestContext) -> String {
+        tab(w, cx).read_with(cx, |t, cx| t.text(cx))
+    }
+    fn dialog(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+    /// Presses and releases keys, because buttons act on the release.
+    fn press(keys: &str, cx: &mut VisualTestContext) {
+        for key in keys.split_whitespace() {
+            let keystroke = Keystroke::parse_with_os(key, OperatingSystem::Windows).unwrap();
+            cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+            cx.simulate_event(KeyUpEvent { keystroke });
+            cx.run_until_parked();
+        }
+    }
+    /// The first cell of the first result.
+    fn answer(w: &Entity<Workspace>, cx: &VisualTestContext) -> String {
+        tab(w, cx).read_with(cx, |t, cx| t.first_result(cx).unwrap().full_text(0, 0).unwrap().unwrap_or("NULL".into()))
+    }
+    /// Runs a script and waits for its end.
+    fn run(w: &Entity<Workspace>, text: &str, cx: &mut VisualTestContext) {
+        set_text(w, text, cx);
+        cx.simulate_keystrokes("f5");
+        wait(w, cx, idle);
     }
 
     /// Lets the network threads work until something is true.
@@ -416,29 +1122,405 @@ mod tests {
         assert_eq!(w.read_with(cx, |w, cx| (w.active, w.tabs[1].read(cx).database.clone())), (1, "master".into()));
         // An empty tab closes at once. One with an open transaction asks first.
         cx.simulate_keystrokes("ctrl-f4");
-        cx.run_until_parked();
-        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 1);
+        wait(&w, cx, |w, _| w.tabs.len() == 1);
+        assert!(!dialog(cx));
         cx.simulate_keystrokes("ctrl-f4");
-        cx.run_until_parked();
+        while !dialog(cx) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 1);
-        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        press("tab enter", cx);
+        wait(&w, cx, |w, _| w.tabs.is_empty() && w.connecting);
     }
 
     #[gpui::test]
     fn a_lost_connection_is_reported_and_replaced(cx: &mut TestAppContext) {
         let (w, cx) = open("SELECT 1 a", false, cx);
         // The strongest error a user can raise also ends the connection.
-        w.read_with(cx, |w, _| w.tabs[0].clone()).update_in(cx, |t, window, cx| {
-            t.editor.update(cx, |e, cx| e.set_value("RAISERROR('bye', 20, 1) WITH LOG", window, cx));
-            t.execute(cx);
-        });
+        set_text(&w, "RAISERROR('bye', 20, 1) WITH LOG", cx);
+        cx.simulate_keystrokes("f5");
         wait(&w, cx, |w, cx| w.tabs[0].read(cx).status == Status::Offline);
         assert!(messages(&w, cx).last().unwrap().contains("connection was lost"));
-        w.read_with(cx, |w, _| w.tabs[0].clone()).update_in(cx, |t, window, cx| {
-            t.editor.update(cx, |e, cx| e.set_value("SELECT 1 a", window, cx));
-            t.execute(cx);
-        });
+        set_text(&w, "SELECT 1 a", cx);
+        cx.simulate_keystrokes("f5");
         wait(&w, cx, |w, cx| w.tabs[0].read(cx).outcome() == Some(Outcome::Completed));
         assert!(messages(&w, cx)[0].starts_with("Connected again."), "{:?}", messages(&w, cx));
+    }
+
+    #[gpui::test]
+    fn runs_the_statement_at_the_caret(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 1\nSELECT 2 AS b\nSELECT 3", false, cx);
+        cx.simulate_keystrokes("ctrl-home down ctrl-enter");
+        wait(&w, cx, idle);
+        assert_eq!((answer(&w, cx).as_str(), tab(&w, cx).read_with(cx, |t, cx| t.row_count(cx))), ("2", Some(1)));
+        // Errors point at the right line even then.
+        set_text(&w, "SELECT 1\n\nSELECT 1/0", cx);
+        cx.simulate_keystrokes("ctrl-end ctrl-enter");
+        wait(&w, cx, |w, cx| idle(w, cx) && w.tabs[0].read(cx).outcome() == Some(Outcome::Errors));
+        assert_eq!(messages(&w, cx)[0], "Msg 8134, Level 16, State 1, Line 3");
+    }
+
+    #[gpui::test]
+    fn checks_syntax_and_runs_nothing(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 1\nGO\nSELECT FROM", false, cx);
+        cx.simulate_keystrokes("ctrl-f5");
+        wait(&w, cx, idle);
+        tab(&w, cx).read_with(cx, |t, cx| assert_eq!((t.row_count(cx), t.outcome()), (None, Some(Outcome::Errors))));
+    }
+
+    #[gpui::test]
+    fn alt_f1_describes_the_name_at_the_caret(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT * FROM sys.objects", false, cx);
+        cx.simulate_keystrokes("ctrl-end alt-f1");
+        wait(&w, cx, idle);
+        assert_eq!(answer(&w, cx), "objects", "{:?}", messages(&w, cx));
+    }
+
+    #[gpui::test]
+    fn asks_before_changing_every_row(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        let table = format!("dbo.ask_{}", std::process::id());
+        run(&w, &format!("DROP TABLE IF EXISTS {table}; SELECT 1 a INTO {table}"), cx);
+        let count = |cx: &mut VisualTestContext| {
+            run(&w, &format!("SELECT COUNT(*) FROM {table}"), cx);
+            answer(&w, cx)
+        };
+        for (key, left) in [("escape", "1"), ("enter", "1"), ("tab enter", "0")] {
+            set_text(&w, &format!("DELETE {table}"), cx);
+            cx.simulate_keystrokes("f5");
+            assert!(dialog(cx));
+            press(key, cx);
+            let accepted = left == "0";
+            wait(&w, cx, |w, cx| !accepted || idle(w, cx) && w.tabs[0].read(cx).message_text() == ["(1 row affected)"]);
+            assert!(!dialog(cx));
+            assert_eq!(count(cx), left, "after {key}");
+        }
+        // DROP only needs a question in production.
+        run(&w, &format!("DROP TABLE {table}"), cx);
+        tab(&w, cx).update(cx, |t, _| t.login.as_mut().unwrap().profile.production = true);
+        set_text(&w, "DROP TABLE no_such_table", cx);
+        cx.simulate_keystrokes("f5");
+        assert!(dialog(cx));
+    }
+
+    #[gpui::test]
+    fn files_are_opened_and_saved(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let path = folder.file("a.sql", "SELECT 1\r\n");
+        let (w, cx) = open_in(&folder, "", false, cx);
+        w.update_in(cx, |w, window, cx| w.open_file(&path, window, cx));
+        wait(&w, cx, |w, cx| w.tabs.len() == 2 && w.tabs[1].read(cx).status == Status::Ready);
+        cx.simulate_keystrokes("ctrl-end");
+        cx.simulate_input("SELECT 2");
+        assert!(tab(&w, cx).read_with(cx, |t, _| t.edited && t.title == "a.sql"));
+        cx.simulate_keystrokes("ctrl-s");
+        wait(&w, cx, |w, cx| !w.tabs[1].read(cx).edited);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "SELECT 1\r\nSELECT 2");
+        // The same file again is the same tab.
+        w.update_in(cx, |w, window, cx| w.open_file(&path, window, cx));
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 2);
+        // Someone else changed it: ask, and leave it alone on Escape.
+        std::fs::write(&path, "theirs, longer than ours").unwrap();
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("ctrl-s");
+        assert!(dialog(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer than ours");
+    }
+
+    #[gpui::test]
+    fn a_new_tab_asks_for_a_name(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (w, cx) = open_in(&folder, "SELECT 'سلام'", false, cx);
+        cx.simulate_keystrokes("ctrl-s");
+        let path = folder.0.join("named");
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).file.is_some());
+        assert_eq!(std::fs::read_to_string(folder.0.join("named.sql")).unwrap(), "\u{feff}SELECT 'سلام'");
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.title.clone()), "named.sql");
+        assert_eq!(cx.update(|_, cx| cx.global::<Shared>().recent.files().to_vec()), [folder.0.join("named.sql")]);
+    }
+
+    #[gpui::test]
+    fn closing_unsaved_text_offers_to_save_it(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        cx.simulate_input("SELECT 1");
+        cx.simulate_keystrokes("ctrl-w");
+        while !dialog(cx) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(text(&w, cx), "SELECT 1");
+    }
+
+    #[gpui::test]
+    fn tabs_come_back_after_a_crash(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let path = folder.file("on disk.sql", "SELECT 'file'");
+        {
+            let (w, cx) = open_in(&folder, "", false, cx);
+            cx.simulate_input("SELECT 'typed'");
+            w.update_in(cx, |w, window, cx| w.open_file(&path, window, cx));
+            assert_eq!(w.read_with(cx, |w, cx| w.tabs[1].read(cx).status), Status::Connecting);
+            // Written on its own, without closing anything.
+            cx.executor().advance_clock(SAFE_AFTER * 2);
+            cx.run_until_parked();
+            w.update(cx, |w, _| (w.keeping, w.drafts) = (None, None));
+        }
+        let (w, cx) = start(&folder, Start::default(), cx);
+        cx.run_until_parked();
+        w.read_with(cx, |w, cx| {
+            let of = |i: usize| w.tabs[i].read(cx);
+            assert_eq!((w.tabs.len(), w.active, w.connecting), (2, 1, false));
+            assert_eq!((of(0).text(cx).as_str(), of(0).edited), ("SELECT 'typed'", true));
+            assert_eq!((of(1).text(cx).as_str(), of(1).edited, of(1).title.as_ref()), ("SELECT 'file'", false, "on disk.sql"));
+            assert_eq!(of(0).status, Status::Offline, "nothing connects by itself");
+        });
+        // The connection is known, so running just works.
+        cx.simulate_keystrokes("f5");
+        wait(&w, cx, |w, cx| w.tabs[1].read(cx).outcome() == Some(Outcome::Completed));
+        assert_eq!(answer(&w, cx), "file");
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.database.clone()), "tempdb");
+    }
+
+    #[gpui::test]
+    fn files_go_to_the_server_named_with_them(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        {
+            let (w, cx) = open_in(&folder, "SELECT 'left from last time'", false, cx);
+            w.update(cx, |w, cx| {
+                w.tabs[0].update(cx, |t, _| t.login.as_mut().unwrap().profile.server = "another-server".into());
+                w.keep_now(cx);
+                w.drafts = None;
+            });
+        }
+        let file = folder.file("run me.sql", "SELECT DB_NAME()");
+        let mut named = server();
+        named.database = "master".into();
+        let again = || Start { options: Some(named.clone()), files: vec![file.clone()], run: true, ..Default::default() };
+        let (w, cx) = start(&folder, again(), cx);
+        wait(&w, cx, |w, cx| w.tabs.get(1).is_some_and(|t| t.read(cx).outcome().is_some()));
+        assert_eq!(answer(&w, cx), "master");
+        w.read_with(cx, |w, cx| {
+            assert_eq!((w.tabs.len(), w.active, w.connecting), (2, 1, false));
+            assert_eq!(w.tabs[0].read(cx).login.as_ref().unwrap().profile.server, "another-server");
+            assert_eq!(w.tabs[0].read(cx).status, Status::Offline);
+        });
+        // The same once more, when the file is still open from last time.
+        w.update(cx, |w, cx| {
+            w.tabs[1].update(cx, |t, _| t.login.as_mut().unwrap().profile.server = "another-server".into());
+            w.keep_now(cx);
+            w.drafts = None;
+        });
+        let mut other = cx.cx.clone();
+        let (w, cx) = start(&folder, again(), &mut other);
+        wait(&w, cx, |w, cx| w.tabs.get(1).is_some_and(|t| t.read(cx).outcome().is_some()));
+        assert_eq!((answer(&w, cx).as_str(), w.read_with(cx, |w, _| w.tabs.len())), ("master", 2));
+    }
+
+    #[gpui::test]
+    fn a_tab_without_a_connection_asks_for_one_and_then_runs(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let path = folder.file("a.sql", "SELECT 42");
+        let (w, cx) = start(&folder, Start { files: vec![path], ..Default::default() }, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        assert!(w.read_with(cx, |w, _| w.connecting && w.target.is_some()));
+        w.update_in(cx, |w, window, cx| {
+            let login = w.form.read(cx).complete(Profile::from_options(&server()));
+            w.try_connect(login, window, cx)
+        });
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).outcome().is_some());
+        assert_eq!((answer(&w, cx).as_str(), w.read_with(cx, |w, _| (w.tabs.len(), w.connecting))), ("42", (1, false)));
+    }
+
+    #[gpui::test]
+    fn changing_the_connection_keeps_the_old_one_until_the_new_one_works(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        run(&w, "SELECT 1 a INTO #mine", cx);
+        let mut wrong = server();
+        wrong.database = "no_such_database".into();
+        w.update_in(cx, |w, window, cx| {
+            w.show_form(Some(w.tabs[0].clone()), window, cx);
+            w.try_connect(w.form.read(cx).complete(Profile::from_options(&wrong)), window, cx)
+        });
+        wait(&w, cx, |w, _| w.trying.is_none());
+        w.update_in(cx, |w, window, cx| w.leave_form(window, cx));
+        run(&w, "SELECT a FROM #mine", cx);
+        assert_eq!(answer(&w, cx), "1");
+        w.update_in(cx, |w, window, cx| {
+            w.show_form(Some(w.tabs[0].clone()), window, cx);
+            w.try_connect(w.form.read(cx).complete(Profile::from_options(&server())), window, cx)
+        });
+        wait(&w, cx, |w, _| w.trying.is_none());
+        run(&w, "SELECT OBJECT_ID('tempdb..#mine')", cx);
+        assert_eq!(answer(&w, cx), "NULL", "a new session");
+    }
+
+    #[gpui::test]
+    fn the_database_can_be_changed(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        cx.simulate_keystrokes("ctrl-u");
+        while !dialog(cx) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.simulate_input("mast");
+        cx.simulate_keystrokes("enter");
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).database == "master");
+        assert!(!dialog(cx));
+    }
+
+    #[gpui::test]
+    fn runs_like_an_application_when_asked(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        const ASK: &str = "SELECT arithabort FROM sys.dm_exec_sessions WHERE session_id = @@SPID";
+        for want in ["1", "0", "1"] {
+            run(&w, ASK, cx);
+            assert_eq!(answer(&w, cx), want);
+            tab(&w, cx).update(cx, |t, cx| t.toggle_like_application(cx));
+        }
+    }
+
+    #[gpui::test]
+    fn queries_are_kept_in_the_history(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        run(&w, "SELECT 'find me'", cx);
+        tab(&w, cx).update(cx, |t, _| t.login.as_mut().unwrap().profile.no_history = true);
+        run(&w, "SELECT 'private'", cx);
+        cx.run_until_parked();
+        let history = cx.update(|_, cx| cx.global::<Shared>().history.clone());
+        let all = history.lock().unwrap().as_ref().unwrap().search("", 10);
+        assert_eq!(
+            all.iter().map(|e| (e.sql.as_str(), e.rows, e.outcome.as_str())).collect::<Vec<_>>(),
+            [("SELECT 'find me'", Some(1), "completed")]
+        );
+        // Choosing an entry opens it in a new tab.
+        cx.simulate_keystrokes("ctrl-shift-h");
+        assert!(dialog(cx));
+        cx.simulate_input("find");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        wait(&w, cx, |w, _| w.tabs.len() == 2);
+        assert_eq!(text(&w, cx), "SELECT 'find me'");
+    }
+
+    #[gpui::test]
+    fn results_can_be_text(cx: &mut TestAppContext) {
+        let (w, cx) = open("PRINT 'before'; SELECT 1 AS id, 'a' AS name; PRINT 'after'", false, cx);
+        cx.simulate_keystrokes("ctrl-t f5");
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).shown_text(cx).is_some());
+        let got = tab(&w, cx).read_with(cx, |t, cx| t.shown_text(cx).unwrap());
+        assert_eq!(got.replace("\r\n", "\n"), "before\nid name\n-- ----\n 1 a\n\n(1 row affected)\nafter\n");
+    }
+
+    #[gpui::test]
+    fn results_are_exported_as_shown(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (w, cx) = open_in(&folder, "SELECT n, REPLICATE('x', n) AS x FROM (VALUES (2), (1), (3)) v (n)", true, cx);
+        wait(&w, cx, idle);
+        cx.simulate_keystrokes("f6 ctrl-home");
+        cx.dispatch_action(SortAscending);
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).is_sorted(cx));
+        for (action, name) in [(Box::new(ExportCsv) as Box<dyn Action>, "r"), (Box::new(ExportExcel), "r2")] {
+            cx.update(|window, cx| window.dispatch_action(action, cx));
+            cx.run_until_parked();
+            let path = folder.0.join(name);
+            cx.simulate_new_path_selection(|_| Some(path));
+            wait(&w, cx, |w, cx| w.tabs[0].read(cx).exporting().is_none());
+        }
+        assert_eq!(std::fs::read_to_string(folder.0.join("r.csv")).unwrap(), "\u{feff}n,x\r\n1,x\r\n2,xx\r\n3,xxx\r\n");
+        assert!(std::fs::read(folder.0.join("r2.xlsx")).unwrap().starts_with(b"PK"));
+        assert!(!std::fs::read_dir(&folder.0).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().ends_with(".part")));
+    }
+
+    #[gpui::test]
+    fn result_commands_work_from_the_editor(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT n FROM (VALUES (2), (1)) v (n)", true, cx);
+        wait(&w, cx, idle);
+        assert!(tab(&w, cx).update_in(cx, |t, window, cx| t.editor.focus_handle(cx).is_focused(window)));
+        cx.dispatch_action(SortAscending);
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).is_sorted(cx));
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(CopyInList);
+        cx.run_until_parked();
+        assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("(1, 2)"));
+    }
+
+    #[gpui::test]
+    fn the_editor_has_its_commands(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        cx.simulate_input("ssf");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("T");
+        assert_eq!(text(&w, cx), "SELECT * FROM T");
+        cx.simulate_keystrokes("ctrl-k ctrl-c");
+        assert_eq!(text(&w, cx), "--SELECT * FROM T");
+        cx.simulate_keystrokes("ctrl-k ctrl-u ctrl-a ctrl-shift-l");
+        assert_eq!(text(&w, cx), "select * from t");
+        // Both places of one snippet are typed at once, then Tab goes on.
+        set_text(&w, "", cx);
+        cx.simulate_input("tmp");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("id int");
+        assert_eq!(text(&w, cx), "DROP TABLE IF EXISTS #x;\nCREATE TABLE #x (\n    id int\n)");
+        // Anywhere else, Tab is Tab.
+        set_text(&w, "", cx);
+        cx.simulate_keystrokes("tab");
+        assert!(!text(&w, cx).is_empty() && text(&w, cx).trim().is_empty());
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text(&w, cx), "");
+    }
+
+    #[gpui::test]
+    fn every_command_can_be_found(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 7", false, cx);
+        cx.simulate_keystrokes("ctrl-shift-p");
+        assert!(dialog(cx));
+        cx.simulate_input("query: execute");
+        cx.simulate_keystrokes("enter");
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).outcome().is_some());
+        assert_eq!(answer(&w, cx), "7");
+        let mut ids: Vec<_> = COMMANDS.iter().map(|c| c.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), COMMANDS.len(), "ids are unique");
+        let help = include_str!("../../../docs/SETTINGS.md");
+        for c in COMMANDS {
+            assert!(help.contains(&format!("| `{}` |", c.id)), "{} is missing in docs/SETTINGS.md", c.id);
+        }
+        assert_eq!(shown_key("ctrl-k ctrl-shift-f5"), "Ctrl+K, Ctrl+Shift+F5");
+    }
+
+    #[gpui::test]
+    fn shortcuts_come_from_the_settings(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        folder.file("settings.json", r#"{"keys": {"f5": null, "f9": "execute"}, "query_shortcuts": {"ctrl-3": "SELECT {name} AS n"}}"#);
+        let (w, cx) = open_in(&folder, "dbo.Orders", false, cx);
+        cx.simulate_keystrokes("ctrl-home f5");
+        cx.run_until_parked();
+        assert!(tab(&w, cx).read_with(cx, |t, _| t.status == Status::Ready && t.outcome().is_none()));
+        cx.simulate_keystrokes("ctrl-3");
+        wait(&w, cx, idle);
+        assert_eq!(answer(&w, cx), "dbo.Orders");
+        // Mistakes are named, not fatal.
+        let wrong = |json: &str, cx: &mut VisualTestContext| {
+            let s: local::Settings = serde_json::from_str(json).unwrap();
+            cx.update(|_, cx| bind(&s, cx))
+        };
+        assert_eq!(wrong(r#"{"keys": {"a-b": "execute", "f7": "fly"}}"#, cx).len(), 2);
+    }
+
+    #[gpui::test]
+    fn work_on_the_server_is_not_lost_silently(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        assert!(w.update_in(cx, |w, window, cx| w.may_close(window, cx)));
+        run(&w, "BEGIN TRAN", cx);
+        assert!(!w.update_in(cx, |w, window, cx| w.may_close(window, cx)));
+        assert!(dialog(cx));
     }
 }

@@ -2,7 +2,7 @@
 
 Written for Claude to follow across sessions. Scope and budgets are in [PRODUCT.md](PRODUCT.md). Evidence is in `reports/` and `research_notes/`.
 
-**Status: M1 in progress. M0's main risks are settled ([M0_RESULTS.md](M0_RESULTS.md)); its open items need an older server or a person at the screen.**
+**Status: M2 is built and waits for a day of real use. What is still open in M0 and M1 needs an older server or a person at the screen ([M0_RESULTS.md](M0_RESULTS.md)).**
 
 ---
 
@@ -46,6 +46,7 @@ app            GPUI shell, editor host, grid, tree, plan view, dialogs
  ├─ session    one actor per query tab: run, cancel, messages, history
  │   ├─ tds        driver trait + mssql-tds adapter, connection strings
  │   └─ results    column pages, spill file, formatting, copy, export
+ ├─ local      settings, query history, unsaved tabs, script files
  ├─ meta       catalog cache, object tree model, search, scripting
  ├─ plan       showplan parser, layout, analysis rules
  └─ tsql       lexer, batches, statements, scope, completion, formatter
@@ -214,17 +215,23 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 
 ### M2: comfortable all day
 
-- [ ] SSMS keymap from PRODUCT.md, user-configurable
-- [ ] SSMS session defaults, plus the "run like my application" toggle
-- [ ] Database switcher that follows `USE`
-- [ ] Open-transaction indicator, and a check with `@@TRANCOUNT` before closing a tab
-- [ ] Run current statement; parse only; query shortcuts such as Alt+F1
-- [ ] Open, save, encoding detection, recent files
-- [ ] Tabs and unsaved text restored after a crash
-- [ ] Query history: searchable, size-limited, can be turned off per connection
-- [ ] Results: sort, filter, find, selection totals, all copy formats, CSV, JSON and streamed Excel export, value viewer, results to text
-- [ ] UPDATE or DELETE without WHERE warning; production marking per connection
-- [ ] Snippets, comment and case commands
+- [x] SSMS keymap from PRODUCT.md, user-configurable. One table in `commands.rs` feeds the menus, the command palette, the shortcuts and the settings file. Plans (Ctrl+L, Ctrl+M) come with M5, completion keys with M4, F8 with M3
+- [x] SSMS session defaults, plus the "run like my application" toggle
+- [x] Database switcher that follows `USE`. The list comes from a connection of its own, so the session's state does not matter
+- [x] Open-transaction indicator, and a check with `@@TRANCOUNT` before closing a tab. Closing the window relies on the driver's hint, because Windows wants an answer at once
+- [x] Run current statement; parse only; query shortcuts such as Alt+F1
+- [x] Open, save, encoding detection, recent files
+- [x] Tabs and unsaved text restored after a crash. Restored tabs connect when a query is run, not by themselves
+- [x] Query history: searchable, size-limited, can be turned off per connection. Passwords are replaced before anything is written
+- [x] Results: sort, filter, find, selection totals, all copy formats, CSV, JSON and streamed Excel export, value viewer, results to text
+- [x] UPDATE or DELETE without WHERE warning; production marking per connection
+- [x] Snippets, comment and case commands
+
+Not checked yet:
+
+- [ ] An exported workbook opened in Excel itself. Microsoft's Open XML validator finds no errors, but Excel is not installed here
+- [ ] The Windows file dialogs, used by hand
+- [ ] Ctrl+K chords, Ctrl+F5 and Alt+F1 pressed on a real keyboard. The tests simulate them
 
 **Exit:** the user does a normal day's querying in it and lists what sent them back to SSMS. That list is triaged before M3.
 
@@ -321,7 +328,15 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
-| 2026-12-22 | Early cancels could lose the connection. Fixed with a second driver patch and a 50 ms hold-back. A cancel is never sent twice, because that puts later answers out of step |
+| 2026-12-22 | Cancels wait until 250 ms after the batch has been *sent*, plus 50 ms per million bytes. The earlier 50 ms counted from before sending: a large script lost the connection, and on a busy computer Stop did nothing until pressed again. Needed a third small driver patch |
+| 2026-12-22 | A script that sets `PARSEONLY` itself cannot be "parsed only": turning it off would run the rest. It is refused with an explanation |
+| 2026-12-22 | "Run current statement" runs the whole IF, WHILE, BEGIN or procedure around the caret, never part of one. Checked against ScriptDom: 3,508 of 3,508 statements in six real scripts |
+| 2026-12-22 | Closing the window keeps unsaved text for the next start instead of asking. Closing a tab asks |
+| 2026-12-22 | Files named on the command line always go to the server named with them, even if they were open before with another connection |
+| 2026-12-22 | The production mark belongs to the server, and only a click on it removes it |
+| 2026-12-22 | Text sorts by Windows sort keys, like SQL Server's Windows collations, not by each column's own collation |
+| 2026-12-22 | Ctrl+Shift+F exports the finished results instead of switching a mode before the run, because all rows are kept anyway |
+| 2026-12-22 | Early cancels could lose the connection. Fixed with a second driver patch and a 50 ms hold-back (changed later, see above). A cancel is never sent twice, because that puts later answers out of step |
 | 2026-12-22 | A cancel waits up to 2 minutes for the server to undo its work. After 2 seconds, pressing Stop again disconnects |
 | 2026-12-22 | GPUI does not report the Break key. While a query runs, the app checks for Alt+Break itself. Shift+Esc also stops a query |
 | 2026-12-22 | Command line switches follow SSMS: `-S server -d database file.sql` |

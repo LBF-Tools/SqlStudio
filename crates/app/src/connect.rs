@@ -1,5 +1,6 @@
 //! The connection screen: saved connections on the left, a form on the right.
 
+use crate::shared::Shared;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -9,8 +10,34 @@ use gpui_kit::*;
 use profiles::{Encrypt, Profile, Profiles};
 use tds::{Auth, Options};
 
+/// Everything needed to connect. The password stays in memory.
+#[derive(Clone)]
+pub struct Login {
+    pub profile: Profile,
+    pub password: String,
+}
+
+impl Login {
+    /// `database` replaces the profile's when a tab has moved to another one.
+    pub fn options(&self, database: &str) -> Options {
+        let mut o = self.profile.options(self.password.clone());
+        if !database.is_empty() {
+            o.database = database.into();
+        }
+        o.application = crate::APP_NAME.into();
+        o
+    }
+
+    /// The password was not saved, so someone has to type it.
+    pub fn lacks_password(&self) -> bool {
+        self.profile.user.is_some() && self.password.is_empty()
+    }
+}
+
 pub enum FormEvent {
-    Connect(Options),
+    Connect(Login),
+    /// Back to the tabs.
+    Cancel,
 }
 
 pub struct ConnectForm {
@@ -24,6 +51,16 @@ pub struct ConnectForm {
     encryption: Encrypt,
     trust: bool,
     save_password: bool,
+    production: bool,
+    keep_history: bool,
+    /// The user changed the two marks above. Until then they follow what is
+    /// known about the server, so that typing a server's name by hand cannot
+    /// remove its production mark.
+    marked: bool,
+    /// There are tabs to go back to.
+    pub can_cancel: bool,
+    /// The tab that gets the connection, or `None` for a new one.
+    pub target: Option<SharedString>,
     busy: bool,
     error: Option<SharedString>,
     /// The last failure was an untrusted certificate, so offer to trust it.
@@ -43,12 +80,15 @@ impl ConnectForm {
             .map(|f| {
                 cx.subscribe_in(f, window, |f: &mut Self, _, e: &InputEvent, window, cx| match e {
                     InputEvent::PressEnter { .. } => f.submit(cx),
-                    InputEvent::Change => f.paste_connection_string(window, cx),
+                    InputEvent::Change => {
+                        f.paste_connection_string(window, cx);
+                        f.recall_marks(cx);
+                    }
                     _ => {}
                 })
             })
             .into();
-        let (profiles, error) = match Profiles::load() {
+        let (profiles, error) = match Profiles::load(&cx.global::<Shared>().folder) {
             Ok(p) => (Some(p), None),
             Err(e) => (None, Some(format!("Saved connections could not be read, so nothing will be saved: {e}").into())),
         };
@@ -62,6 +102,11 @@ impl ConnectForm {
             encryption: Encrypt::default(),
             trust: false,
             save_password: true,
+            production: false,
+            keep_history: true,
+            marked: false,
+            can_cancel: false,
+            target: None,
             busy: false,
             error,
             certificate: false,
@@ -77,7 +122,22 @@ impl ConnectForm {
         self.server.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    fn fill(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
+    /// Fills in what is known about a connection made elsewhere.
+    pub fn complete(&self, mut profile: Profile) -> Login {
+        let password = self.profiles.as_ref().and_then(|p| p.complete(&mut profile)).unwrap_or_default();
+        Login { profile, password }
+    }
+
+    pub fn show(&mut self, login: &Login, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill(&login.profile, window, cx);
+        self.password.update(cx, |f, cx| f.set_value(login.password.clone(), window, cx));
+        if login.lacks_password() {
+            self.error = Some("The password for this connection is not saved. Enter it to continue.".into());
+            self.password.update(cx, |f, cx| f.focus(window, cx));
+        }
+    }
+
+    pub fn fill(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
         let password = self.profiles.as_ref().and_then(|l| l.password(&p.id)).unwrap_or_default();
         for (field, value) in [
             (&self.server, &p.server),
@@ -90,7 +150,19 @@ impl ConnectForm {
         self.windows_auth = p.user.is_none();
         self.encryption = p.encryption;
         self.trust = p.trust_certificate;
+        (self.production, self.keep_history, self.marked) = (p.production, !p.no_history, false);
+        self.recall_marks(cx);
         self.certificate = false;
+        cx.notify();
+    }
+
+    fn recall_marks(&mut self, cx: &mut Context<Self>) {
+        if self.marked {
+            return;
+        }
+        let known = self.profiles.as_ref().and_then(|p| p.marks(&self.server.read(cx).value()));
+        let (production, no_history) = known.unwrap_or_default();
+        (self.production, self.keep_history) = (production, !no_history);
         cx.notify();
     }
 
@@ -112,44 +184,41 @@ impl ConnectForm {
         cx.notify();
     }
 
-    fn options(&self, cx: &App) -> Options {
+    fn login(&self, cx: &App) -> Login {
         let text = |f: &Entity<InputState>| f.read(cx).value().to_string();
-        let p = Profile {
+        let profile = Profile {
             server: text(&self.server).trim().into(),
             database: text(&self.database).trim().into(),
             user: (!self.windows_auth).then(|| text(&self.user).trim().to_string()),
             encryption: self.encryption,
             trust_certificate: self.trust,
+            production: self.production,
+            no_history: !self.keep_history,
             ..Default::default()
         };
-        let mut o = p.options(text(&self.password));
-        o.application = crate::APP_NAME.into();
-        o
+        Login { profile, password: if self.windows_auth { String::new() } else { text(&self.password) } }
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let o = self.options(cx);
+        let login = self.login(cx);
         if self.busy {
             return;
         }
-        if o.server.is_empty() {
+        if login.profile.server.is_empty() {
             self.error = Some("Enter a server name.".into());
         } else {
             self.busy = true;
             self.error = None;
-            cx.emit(FormEvent::Connect(o));
+            cx.emit(FormEvent::Connect(login));
         }
         cx.notify();
     }
 
-    pub fn succeeded(&mut self, o: &Options, cx: &mut Context<Self>) {
+    pub fn succeeded(&mut self, login: &Login, cx: &mut Context<Self>) {
         self.busy = false;
         self.certificate = false;
-        let password = match &o.auth {
-            Auth::Sql { password, .. } if self.save_password => Some(password.as_str()),
-            _ => None,
-        };
-        let saved = self.profiles.as_mut().map(|p| p.remember(Profile::from_options(o), password));
+        let password = (login.profile.user.is_some() && self.save_password).then_some(login.password.as_str());
+        let saved = self.profiles.as_mut().map(|p| p.remember(login.profile.clone(), password));
         self.error = saved.and_then(Result::err).map(|e| format!("Connected, but the connection could not be saved: {e}").into());
         cx.notify();
     }
@@ -162,7 +231,7 @@ impl ConnectForm {
     }
 
     fn saved(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (hover, muted) = (cx.theme().list_hover, cx.theme().muted_foreground);
+        let (hover, muted, danger) = (cx.theme().list_hover, cx.theme().muted_foreground, cx.theme().danger);
         let list: Vec<Profile> = self.profiles.as_ref().map(|p| p.list().to_vec()).unwrap_or_default();
         let empty = list.is_empty();
         let rows = list.into_iter().enumerate().map(|(i, p)| {
@@ -171,7 +240,7 @@ impl ConnectForm {
                 p.user.as_deref().unwrap_or("Windows sign-in"),
                 if p.database.is_empty() { String::new() } else { format!(" - {}", p.database) }
             );
-            let (title, id, one) = (p.title().to_string(), p.id.clone(), p.clone());
+            let (title, id, one, production) = (p.title().to_string(), p.id.clone(), p.clone(), p.production);
             div()
                 .id(("saved", i))
                 .group("saved")
@@ -186,7 +255,7 @@ impl ConnectForm {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(title))
+                        .child(div().truncate().when(production, |d| d.text_color(danger)).child(title))
                         .child(div().text_xs().text_color(muted).truncate().child(detail)),
                 )
                 .child(Button::new(("remove", i)).label("Remove").xsmall().ghost().on_click(cx.listener(move |f, _, _, cx| {
@@ -231,7 +300,12 @@ impl Render for ConnectForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let row = |label: &'static str, field: AnyElement| {
-            div().flex().items_center().gap_3().child(div().w(px(110.0)).text_color(muted).child(label)).child(div().flex_1().child(field))
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_none().w(px(110.0)).text_color(muted).child(label))
+                .child(div().flex_1().child(field))
         };
         let auth = [("Windows", true), ("SQL Server", false)].map(|(label, on)| {
             choice(label, self.windows_auth == on).on_click(cx.listener(move |f, _, _, cx| {
@@ -247,11 +321,14 @@ impl Render for ConnectForm {
                 }))
             });
         let form = div()
-            .w(px(520.0))
+            .w(px(560.0))
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_xl().child("Connect to SQL Server"))
+            .child(div().text_xl().child(match &self.target {
+                Some(tab) => format!("Connect {tab} to SQL Server"),
+                None => "Connect to SQL Server".into(),
+            }))
             .child(row("Server", Input::new(&self.server).into_any_element()))
             .child(row("Sign in with", div().flex().gap_1().children(auth).into_any_element()))
             .when(!self.windows_auth, |d| {
@@ -284,11 +361,46 @@ impl Render for ConnectForm {
             ))
             .child(row(
                 "",
-                Button::new("connect")
-                    .label(if self.busy { "Connecting..." } else { "Connect" })
-                    .primary()
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|f, _, _, cx| f.submit(cx)))
+                Checkbox::new("production")
+                    .label("Production server: shown in red, risky statements ask first")
+                    .checked(self.production)
+                    .on_click(cx.listener(|f, on: &bool, _, cx| {
+                        (f.production, f.marked) = (*on, true);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ))
+            .child(row(
+                "",
+                Checkbox::new("history")
+                    .label("Keep the queries run here in the history")
+                    .checked(self.keep_history)
+                    .on_click(cx.listener(|f, on: &bool, _, cx| {
+                        (f.keep_history, f.marked) = (*on, true);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ))
+            .child(row(
+                "",
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("connect")
+                            .label(if self.busy { "Connecting..." } else { "Connect" })
+                            .primary()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|f, _, _, cx| f.submit(cx))),
+                    )
+                    .when(self.can_cancel, |d| {
+                        d.child(
+                            Button::new("cancel")
+                                .label("Back to the tabs")
+                                .ghost()
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::Cancel))),
+                        )
+                    })
                     .into_any_element(),
             ))
             .when_some(self.error.clone(), |d, e| d.child(row("", div().text_color(cx.theme().danger).child(e).into_any_element())))
@@ -312,5 +424,40 @@ impl Render for ConnectForm {
                 ))
             });
         div().size_full().flex().child(self.saved(cx)).child(div().id("form").flex_1().h_full().overflow_y_scroll().p_8().child(form))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit as gpui;
+    use std::prelude::v1::test;
+
+    #[gpui::test]
+    fn a_production_mark_is_only_removed_on_purpose(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("connect-test-{}", std::process::id()));
+        let mut saved = Profiles::load(&folder).unwrap();
+        saved.remember(Profile { server: "PROD01".into(), production: true, no_history: true, ..Default::default() }, None).unwrap();
+        saved.remember(Profile { server: "dev".into(), ..Default::default() }, None).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            Shared::load(folder.clone(), cx);
+        });
+        let (f, cx) = cx.add_window_view(ConnectForm::new);
+        f.update_in(cx, |f, window, cx| f.server.update(cx, |s, cx| s.set_value("", window, cx)));
+        f.update_in(cx, |f, window, cx| f.focus(window, cx));
+        cx.simulate_input("prod01");
+        cx.run_until_parked();
+        let marks = |cx: &mut VisualTestContext| {
+            f.read_with(cx, |f, cx| {
+                let p = f.login(cx).profile;
+                (p.server, p.production, p.no_history)
+            })
+        };
+        assert_eq!(marks(cx), ("prod01".into(), true, true));
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert_eq!(marks(cx), ("prod01x".into(), false, false), "an unknown server");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

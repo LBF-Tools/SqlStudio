@@ -40,6 +40,9 @@ pub struct Options {
     /// Seconds.
     pub connect_timeout: u32,
     pub application: String,
+    /// Use the session settings of a .NET application instead of those of SSMS,
+    /// so that queries get the same cached plans as the application.
+    pub like_application: bool,
 }
 
 impl Options {
@@ -52,6 +55,7 @@ impl Options {
             trust_certificate: false,
             connect_timeout: 15,
             application: "SQL client".into(),
+            like_application: false,
         }
     }
 

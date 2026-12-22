@@ -94,10 +94,12 @@ SSAS, SSIS and SSRS; replication; Always On wizards; Maintenance Plans; Database
 | Ctrl+N | New query on the current connection |
 | Ctrl+R / F6 | Show or hide results / switch between editor and results |
 | Ctrl+L / Ctrl+M | Estimated plan / toggle actual plan |
-| Ctrl+D, Ctrl+T, Ctrl+Shift+F | Results to grid, text, file |
+| Ctrl+D, Ctrl+T, Ctrl+Shift+F | Results to grid, to text; export the results to a file |
+| Ctrl+Enter | Run the statement at the caret (not in SSMS) |
+| Ctrl+Shift+P, Ctrl+Shift+H | All commands; query history (not in SSMS) |
 | Alt+F1 | `sp_help` for the selected name |
 | Ctrl+1, Ctrl+2 | `sp_who`, `sp_lock`; user-configurable |
-| Ctrl+U | Jump to the database switcher |
+| Ctrl+U | Change database |
 | Ctrl+K,Ctrl+C / Ctrl+K,Ctrl+U | Comment / uncomment |
 | Ctrl+Shift+U / Ctrl+Shift+L | Upper case / lower case |
 | Ctrl+Shift+R | Refresh the completion cache |

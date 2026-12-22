@@ -128,24 +128,31 @@ async fn cancel_keeps_the_connection() {
 /// its way out, the server when the cancel came before it had begun.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_at_any_moment_keeps_the_connection() {
-    let mut db = Db::open().await;
-    for i in 0..120u64 {
-        let cancel = Cancel::default();
-        let c = cancel.clone();
-        let stopper = std::thread::spawn(move || {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_micros(i * 13 % 1500) {
-                std::hint::spin_loop();
-            }
-            c.cancel();
-            Instant::now()
-        });
-        let r = db.c.run("WAITFOR DELAY '00:00:08'", &cancel, &db.storage).await;
-        let took = stopper.join().unwrap().elapsed();
-        assert!(matches!(r, Err(Error::Cancelled)) && !db.c.is_dead(), "round {i}: {r:?}");
-        assert!(took < Duration::from_secs(1), "round {i}: {took:?}");
+    // Four connections at once, because every early cancel waits a moment.
+    let work = |part: u64| async move {
+        let mut db = Db::open().await;
+        for i in (part..120).step_by(4) {
+            let cancel = Cancel::default();
+            let c = cancel.clone();
+            let stopper = std::thread::spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_micros(i * 13 % 1500) {
+                    std::hint::spin_loop();
+                }
+                c.cancel();
+                Instant::now()
+            });
+            let r = db.c.run("WAITFOR DELAY '00:00:08'", &cancel, &db.storage).await;
+            let took = stopper.join().unwrap().elapsed();
+            assert!(matches!(r, Err(Error::Cancelled)) && !db.c.is_dead(), "round {i}: {r:?}");
+            assert!(took < Duration::from_secs(2), "round {i}: {took:?}");
+        }
+        assert_eq!(db.rows("SELECT 'alive'").await, [["alive"]]);
+    };
+    let all: Vec<_> = (0..4).map(|part| tokio::spawn(work(part))).collect();
+    for t in all {
+        t.await.unwrap();
     }
-    assert_eq!(db.rows("SELECT 'alive'").await, [["alive"]]);
 }
 
 /// Undoing work takes the server a while. The next answers must still be the
@@ -309,4 +316,63 @@ async fn losing_the_connection_is_noticed() {
     other.events(&format!("KILL {id}")).await;
     let r = victim.c.run("SELECT 1", &Cancel::default(), &victim.storage).await;
     assert!(r.is_err() && victim.c.is_dead(), "{r:?}");
+}
+
+#[tokio::test]
+async fn quiet_requests_leave_no_trace() {
+    let mut d = Db::open().await;
+    d.log.lock().unwrap().clear();
+    let e = d.c.run_quietly("PRINT 'x'; SELECT @@TRANCOUNT", &Cancel::default()).await.unwrap();
+    assert!(e.iter().any(|e| matches!(e, Event::Results(s) if table(s) == [["0"]])), "{e:?}");
+    let e = d.c.run_quietly("USE no_such_database", &Cancel::default()).await.unwrap_err();
+    assert!(e.to_string().contains("no_such_database"), "{e}");
+    d.c.run_quietly("USE master", &Cancel::default()).await.unwrap();
+    assert_eq!(d.c.database(), "master");
+    assert!(d.log.lock().unwrap().is_empty());
+    assert_eq!(d.talk("PRINT 'y'").await, ["info 0 line 1: y"]);
+}
+
+#[tokio::test]
+async fn can_use_the_settings_of_an_application() {
+    for like_application in [false, true] {
+        let mut o = options();
+        o.like_application = like_application;
+        let mut c = Connection::connect(&o, &Cancel::default(), |_| {}).await.unwrap();
+        let sql = "SELECT arithabort, ansi_warnings FROM sys.dm_exec_sessions WHERE session_id = @@SPID";
+        let e = c.run_quietly(sql, &Cancel::default()).await.unwrap();
+        let Some(Event::Results(s)) = e.first() else { panic!("{e:?}") };
+        assert_eq!(table(s), [[if like_application { "0" } else { "1" }, "1"]]);
+    }
+}
+
+/// The server ignores a cancel that comes right behind the batch. A large batch
+/// or a slow network takes a while to send, so the time has to count from then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_during_a_slow_send_still_works() {
+    let mut db = Db::open().await;
+    let sql = format!("WAITFOR DELAY '00:00:30' --{}", "x".repeat(30_000_000));
+    for i in 0..2 {
+        let cancel = Cancel::default();
+        cancel.cancel_later(Duration::from_millis(1));
+        let start = Instant::now();
+        let r = db.c.run(&sql, &cancel, &db.storage).await;
+        assert!(matches!(r, Err(Error::Cancelled)), "round {i}: {r:?}");
+        // An ignored cancel takes at least the whole delay.
+        assert!(start.elapsed() < Duration::from_secs(30), "round {i}: {:?}", start.elapsed());
+        assert_eq!(db.rows("SELECT 'alive'").await, [["alive"]]);
+    }
+}
+
+trait Later {
+    fn cancel_later(&self, after: Duration);
+}
+
+impl Later for Cancel {
+    fn cancel_later(&self, after: Duration) {
+        let c = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            c.cancel();
+        });
+    }
 }

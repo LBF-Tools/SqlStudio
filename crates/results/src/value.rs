@@ -168,7 +168,7 @@ pub(crate) fn write_hex(bytes: &[u8], out: &mut String) {
 const DAYS_TO_1900: i64 = 693_595;
 const TICKS_PER_DAY: i64 = 864_000_000_000;
 
-fn write_scaled(v: i128, scale: u8, out: &mut String) {
+pub(crate) fn write_scaled(v: i128, scale: u8, out: &mut String) {
     if v < 0 {
         out.push('-');
     }
