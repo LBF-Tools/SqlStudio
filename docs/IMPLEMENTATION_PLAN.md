@@ -206,7 +206,8 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 - [x] Messages with correct line numbers, including when only a selection was run
 
 - [ ] Alt+Break checked by hand; tests cannot press it
-- [ ] Launch, memory and 5-million-row timings repeated on a quiet machine. First look: about 278 ms to launch (budget 250 ms) and 61 MB, with other programs running
+- [x] Launch 183 ms (budget 250 ms), 61 MB private, exe 29.2 MB; 5 million rows read in 1.7-1.9 s
+- [ ] Grid scrolling measured in the real app, not only in the M0 spike
 - [ ] Tried against the user's older server
 
 **Exit:** connect to LocalDB, run a multi-batch script with errors, scroll 5 million rows, cancel midway. Launch, memory and grid budgets pass.
