@@ -1975,8 +1975,12 @@ impl TdsClient {
         self.transport.reset_reader();
         let send_started = self.request_timeout_start();
         let batch = SqlBatch::new(sql_command, &self.execution_context);
+        // LOCAL PATCH (cancel while sending): the send is not cancellable. A cancel
+        // here used to drop a write the server had already received in full, then
+        // wait for it to be "ignored" while it ran, and lose the connection. The
+        // first read sees the cancel and sends an ordinary ATTENTION instead.
         let mut packet_writer =
-            batch.create_packet_writer(self.transport.as_writer(), timeout, cancel);
+            batch.create_packet_writer(self.transport.as_writer(), timeout, None);
         let serialize_result = batch.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         self.finish_send(serialize_result, message).await?;

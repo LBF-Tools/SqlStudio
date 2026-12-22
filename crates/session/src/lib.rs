@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tds::{Cancel, Connection, Error, Event, Message, Options};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 
 /// Threads shared by every session.
 pub struct Engine {
@@ -90,6 +91,7 @@ impl Note {
 pub struct Session {
     requests: UnboundedSender<Script>,
     running: Arc<Mutex<Running>>,
+    abandon: watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -112,8 +114,9 @@ impl Engine {
         let (requests, scripts) = unbounded_channel();
         let running = Arc::new(Mutex::new(Running::default()));
         let r = running.clone();
-        self.runtime.spawn(async move { work(options, memory, scripts, updates, r).await });
-        (Session { requests, running }, receiver)
+        let (abandon, abandoned) = watch::channel(false);
+        self.runtime.spawn(async move { work(options, memory, scripts, updates, r, abandoned).await });
+        (Session { requests, running, abandon }, receiver)
     }
 }
 
@@ -139,11 +142,18 @@ impl Session {
     pub fn cancel(&self) {
         lock(&self.running).cancel.cancel();
     }
+
+    /// Drops the connection without waiting for the server, for when it does
+    /// not confirm a cancel. The server undoes unfinished work on its own.
+    pub fn disconnect(&self) {
+        self.abandon.send_replace(true);
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancel();
+        self.disconnect();
     }
 }
 
@@ -165,6 +175,7 @@ async fn work(
     mut scripts: UnboundedReceiver<Script>,
     updates: UnboundedSender<Update>,
     running: Arc<Mutex<Running>>,
+    mut abandoned: watch::Receiver<bool>,
 ) {
     let place = Arc::new(Mutex::new(Place::default()));
     let (out, p) = (updates.clone(), place.clone());
@@ -203,7 +214,13 @@ async fn work(
             let before = script.first_line + script.text[..b.text.start].matches('\n').count() as u32;
             place.lock().unwrap_or_else(PoisonError::into_inner).before = before;
             for _ in 0..b.count {
-                let r = c.run(&script.text[b.text.clone()], &cancel, &storage).await;
+                let r = tokio::select! {
+                    r = c.run(&script.text[b.text.clone()], &cancel, &storage) => r,
+                    _ = abandoned.wait_for(|a| *a) => {
+                        outcome = Outcome::Lost;
+                        break 'script;
+                    }
+                };
                 let _ = updates.send(state(&c));
                 match r {
                     Ok(()) => {}

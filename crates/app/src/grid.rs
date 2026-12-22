@@ -173,11 +173,18 @@ impl Grid {
             return;
         }
         self.measured = true;
-        let text_width =
-            |s: &str| -> f32 { s.chars().map(|c| if (' '..='~').contains(&c) { g.widths[c as usize - 32] } else { FONT * 0.8 }).sum() };
+        let text_width = |s: &str| -> f32 {
+            // Exact for ASCII. Others are estimated: Asian text and emoji are wide.
+            let width = |c: char| match c {
+                ' '..='~' => g.widths[c as usize - 32],
+                '\u{1100}'.. => FONT * 1.4,
+                _ => FONT * 0.8,
+            };
+            s.chars().map(width).sum()
+        };
         let (mut edges, mut text) = (vec![0.0], String::new());
         for (c, column) in self.set.columns().iter().enumerate() {
-            let mut w = text_width(&column.name);
+            let mut w = text_width(shown_name(&column.name));
             for r in 0..self.set.rows().min(60) {
                 self.set.text(r, c, 120, &mut text);
                 w = w.max(text_width(&text));
@@ -428,6 +435,10 @@ struct Painter {
     glyphs: Rc<Glyphs>,
 }
 
+fn shown_name(name: &str) -> &str {
+    if name.is_empty() { "(No column name)" } else { name }
+}
+
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
     Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
 }
@@ -492,7 +503,7 @@ impl Painter {
         clip(rect(cells_x, oy, view_w, HEAD), window, |window| {
             for c in first..last {
                 let name = &self.set.columns()[c].name;
-                let (name, color) = if name.is_empty() { ("(No column name)", dim) } else { (name.as_str(), fore) };
+                let (name, color) = (shown_name(name), if name.is_empty() { dim } else { fore });
                 self.text(name, left(c) + PAD, oy, wide(c) - 2.0 * PAD, HEAD, false, color, window, cx);
                 window.paint_quad(fill(rect(left(c) + wide(c) - 1.0, oy + 5.0, 1.0, HEAD - 10.0), line));
             }
@@ -699,6 +710,35 @@ mod tests {
             assert!((g.edges[1] - before.0 - 50.0).abs() < 0.5);
             assert!((g.edges[2] - g.edges[1] - before.1).abs() < 0.5, "other columns keep their width");
         });
+    }
+
+    #[gpui::test]
+    fn columns_fit_names_and_wide_text(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let columns = ["", "Mixed"].map(|n| Column { name: n.into(), type_name: String::new(), ty: Type::Text, nullable: true });
+        let (set, mut w) = ResultSet::new(columns.into(), Arc::new(Storage::new(1 << 20)));
+        w.str(0, "1");
+        w.str(1, "日本語 😀");
+        w.end_row().unwrap();
+        drop(w);
+        let (g, cx) = cx.add_window_view(|_, cx| Grid::new(set, cx));
+        cx.run_until_parked();
+        let shaped = |s: &'static str, cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                let run = TextRun {
+                    len: s.len(),
+                    font: font("Segoe UI"),
+                    color: black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                f64::from(f32::from(window.text_system().shape_line(s.into(), px(FONT), &[run], None).width))
+            })
+        };
+        let edges = g.read_with(cx, |g, _| g.edges.clone());
+        assert!(edges[1] - edges[0] >= shaped("(No column name)", cx) + 2.0 * f64::from(PAD));
+        assert!(edges[2] - edges[1] >= shaped("日本語 😀", cx) + 2.0 * f64::from(PAD));
     }
 
     #[gpui::test]

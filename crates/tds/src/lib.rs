@@ -19,9 +19,17 @@ use results::{ResultSet, Storage};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 /// Rows become visible at least this often while a query streams.
 const PUBLISH_EVERY: Duration = Duration::from_millis(15);
+/// The server confirms a cancel only after undoing the statement's work, which
+/// can take a while. Giving up earlier would throw the connection away.
+const CONFIRM_CANCEL_SECONDS: u32 = 120;
+/// SQL Server ignores a cancel that arrives before it has begun the batch, and
+/// then runs the batch to its end. Measured on LocalDB 2025.
+const EARLIEST_CANCEL: Duration = Duration::from_millis(50);
 
 /// Something the server sent, in the order it arrived.
 #[derive(Clone, Debug)]
@@ -103,13 +111,51 @@ impl From<Driver> for Error {
     }
 }
 
-/// Stops a running query from any thread.
-#[derive(Clone, Default)]
-pub struct Cancel(Arc<CancelHandle>);
+/// Stops a running query from any thread. One request, one query: make a new
+/// one for the next.
+#[derive(Clone, Debug)]
+pub struct Cancel(watch::Sender<bool>);
+
+impl Default for Cancel {
+    fn default() -> Self {
+        Self(watch::Sender::new(false))
+    }
+}
 
 impl Cancel {
     pub fn cancel(&self) {
-        self.0.cancel();
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Passes the request on to the driver, but not before `earliest`.
+    fn forward(&self, earliest: Instant) -> Forward {
+        let mut handle = CancelHandle::new();
+        handle.set_cancel_timeout_secs(CONFIRM_CANCEL_SECONDS);
+        let handle = Arc::new(handle);
+        let (mut request, driver) = (self.0.subscribe(), handle.clone());
+        // Its own task: a query that streams rows may not pause to look.
+        let task = tokio::spawn(async move {
+            if request.wait_for(|c| *c).await.is_ok() {
+                tokio::time::sleep_until(earliest.into()).await;
+                driver.cancel();
+            }
+        });
+        Forward { handle, task }
+    }
+}
+
+struct Forward {
+    handle: Arc<CancelHandle>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -146,7 +192,8 @@ impl Connection {
             Encryption::Strict => EncryptionSetting::Strict,
         };
         c.encryption_options.trust_server_certificate = o.trust_certificate;
-        let mut client = TdsConnectionProvider {}.create_client(c, &o.server, Some(&cancel.0)).await?;
+        let connecting = cancel.forward(Instant::now());
+        let mut client = TdsConnectionProvider {}.create_client(c, &o.server, Some(&connecting.handle)).await?;
         client.execute(SESSION_SETTINGS.into(), ()).await?;
         client.close_query().await?;
 
@@ -180,7 +227,11 @@ impl Connection {
     }
 
     async fn run_batch(&mut self, sql: &str, cancel: &Cancel, storage: &Arc<Storage>) -> Result<(), Error> {
-        let options = ExecuteOptions { cancel: Some(&cancel.0), on_error: BatchErrorMode::Continue, ..Default::default() };
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let cancel = cancel.forward(Instant::now() + EARLIEST_CANCEL);
+        let options = ExecuteOptions { cancel: Some(&cancel.handle), on_error: BatchErrorMode::Continue, ..Default::default() };
         let mut next = self.client.execute(sql.into(), options).await;
         loop {
             match next {

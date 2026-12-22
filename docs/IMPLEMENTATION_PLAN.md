@@ -320,6 +320,8 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-22 | Early cancels could lose the connection. Fixed with a second driver patch and a 50 ms hold-back. A cancel is never sent twice, because that puts later answers out of step |
+| 2026-12-22 | A cancel waits up to 2 minutes for the server to undo its work. After 2 seconds, pressing Stop again disconnects |
 | 2026-12-22 | GPUI does not report the Break key. While a query runs, the app checks for Alt+Break itself. Shift+Esc also stops a query |
 | 2026-12-22 | Command line switches follow SSMS: `-S server -d database file.sql` |
 | 2026-12-22 | The data folder and stored passwords use the neutral ID `MsSqlDevClient` |

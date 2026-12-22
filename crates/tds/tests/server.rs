@@ -124,6 +124,53 @@ async fn cancel_keeps_the_connection() {
     }
 }
 
+/// Both used to lose the connection: the driver when the cancel met the query on
+/// its way out, the server when the cancel came before it had begun.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_at_any_moment_keeps_the_connection() {
+    let mut db = Db::open().await;
+    for i in 0..120u64 {
+        let cancel = Cancel::default();
+        let c = cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(i * 13 % 1500) {
+                std::hint::spin_loop();
+            }
+            c.cancel();
+            Instant::now()
+        });
+        let r = db.c.run("WAITFOR DELAY '00:00:08'", &cancel, &db.storage).await;
+        let took = stopper.join().unwrap().elapsed();
+        assert!(matches!(r, Err(Error::Cancelled)) && !db.c.is_dead(), "round {i}: {r:?}");
+        assert!(took < Duration::from_secs(1), "round {i}: {took:?}");
+    }
+    assert_eq!(db.rows("SELECT 'alive'").await, [["alive"]]);
+}
+
+/// Undoing work takes the server a while. The next answers must still be the
+/// right ones.
+#[tokio::test]
+async fn cancelling_a_big_change_keeps_answers_in_step() {
+    let mut db = Db::open().await;
+    db.events("SELECT TOP (600000) a.object_id i, CAST('x' AS char(60)) t INTO #big FROM sys.all_columns a CROSS JOIN sys.all_columns b")
+        .await;
+    for after in [60, 250, 500] {
+        let cancel = Cancel::default();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            c.cancel();
+        });
+        let _ =
+            db.c.run("UPDATE #big SET t = CAST(NEWID() AS char(60)); UPDATE #big SET t = CAST(NEWID() AS char(60))", &cancel, &db.storage)
+                .await;
+        for n in 0..10 {
+            assert_eq!(db.talk(&format!("PRINT 'answer {n}'")).await, [format!("info 0 line 1: answer {n}")]);
+        }
+    }
+}
+
 /// The server writes the same value as text, and we compare.
 #[tokio::test]
 async fn values_match_the_servers_own_text() {

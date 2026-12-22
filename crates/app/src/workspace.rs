@@ -236,7 +236,7 @@ impl Workspace {
         let t = tab.read(cx);
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
-            (Status::Running, _) => "Running...",
+            (Status::Running, _) => t.progress(),
             (Status::Offline, _) => "Disconnected",
             (_, Some(Outcome::Completed)) => "Completed",
             (_, Some(Outcome::Errors)) => "Completed with errors",

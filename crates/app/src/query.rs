@@ -18,6 +18,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 const RESULT_MEMORY: usize = 256 << 20;
 /// How often a running query repaints. Rows arrive much faster than that.
 const REFRESH: Duration = Duration::from_millis(50);
+/// How long the server may take to stop before we offer to disconnect.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -66,6 +68,8 @@ pub struct QueryTab {
     show_results: bool,
     started: Option<Instant>,
     elapsed: Option<Duration>,
+    /// When Stop was pressed, until the server confirms.
+    stopping: Option<Instant>,
     outcome: Option<Outcome>,
     /// Waits for a new connection after the old one was lost.
     queued: Option<Script>,
@@ -112,6 +116,7 @@ impl QueryTab {
             show_results: false,
             started: None,
             elapsed: None,
+            stopping: None,
             outcome: None,
             queued: None,
             messages_focus: cx.focus_handle(),
@@ -198,6 +203,7 @@ impl QueryTab {
                 self.status = if outcome == Outcome::Lost { Status::Offline } else { Status::Ready };
                 self.elapsed = Some(elapsed);
                 self.started = None;
+                self.stopping = None;
                 self.outcome = Some(outcome);
                 match outcome {
                     Outcome::Cancelled => self.say("Query was cancelled.", true, None),
@@ -292,9 +298,26 @@ impl QueryTab {
         .detach();
     }
 
+    /// Asks the server to stop. If it has not answered after a while, asking
+    /// again gives up the connection.
     pub fn stop(&mut self) {
-        if let Some(s) = &self.session {
-            s.cancel();
+        let Some(s) = self.session.as_ref().filter(|_| self.status == Status::Running) else { return };
+        match self.stopping {
+            Some(asked) if asked.elapsed() >= PATIENCE => s.disconnect(),
+            Some(_) => {}
+            None => {
+                s.cancel();
+                self.stopping = Some(Instant::now());
+            }
+        }
+    }
+
+    /// What the status bar says while a query runs.
+    pub fn progress(&self) -> &'static str {
+        match self.stopping {
+            Some(asked) if asked.elapsed() >= PATIENCE => "Waiting for the server to undo its work. Press Stop again to disconnect",
+            Some(_) => "Stopping...",
+            None => "Running...",
         }
     }
 

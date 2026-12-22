@@ -29,6 +29,19 @@ Not an exact like-for-like test. The Rust sink skips assembling decimal and date
 
 Read completely in 4.1-5.9 s, which includes the server building it. Peak working set 966 MB, because the simple test sink receives the whole value and then copies it. The product must use the driver's chunked reads for long values. Not compared with SqlClient.
 
+### Cancelling very early (found later, in M1)
+
+The checks above cancelled after 500 ms. Within about the first millisecond, two separate problems lost the connection or left the query running:
+
+1. **Driver:** a cancel during the send made the driver treat a complete query as half sent, ask the server to ignore it, and wait for an answer that never came. Fixed by a second `LOCAL PATCH` in `send_query_batch`: the send is not cancellable.
+2. **Server:** SQL Server ignores a cancel that arrives before it has begun the batch. `crates/tds` holds a cancel back until 50 ms after the start.
+
+After both fixes: 2,000 cancels at eight delays from 0 to 45 ms, none lost, slowest 70 ms. Cancelling updates that took up to 1.8 s to undo gave no wrong answers.
+
+**Do not repeat an unanswered cancel.** We tried it: after a slow undo, the second confirmation put every later answer one step out, so queries got the wrong results.
+
+Tools: `cargo run --release -p tds --example cancel` and `--example cancel_rollback`.
+
 ### The live-message patch
 
 About 30 lines in `vendor/mssql-tds/src/connection/tds_client.rs`, marked `LOCAL PATCH`. It adds `TdsClient::set_info_listener`, called as each message is read. Existing behaviour is unchanged. Every server message already passes through one function, so the patch should be easy to carry to new versions.

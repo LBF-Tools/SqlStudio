@@ -108,6 +108,23 @@ fn a_lost_connection_ends_only_its_own_session() {
 }
 
 #[test]
+fn disconnecting_does_not_wait_for_the_server() {
+    let e = Engine::new().unwrap();
+    let (s, mut rx) = open(&e);
+    assert!(s.run(Script { text: "WAITFOR DELAY '00:00:20'".into(), first_line: 0 }));
+    std::thread::sleep(Duration::from_millis(100));
+    s.disconnect();
+    loop {
+        if let Update::Finished { outcome, elapsed } = next(&mut rx) {
+            assert_eq!(outcome, Outcome::Lost);
+            assert!(elapsed < Duration::from_secs(1));
+            break;
+        }
+    }
+    assert!(rx.blocking_recv().is_none(), "the session is over");
+}
+
+#[test]
 fn closing_a_tab_disconnects() {
     let e = Engine::new().unwrap();
     let ((a, _rx), (b, mut rx_b)) = (open(&e), open(&e));
