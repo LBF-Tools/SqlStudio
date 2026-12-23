@@ -3,12 +3,14 @@
 use crate::ask::{ask, notice};
 use crate::commands::*;
 use crate::connect::{ConnectForm, FormEvent, Login};
+use crate::explorer::{Explorer, ExplorerEvent, What};
 use crate::picker::{self, Item};
 use crate::query::{QueryTab, Status, TabEvent};
 use crate::shared::Shared;
 use crate::{Start, viewer};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -35,6 +37,7 @@ pub struct Workspace {
     engine: Rc<Engine>,
     form: Entity<ConnectForm>,
     menu: Entity<AppMenuBar>,
+    explorer: Entity<Explorer>,
     tabs: Vec<Entity<QueryTab>>,
     active: usize,
     /// The connection screen covers the tabs.
@@ -79,8 +82,12 @@ impl Workspace {
                 (None, vec![])
             }
         };
+        let engine = Rc::new(engine);
+        let explorer = cx.new(|cx| Explorer::new(engine.clone(), window, cx));
+        let asked = cx.subscribe_in(&explorer, window, Self::explorer_event);
         let mut w = Self {
-            engine: Rc::new(engine),
+            engine,
+            explorer,
             form,
             menu: AppMenuBar::new(cx),
             tabs: vec![],
@@ -95,7 +102,7 @@ impl Workspace {
             drafts,
             keeping: None,
             closing: false,
-            subscriptions: vec![events, activated, quit],
+            subscriptions: vec![events, activated, quit, asked],
         };
         let me = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| me.update(cx, |w, cx| w.may_close(window, cx)).unwrap_or(true));
@@ -188,6 +195,11 @@ impl Workspace {
         let trying = self.trying.as_ref().is_some_and(|t| &t.tab == tab);
         match e {
             TabEvent::Connected => {
+                let t = tab.read(cx);
+                if let Some(login) = t.login.clone() {
+                    let database = t.database.clone();
+                    self.explorer.update(cx, |e, cx| e.connected(&login, &database, cx));
+                }
                 if trying {
                     self.trying = None;
                     self.target = None;
@@ -216,6 +228,20 @@ impl Workspace {
             TabEvent::ConnectFailed { .. } | TabEvent::Changed => {}
             TabEvent::NeedsConnection => self.show_form(Some(tab.clone()), window, cx),
             TabEvent::Edited => self.keep_soon(cx),
+            TabEvent::DatabaseChanged => {
+                let t = tab.read(cx);
+                if let Some(login) = t.login.clone() {
+                    let database = t.database.clone();
+                    self.explorer.update(cx, |e, cx| e.connected(&login, &database, cx));
+                }
+            }
+            TabEvent::ObjectsChanged => {
+                let t = tab.read(cx);
+                if let Some(login) = t.login.clone() {
+                    let database = t.database.clone();
+                    self.explorer.update(cx, |e, cx| e.changed(&login, &database, cx));
+                }
+            }
             TabEvent::Notice { text, error } => notice(text.clone(), *error, window, cx),
             TabEvent::OpenValue { title, text } => viewer::open(title.clone(), text.clone(), window, cx),
         }
@@ -223,7 +249,10 @@ impl Workspace {
     }
 
     fn choose_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        const NAMES: &str = "SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 ORDER BY name";
+        // Asking about access would open every database that LocalDB or Express
+        // has put to sleep, which takes seconds.
+        const NAMES: &str = "SELECT name FROM sys.databases WHERE state = 0 AND CASE WHEN is_auto_close_on = 1 AND is_cleanly_shutdown = 1 \
+            THEN 1 ELSE HAS_DBACCESS(name) END = 1 ORDER BY name";
         let Some(tab) = self.current().cloned() else { return };
         let Some(login) = tab.read(cx).login.clone().filter(|l| !l.lacks_password()) else {
             self.show_form(Some(tab), window, cx);
@@ -252,6 +281,34 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    fn explorer_event(&mut self, _: &Entity<Explorer>, e: &ExplorerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ExplorerEvent::Open { login, database, text, run } = e;
+        let tab = self.make_tab(text.clone(), window, cx);
+        let mut login = login.clone();
+        login.profile.database.clone_from(database);
+        tab.update(cx, |t, cx| {
+            // Only what has more than a SELECT in it is worth a question.
+            t.edited = !run && !text.is_empty();
+            if *run { t.connect_and_run(login, cx) } else { t.connect(login, cx) }
+        });
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    fn show_explorer(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = Shared::set("object_explorer", on, cx) {
+            notice(e, true, window, cx);
+        }
+        if !on && let Some(e) = self.current().map(|t| t.read(cx).editor.clone()) {
+            e.update(cx, |e, cx| e.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn script(&mut self, what: What, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer.update(cx, |e, cx| e.script(what, window, cx));
     }
 
     // ---- Tabs ----------------------------------------------------------------
@@ -722,7 +779,7 @@ impl Workspace {
             .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_none().w(px(270.0)).child(self.menu.clone()))
+            .child(div().flex_none().w(px(335.0)).child(self.menu.clone()))
             .child(div().w(px(1.0)).h(px(16.0)).bg(cx.theme().border))
             .child(act("New query", "New query on this connection (Ctrl+N)").on_click(|_, w, cx| w.dispatch_action(Box::new(NewQuery), cx)))
             .child(
@@ -850,6 +907,14 @@ impl Render for Workspace {
             Some(t) => t.clone().into_any_element(),
             None => self.form.clone().into_any_element(),
         };
+        let content = if Shared::settings(cx).object_explorer {
+            h_resizable("main")
+                .child(resizable_panel().size(px(280.0)).size_range(px(160.0)..px(900.0)).child(self.explorer.clone()))
+                .child(resizable_panel().child(content))
+                .into_any_element()
+        } else {
+            content
+        };
         div()
             .size_full()
             .flex()
@@ -912,6 +977,30 @@ impl Render for Workspace {
                     crate::apply_theme(Some(window), cx);
                 }
             }))
+            .on_action(cx.listener(|w, _: &ToggleExplorer, window, cx| {
+                let on = !Shared::settings(cx).object_explorer;
+                w.show_explorer(on, window, cx);
+            }))
+            .on_action(cx.listener(|w, _: &FindObject, window, cx| {
+                if !Shared::settings(cx).object_explorer {
+                    w.show_explorer(true, window, cx);
+                }
+                w.explorer.update(cx, |e, cx| e.focus_search(window, cx));
+            }))
+            .on_action(cx.listener(|w, _: &SelectTop, window, cx| w.script(What::Top, window, cx)))
+            .on_action(cx.listener(|w, _: &ScriptCreate, window, cx| w.script(What::Create, window, cx)))
+            .on_action(cx.listener(|w, _: &ScriptAlter, window, cx| w.script(What::Alter, window, cx)))
+            .on_action(cx.listener(|w, _: &ScriptDrop, window, cx| w.script(What::Drop, window, cx)))
+            .on_action(cx.listener(|w, _: &ScriptSelect, window, cx| w.script(What::Select, window, cx)))
+            .on_action(cx.listener(|w, _: &ScriptInsert, window, cx| w.script(What::Insert, window, cx)))
+            .on_action(cx.listener(|w, _: &ScriptUpdate, window, cx| w.script(What::Update, window, cx)))
+            .on_action(cx.listener(|w, _: &ScriptDelete, window, cx| w.script(What::Delete, window, cx)))
+            .on_action(cx.listener(|w, _: &ScriptExecute, window, cx| w.script(What::Execute, window, cx)))
+            .on_action(cx.listener(|w, _: &GenerateScripts, window, cx| w.explorer.update(cx, |e, cx| e.generate(window, cx))))
+            .on_action(cx.listener(|w, _: &QueryHere, window, cx| w.explorer.update(cx, |e, cx| e.query_here(window, cx))))
+            .on_action(cx.listener(|w, _: &CopyName, _, cx| w.explorer.update(cx, |e, cx| e.copy_name(cx))))
+            .on_action(cx.listener(|w, _: &RefreshExplorer, _, cx| w.explorer.update(cx, |e, cx| e.refresh(cx))))
+            .on_action(cx.listener(|w, _: &Disconnect, _, cx| w.explorer.update(cx, |e, cx| e.disconnect(cx))))
             .on_drop(cx.listener(|w, files: &ExternalPaths, window, cx| files.paths().iter().for_each(|f| w.open_file(f, window, cx))))
             .child(self.toolbar(cx))
             .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
@@ -1019,6 +1108,13 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.has_active_dialog(cx))
     }
+    fn wait_for_dialog(cx: &mut VisualTestContext) {
+        let start = Instant::now();
+        while !dialog(cx) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no dialog came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     /// Presses and releases keys, because buttons act on the release.
     fn press(keys: &str, cx: &mut VisualTestContext) {
         for key in keys.split_whitespace() {
@@ -1035,6 +1131,9 @@ mod tests {
     /// Runs a script and waits for its end.
     fn run(w: &Entity<Workspace>, text: &str, cx: &mut VisualTestContext) {
         set_text(w, text, cx);
+        // In the tree, F5 is something else.
+        let editor = tab(w, cx).read_with(cx, |t, _| t.editor.clone());
+        editor.update_in(cx, |e, window, cx| e.focus(window, cx));
         cx.simulate_keystrokes("f5");
         wait(w, cx, idle);
     }
@@ -1125,9 +1224,7 @@ mod tests {
         wait(&w, cx, |w, _| w.tabs.len() == 1);
         assert!(!dialog(cx));
         cx.simulate_keystrokes("ctrl-f4");
-        while !dialog(cx) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_dialog(cx);
         assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 1);
         press("tab enter", cx);
         wait(&w, cx, |w, _| w.tabs.is_empty() && w.connecting);
@@ -1247,9 +1344,7 @@ mod tests {
         let (w, cx) = open("", false, cx);
         cx.simulate_input("SELECT 1");
         cx.simulate_keystrokes("ctrl-w");
-        while !dialog(cx) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_dialog(cx);
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert_eq!(text(&w, cx), "SELECT 1");
@@ -1364,9 +1459,7 @@ mod tests {
     fn the_database_can_be_changed(cx: &mut TestAppContext) {
         let (w, cx) = open("", false, cx);
         cx.simulate_keystrokes("ctrl-u");
-        while !dialog(cx) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_dialog(cx);
         cx.simulate_input("mast");
         cx.simulate_keystrokes("enter");
         wait(&w, cx, |w, cx| w.tabs[0].read(cx).database == "master");
@@ -1522,5 +1615,198 @@ mod tests {
         run(&w, "BEGIN TRAN", cx);
         assert!(!w.update_in(cx, |w, window, cx| w.may_close(window, cx)));
         assert!(dialog(cx));
+    }
+
+    fn quiet(w: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        wait(w, cx, |w, cx| !w.explorer.read(cx).is_reading());
+    }
+    fn tree(w: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<String> {
+        w.read_with(cx, |w, cx| w.explorer.read(cx).shown_rows())
+    }
+    fn click(w: &Entity<Workspace>, name: &str, open: bool, cx: &mut VisualTestContext) {
+        w.read_with(cx, |w, _| w.explorer.clone()).update(cx, |e, cx| e.click(name, open, cx));
+        quiet(w, cx);
+    }
+
+    /// A database with a few objects. Returns its name.
+    fn shop(cx: &mut TestAppContext) -> (String, Entity<Workspace>, &mut VisualTestContext) {
+        let (w, cx) = open("", false, cx);
+        let name = format!("app_test_{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+        let script = format!(
+            "CREATE DATABASE {name};\nGO\nUSE {name};\nGO\nCREATE TABLE dbo.Orders (Id int IDENTITY PRIMARY KEY, Customer nvarchar(50) NULL);\n\
+             INSERT dbo.Orders VALUES (N'One'), (N'Two');\nGO\nCREATE PROC dbo.GetOrders @Id int AS SELECT * FROM dbo.Orders WHERE Id = @Id;\nGO\n\
+             CREATE VIEW dbo.Names AS SELECT Customer FROM dbo.Orders;"
+        );
+        run(&w, &script, cx);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(&w, cx));
+        quiet(&w, cx);
+        (name, w, cx)
+    }
+    fn drop_shop(name: &str, w: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        run(w, &format!("USE master; ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {name}"), cx);
+        assert_eq!(tab(w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(w, cx));
+    }
+
+    #[gpui::test]
+    fn the_tree_shows_what_is_there_and_follows_changes(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        let rows = tree(&w, cx);
+        assert!(
+            rows[0].contains("SqlStudioDev") && rows.contains(&"  System databases".into()) && rows.contains(&format!("  {name}")),
+            "{rows:#?}"
+        );
+        click(&w, &name, true, cx);
+        click(&w, "Tables", true, cx);
+        click(&w, "dbo.Orders", true, cx);
+        let rows = tree(&w, cx);
+        for want in [
+            "    Tables (1)",
+            "      dbo.Orders",
+            "        Columns (2)",
+            "          Id key, int, identity, not null",
+            "          Customer nvarchar(50), null",
+            "        Keys (1)",
+            "    Procedures (1)",
+        ] {
+            assert!(rows.contains(&want.to_string()), "{want} is not in {rows:#?}");
+        }
+        // A script adds a table and a column: both appear without a refresh.
+        run(&w, "CREATE TABLE dbo.Added (a int); ALTER TABLE dbo.Orders ADD Paid bit NULL", cx);
+        quiet(&w, cx);
+        let rows = tree(&w, cx);
+        assert!(rows.contains(&"      dbo.Added".into()) && rows.contains(&"          Paid bit, null".into()), "{rows:#?}");
+        drop_shop(&name, &w, cx);
+        wait(&w, cx, |w, cx| !w.explorer.read(cx).shown_rows().contains(&format!("  {name}")));
+    }
+
+    #[gpui::test]
+    fn objects_are_found_and_scripted(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        cx.simulate_keystrokes("ctrl-shift-o");
+        cx.simulate_input("ord");
+        quiet(&w, cx);
+        assert_eq!(tree(&w, cx)[..2], ["dbo.Orders", "dbo.GetOrders"]);
+        // Down the list and back, also past results in the same table.
+        let count = tree(&w, cx).len() as u32;
+        cx.simulate_keystrokes("enter");
+        (0..count).for_each(|_| cx.simulate_keystrokes("down"));
+        assert_eq!(w.read_with(cx, |w, cx| w.explorer.read(cx).selected_row()), count as usize - 1);
+        cx.simulate_keystrokes("home");
+        // The rows of the best match, in a tab of its own.
+        cx.dispatch_action(SelectTop);
+        wait(&w, cx, |w, cx| w.tabs.len() == 2 && w.tabs[1].read(cx).outcome().is_some());
+        assert_eq!(tab(&w, cx).read_with(cx, |t, cx| (t.row_count(cx), t.database.clone(), t.edited)), (Some(2), name.clone(), false));
+        for (object, action, want) in [
+            ("dbo.GetOrders", Box::new(ScriptAlter) as Box<dyn Action>, "ALTER PROC dbo.GetOrders @Id int AS"),
+            ("dbo.GetOrders", Box::new(ScriptExecute), "EXEC [dbo].[GetOrders]\n    @Id = /* int */;"),
+            ("dbo.Orders", Box::new(ScriptCreate), "[Id] int IDENTITY(1, 1) NOT NULL"),
+            ("dbo.Orders", Box::new(ScriptInsert), "INSERT INTO [dbo].[Orders] (\n    [Customer]\n)"),
+            ("dbo.Orders", Box::new(ScriptDrop), "DROP TABLE [dbo].[Orders];"),
+        ] {
+            click(&w, object, false, cx);
+            let before = w.read_with(cx, |w, _| w.tabs.len());
+            cx.update(|window, cx| window.dispatch_action(action, cx));
+            wait(&w, cx, |w, _| w.tabs.len() == before + 1);
+            assert!(text(&w, cx).contains(want), "{want} is not in {}", text(&w, cx));
+        }
+        // What makes no sense is refused with a word, not with an error.
+        click(&w, "dbo.Orders", false, cx);
+        let before = w.read_with(cx, |w, _| w.tabs.len());
+        cx.dispatch_action(ScriptExecute);
+        cx.run_until_parked();
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), before);
+        cx.dispatch_action(CopyName);
+        assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("[dbo].[Orders]"));
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn enter_shows_a_found_object_in_the_tree(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        cx.simulate_keystrokes("ctrl-shift-o");
+        cx.simulate_input("customer");
+        quiet(&w, cx);
+        assert_eq!(tree(&w, cx).len(), 2, "the column of the table and of the view");
+        cx.simulate_keystrokes("enter enter");
+        quiet(&w, cx);
+        let rows = tree(&w, cx);
+        assert!(rows.contains(&"          Customer nvarchar(50), null".into()) && rows.contains(&format!("  {name}")), "{rows:#?}");
+        // The keyboard walks the tree from there.
+        cx.simulate_keystrokes("left");
+        assert!(!tree(&w, cx).contains(&"          Customer nvarchar(50), null".into()));
+        cx.simulate_keystrokes("left left");
+        assert!(!tree(&w, cx).contains(&"      dbo.Orders".into()));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn a_name_can_be_dragged_into_the_editor(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        set_text(&w, "SELECT * FROM ", cx);
+        let at = tree(&w, cx).iter().position(|r| *r == format!("  {name}")).unwrap();
+        let list = cx.debug_bounds("explorer-list").unwrap();
+        let from = point(list.origin.x + px(80.0), list.origin.y + px((at as f32 + 0.5) * 22.0));
+        let to = cx.debug_bounds("editor").unwrap().center();
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(from + point(px(30.0), px(0.0)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(text(&w, cx), format!("SELECT * FROM [{name}]"));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn many_objects_are_scripted_from_the_dialog(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        click(&w, &name, true, cx);
+        cx.dispatch_action(GenerateScripts);
+        assert!(dialog(cx));
+        let button = cx.debug_bounds("to-tab").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        wait(&w, cx, |w, _| w.tabs.len() == 2);
+        let got = text(&w, cx);
+        let at = |t: &str| got.find(t).unwrap_or_else(|| panic!("{t} is not in {got}"));
+        assert!(at("CREATE TABLE [dbo].[Orders]") < at("CREATE VIEW dbo.Names") && at("CREATE VIEW") < at("CREATE PROC dbo.GetOrders"));
+        assert!(!dialog(cx));
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn the_panel_can_be_hidden(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 1", false, cx);
+        cx.simulate_keystrokes("f8");
+        assert!(!cx.update(|_, cx| Shared::settings(cx).object_explorer));
+        cx.simulate_keystrokes("f5");
+        wait(&w, cx, idle);
+        cx.simulate_keystrokes("ctrl-shift-o");
+        assert!(cx.update(|_, cx| Shared::settings(cx).object_explorer), "searching shows it again");
+    }
+
+    /// Needs the database of `cargo run -p meta --example seed`, so it does
+    /// nothing elsewhere. The times are those of a debug build.
+    #[gpui::test]
+    fn fifty_thousand_objects_do_not_stop_the_window(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT DB_ID('SqlStudioMany')", true, cx);
+        wait(&w, cx, idle);
+        if answer(&w, cx) == "NULL" {
+            return;
+        }
+        run(&w, "USE SqlStudioMany", cx);
+        quiet(&w, cx);
+        click(&w, "SqlStudioMany", true, cx);
+        let explorer = w.read_with(cx, |w, _| w.explorer.clone());
+        let start = Instant::now();
+        explorer.update(cx, |e, cx| e.click("Tables", true, cx));
+        let opened = start.elapsed();
+        assert!(tree(&w, cx).len() > 30_000);
+        let start = Instant::now();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let drawn = start.elapsed();
+        println!("30,000 tables: opened in {opened:?}, drawn in {drawn:?}");
+        assert!(opened + drawn < Duration::from_millis(500), "{opened:?} {drawn:?}");
     }
 }

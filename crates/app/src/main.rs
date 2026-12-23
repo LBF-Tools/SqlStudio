@@ -6,6 +6,8 @@ mod bench;
 mod commands;
 mod connect;
 mod edit;
+mod explorer;
+mod generate;
 mod grid;
 mod highlight;
 mod picker;

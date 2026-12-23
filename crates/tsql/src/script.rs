@@ -226,6 +226,27 @@ fn name(s: &Script, i: usize) -> String {
     }
 }
 
+/// Whether running the script may add, change or remove objects, temp tables
+/// aside. Rather yes than no: the answer only decides about a refresh.
+pub fn changes_objects(src: &str) -> bool {
+    let s = Script::read(src);
+    s.statements.iter().any(|r| {
+        let first = r.start;
+        if s.any(first, &["CREATE", "ALTER", "DROP"]) {
+            let named = (first + 1..r.end).find(|i| s.tokens[*i].text(s.src).starts_with(['#', '[']));
+            // CREATE TABLE #t, DROP TABLE IF EXISTS #t
+            return !named.is_some_and(|i| s.tokens[i].text(s.src).trim_start_matches('[').starts_with('#'));
+        }
+        if s.any(first, &["SELECT", "WITH"]) {
+            let into = r.clone().find(|i| s.is(*i, "INTO"));
+            return into.is_some_and(|i| s.tokens.get(i + 1).is_some_and(|t| !t.text(s.src).starts_with(['#', '@'])));
+        }
+        // Dynamic SQL may do anything; a plain call of a procedure rarely does.
+        r.clone().any(|i| s.any(i, &["sp_rename"]))
+            || (s.any(first, &["EXEC", "EXECUTE"]) && s.tokens.get(first + 1).is_some_and(|t| t.kind == Kind::Open))
+    })
+}
+
 /// The object name at the caret, for example `dbo.Orders`, quotes included.
 pub fn name_at(src: &str, caret: usize) -> Option<&str> {
     let t = lex(src);
@@ -381,6 +402,32 @@ mod tests {
             "WITH c AS (SELECT 1 a) SELECT * FROM c",
         ] {
             assert_eq!(risky(s), [], "{s}");
+        }
+    }
+
+    #[test]
+    fn knows_when_objects_may_have_changed() {
+        for s in [
+            "CREATE TABLE dbo.T (a int)",
+            "SELECT 1; DROP VIEW v",
+            "SELECT * INTO dbo.T FROM U",
+            "EXEC sp_rename 'a', 'b'",
+            "EXEC('CREATE TABLE x (a int)')",
+            "IF 1 = 1 ALTER TABLE [dbo].[T] ADD b int",
+        ] {
+            assert!(changes_objects(s), "{s}");
+        }
+        for s in [
+            "SELECT 1",
+            "CREATE TABLE #t (a int)",
+            "DROP TABLE IF EXISTS #t",
+            "SELECT 1 a INTO #x",
+            "INSERT INTO T SELECT 1",
+            "EXEC dbo.P",
+            "UPDATE T SET a = 1",
+            "-- CREATE TABLE T",
+        ] {
+            assert!(!changes_objects(s), "{s}");
         }
     }
 

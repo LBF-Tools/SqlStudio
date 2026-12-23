@@ -334,6 +334,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "local",
+ "meta",
  "profiles",
  "results",
  "serde_json",
@@ -4456,6 +4457,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "meta"
+version = "0.1.0"
+dependencies = [
+ "profiles",
+ "results",
+ "tds",
+ "tokio",
+ "tsql",
 ]
 
 [[package]]

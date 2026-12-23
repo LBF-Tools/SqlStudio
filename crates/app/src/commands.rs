@@ -52,6 +52,22 @@ actions!(
         ExportCsv,
         ExportExcel,
         ExportJson,
+        ToggleExplorer,
+        FindObject,
+        SelectTop,
+        ScriptCreate,
+        ScriptAlter,
+        ScriptDrop,
+        ScriptSelect,
+        ScriptInsert,
+        ScriptUpdate,
+        ScriptDelete,
+        ScriptExecute,
+        GenerateScripts,
+        QueryHere,
+        CopyName,
+        RefreshExplorer,
+        Disconnect,
         ShowPalette,
         NextTab,
         PreviousTab,
@@ -73,6 +89,7 @@ pub enum Scope {
     /// Anywhere in a query tab, the editor included.
     Query,
     Grid,
+    Explorer,
 }
 
 pub struct Command {
@@ -162,15 +179,35 @@ pub const COMMANDS: &[Command] = commands! {
         "copy-in-list" "Copy as IN list" CopyInList [];
         "select-all" "Select all" SelectAll ["ctrl-a"];
     }
+    "Objects" Anywhere {
+        "find-object" "Find an object..." FindObject ["ctrl-shift-o"];
+    }
+    "Objects" Explorer {
+        "select-top" "Select top 1000 rows" SelectTop [] separate;
+        "query-here" "New query in this database" QueryHere [];
+        "script-create" "Script as CREATE" ScriptCreate [] separate;
+        "script-alter" "Script as ALTER" ScriptAlter [];
+        "script-drop" "Script as DROP" ScriptDrop [];
+        "script-select" "Script as SELECT" ScriptSelect [];
+        "script-insert" "Script as INSERT" ScriptInsert [];
+        "script-update" "Script as UPDATE" ScriptUpdate [];
+        "script-delete" "Script as DELETE" ScriptDelete [];
+        "script-execute" "Script as EXEC" ScriptExecute [];
+        "generate-scripts" "Script many objects..." GenerateScripts [];
+        "copy-name" "Copy name" CopyName ["ctrl-c"] separate;
+        "refresh" "Refresh" RefreshExplorer ["f5"];
+        "disconnect" "Remove server from the list" Disconnect [];
+    }
     "View" Anywhere {
-        "palette" "All commands..." ShowPalette ["ctrl-shift-p"];
+        "object-explorer" "Object Explorer" ToggleExplorer ["f8"];
+        "palette" "All commands..." ShowPalette ["ctrl-shift-p"] separate;
         "next-tab" "Next tab" NextTab ["ctrl-tab"] separate;
         "previous-tab" "Previous tab" PreviousTab ["ctrl-shift-tab"];
         "theme" "Dark or light" ToggleTheme [] separate;
     }
 };
 
-const MENUS: [&str; 5] = ["File", "Edit", "Query", "Results", "View"];
+const MENUS: [&str; 6] = ["File", "Edit", "Query", "Results", "Objects", "View"];
 
 fn contexts(s: Scope) -> &'static [Option<&'static str>] {
     match s {
@@ -178,6 +215,7 @@ fn contexts(s: Scope) -> &'static [Option<&'static str>] {
         // The editor has shortcuts of its own, so ours are bound inside it too.
         Scope::Query => &[Some("Query"), Some("Query > Input")],
         Scope::Grid => &[Some("Grid")],
+        Scope::Explorer => &[Some("Explorer")],
     }
 }
 

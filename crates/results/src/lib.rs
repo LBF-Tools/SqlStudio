@@ -13,7 +13,7 @@ mod summary;
 mod value;
 mod view;
 
-pub use copy::{Area, Format, Job, to_string, write};
+pub use copy::{Area, Format, Job, to_string, write, write_inserts};
 pub use excel::{Notes, write_excel};
 pub use pretty::pretty;
 pub use spill::Storage;

@@ -4,6 +4,7 @@ use crate::ask::ask;
 use crate::commands::*;
 use crate::connect::Login;
 use crate::edit::{self, Edit, Stops};
+use crate::explorer::Dragged;
 use crate::grid::{Grid, GridEvent, grouped};
 use crate::highlight;
 use crate::shared::Shared;
@@ -54,6 +55,10 @@ pub enum TabEvent {
     NeedsConnection,
     /// The status bar has news.
     Changed,
+    /// The tab moved to another database.
+    DatabaseChanged,
+    /// A script ran that may have added, changed or removed objects.
+    ObjectsChanged,
     /// The text changed, so it should be kept safe.
     Edited,
     /// The user wants to see a whole value.
@@ -145,6 +150,8 @@ pub struct QueryTab {
     /// Waits for a connection.
     queued: Option<Script>,
     ran: Option<Ran>,
+    /// The running script may change objects.
+    changes_objects: bool,
     export: Option<(Arc<Job>, u64)>,
     /// Places left to fill in after a snippet.
     stops: Stops,
@@ -200,6 +207,7 @@ impl QueryTab {
             outcome: None,
             queued: None,
             ran: None,
+            changes_objects: false,
             export: None,
             stops: Stops::default(),
             messages_focus: cx.focus_handle(),
@@ -221,6 +229,24 @@ impl QueryTab {
 
     pub fn text(&self, cx: &App) -> String {
         self.editor.read(cx).text().to_string()
+    }
+
+    /// Connects and then runs all of the text. For our own statements only,
+    /// because nothing is asked first.
+    pub fn connect_and_run(&mut self, login: Login, cx: &mut Context<Self>) {
+        self.queued = Some(self.selected(cx));
+        self.connect(login, cx);
+    }
+
+    /// Puts text where it was dropped, or at the caret.
+    fn drop_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let at = window.mouse_position();
+        self.editor.update(cx, |e, cx| {
+            let (offset, _) = e.index_for_mouse_position(at);
+            e.set_selected_range(offset..offset, cx);
+            e.replace(text, window, cx);
+            e.focus(window, cx);
+        });
     }
 
     /// Remembers where to connect without doing it.
@@ -336,7 +362,10 @@ impl QueryTab {
                 self.say(&n.message.text, error, n.editor_line);
             }
             Update::State { database, in_transaction } => {
-                self.database = database;
+                if self.database != database {
+                    self.database = database;
+                    cx.emit(TabEvent::DatabaseChanged);
+                }
                 self.in_transaction = in_transaction;
             }
             Update::Refused(text) => cx.emit(TabEvent::Notice { text, error: true }),
@@ -378,6 +407,9 @@ impl QueryTab {
             }
             Outcome::Completed if self.lines.borrow().is_empty() => self.say("Commands completed successfully.", false, None),
             _ => {}
+        }
+        if std::mem::take(&mut self.changes_objects) {
+            cx.emit(TabEvent::ObjectsChanged);
         }
         for g in &self.grids {
             g.update(cx, |g, cx| g.finished(cx));
@@ -544,9 +576,11 @@ impl QueryTab {
             database: self.database.clone(),
             sql: script.text.trim().into(),
         });
+        let changes_objects = !script.parse_only && tsql::changes_objects(&script.text);
         if !self.session.as_ref().is_some_and(|s| s.run(script)) {
             return;
         }
+        self.changes_objects = changes_objects;
         self.ran = ran;
         self.grids.clear();
         self.grid_events.clear();
@@ -1048,7 +1082,11 @@ fn break_pressed() -> bool {
 
 impl Render for QueryTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editor = div().size_full().child(self.editor_element(cx));
+        let editor = div()
+            .size_full()
+            .debug_selector(|| "editor".into())
+            .on_drop(cx.listener(|t, d: &Dragged, window, cx| t.drop_text(d.0.to_string(), window, cx)))
+            .child(self.editor_element(cx));
         let body = if self.show_results {
             let errors = self.lines.borrow().iter().filter(|l| l.error && l.text.starts_with("Msg ")).count();
             let messages = if errors > 0 {

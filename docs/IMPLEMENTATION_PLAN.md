@@ -2,7 +2,7 @@
 
 Written for Claude to follow across sessions. Scope and budgets are in [PRODUCT.md](PRODUCT.md). Evidence is in `reports/` and `research_notes/`.
 
-**Status: M2 is built and waits for a day of real use. What is still open in M0 and M1 needs an older server or a person at the screen ([M0_RESULTS.md](M0_RESULTS.md)).**
+**Status: M2 and M3 are built and wait for real use. What is still open in M0 and M1 needs an older server or a person at the screen ([M0_RESULTS.md](M0_RESULTS.md)).**
 
 ---
 
@@ -237,14 +237,32 @@ Not checked yet:
 
 ### M3: Object Explorer and scripting
 
-- [ ] Metadata cache with disk snapshot and incremental refresh
-- [ ] Virtualised tree with lazy loading, filters, and a clear state for missing permissions
-- [ ] Instant search across every cached name
-- [ ] Select top N, script as SELECT, INSERT, UPDATE and EXEC, drag names into the editor
-- [ ] Script procedures, views, functions and triggers from their stored text, fixing the old name left behind by `sp_rename`
-- [ ] Table scripting: types, identity, computed columns, defaults, checks, keys, indexes, foreign keys, compression, partitions
-- [ ] `-- not scripted: <feature>` whenever something unsupported is present
-- [ ] Generate scripts for many objects in dependency order, with optional data
+- [x] Metadata cache with disk snapshot and incremental refresh. It also refreshes after a script that may have changed objects
+- [x] Virtualised tree with lazy loading, and a clear state for missing permissions. The search box filters by kind; folders have no filter of their own
+- [x] Instant search across every cached name, columns included
+- [x] Select top N, script as SELECT, INSERT, UPDATE, DELETE and EXEC, drag names into the editor
+- [x] Script procedures, views, functions and triggers from their stored text, fixing the old name left behind by `sp_rename`
+- [x] Table scripting: types, identity, computed columns, defaults, checks, keys, indexes, foreign keys, compression, partitions, temporal tables, columnstore, masks, extended properties
+- [x] `-- not scripted: <feature>` whenever something unsupported is present
+- [x] Generate scripts for many objects in dependency order, with optional data
+- [x] Side panel that can be resized and hidden (F8). Free docking is dropped: one panel has nothing to dock with
+
+Measured with `cargo run --release -p meta --example seed` and `--example measure`, 50,000 objects and 250,000 columns on LocalDB:
+
+| | |
+|---|---|
+| Names, first time | 0.8 s |
+| Columns, first time, in the background | 2.2 s |
+| Names on the next start, from disk | 20 ms |
+| Refresh with nothing changed | 0.26 s |
+| Search | 1 to 10 ms, off the UI thread |
+| Opening the folder with 30,000 tables, debug build | 26 ms |
+| Script tables | about 13 ms each |
+
+Not checked yet:
+
+- [ ] An older server. The queries were run without the catalog columns that newer versions added, but only on SQL Server 2025
+- [ ] The scripts against SMO's. Instead, the round-trip test compares the server's own catalog of both databases, 22 views column by column
 
 **Exit:** the 50,000-object database opens without a UI pause. Every seeded table passes the round-trip test.
 
@@ -328,6 +346,11 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-23 | Metadata connections close after 3 idle seconds, because one that stays in a database blocks restoring, renaming and dropping it. They read uncommitted, so an open transaction never blocks the tree |
+| 2026-12-23 | Never call `HAS_DBACCESS` for a sleeping database. LocalDB and Express close idle databases, and asking opens each one: 3.5 s for 20 |
+| 2026-12-23 | Queries about one object use a parameter for its number, so the server reuses the plan. Without that, each table took over ten times longer |
+| 2026-12-23 | An index names its filegroup whenever it differs from the table's, even if it is the default. Otherwise the server would partition it with the table |
+| 2026-12-23 | A batch starts on the line after `GO`. Before, every procedure got an empty first line stored in the server |
 | 2026-12-22 | Cancels wait until 250 ms after the batch has been *sent*, plus 50 ms per million bytes. The earlier 50 ms counted from before sending: a large script lost the connection, and on a busy computer Stop did nothing until pressed again. Needed a third small driver patch |
 | 2026-12-22 | A script that sets `PARSEONLY` itself cannot be "parsed only": turning it off would run the rest. It is refused with an explanation |
 | 2026-12-22 | "Run current statement" runs the whole IF, WHILE, BEGIN or procedure around the caret, never part of one. Checked against ScriptDom: 3,508 of 3,508 statements in six real scripts |

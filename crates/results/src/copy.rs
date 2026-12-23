@@ -141,31 +141,7 @@ pub fn write(view: &View, area: &Area, format: Format, headers: bool, out: &mut 
             };
             rows(view, area, job, row, |_, text| out.write_all(text.as_bytes()))
         }
-        Format::Insert => {
-            /// The most rows one VALUES list may have.
-            const MOST: u64 = 1000;
-            let names = unique_names(&columns).iter().map(|n| format!("[{}]", n.replace(']', "]]"))).collect();
-            let head = format!("INSERT INTO [TableName] ({})\r\nVALUES\r\n", line(names, ", "));
-            let row = |_, cells: &mut Cells, o: &mut String| {
-                o.push_str("    (");
-                cells.each(&columns, |i, c, value| {
-                    o.push_str(if i > 0 { ", " } else { "" });
-                    o.push_str(&value.map_or("NULL".into(), |v| literal(c, v)));
-                })?;
-                o.push(')');
-                Ok(())
-            };
-            rows(view, area, job, row, |n, text| {
-                if (n - first).is_multiple_of(MOST) {
-                    out.write_all(if n > first { b";\r\n\r\n" } else { b"" })?;
-                    out.write_all(head.as_bytes())?;
-                } else {
-                    out.write_all(b",\r\n")?;
-                }
-                out.write_all(text.as_bytes())
-            })?;
-            out.write_all(b";\r\n")
-        }
+        Format::Insert => write_inserts(view, area, "[TableName]", out, job),
         Format::InList => {
             const WIDTH: usize = 120;
             let mut seen = HashSet::new();
@@ -233,6 +209,36 @@ pub fn write(view: &View, area: &Area, format: Format, headers: bool, out: &mut 
             rows(view, area, job, row, |_, text| out.write_all(text.as_bytes()))
         }
     }
+}
+
+/// `INSERT` statements for a table whose name is already quoted.
+pub fn write_inserts(view: &View, area: &Area, table: &str, out: &mut dyn Write, job: &Job) -> io::Result<()> {
+    let columns: Vec<(usize, &Column)> = area.columns.clone().map(|c| (c, &view.columns()[c])).collect();
+    let line = |cells: Vec<String>, separator: &str| cells.join(separator);
+    let first = *area.rows.start();
+    /// The most rows one VALUES list may have.
+    const MOST: u64 = 1000;
+    let names = unique_names(&columns).iter().map(|n| format!("[{}]", n.replace(']', "]]"))).collect();
+    let head = format!("INSERT INTO {table} ({})\r\nVALUES\r\n", line(names, ", "));
+    let row = |_, cells: &mut Cells, o: &mut String| {
+        o.push_str("    (");
+        cells.each(&columns, |i, c, value| {
+            o.push_str(if i > 0 { ", " } else { "" });
+            o.push_str(&value.map_or("NULL".into(), |v| literal(c, v)));
+        })?;
+        o.push(')');
+        Ok(())
+    };
+    rows(view, area, job, row, |n, text| {
+        if (n - first).is_multiple_of(MOST) {
+            out.write_all(if n > first { b";\r\n\r\n" } else { b"" })?;
+            out.write_all(head.as_bytes())?;
+        } else {
+            out.write_all(b",\r\n")?;
+        }
+        out.write_all(text.as_bytes())
+    })?;
+    out.write_all(b";\r\n")
 }
 
 /// Width of each column in characters. Longer values are still whole.

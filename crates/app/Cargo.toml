@@ -9,6 +9,7 @@ description = "The window. The only crate that knows about GPUI."
 # The bundled SQL grammar stays off: see docs/M0_RESULTS.md.
 gpui-kit = "=1.1.0"
 local = { path = "../local" }
+meta = { path = "../meta" }
 profiles = { path = "../profiles" }
 results = { path = "../results" }
 serde_json = "1"

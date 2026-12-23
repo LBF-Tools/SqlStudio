@@ -1,0 +1,1169 @@
+//! Object Explorer: the servers in use and everything in their databases.
+//!
+//! The tree is flattened into rows, and only visible rows are drawn, so a
+//! database with 50,000 objects costs no more than a small one.
+
+use crate::ask::notice;
+use crate::commands::*;
+use crate::connect::Login;
+use crate::generate;
+use crate::grid::grouped;
+use crate::shared::Shared;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use meta::{Catalog, Database, Details, Hit, How, IndexKind, Kind, Object, Server, quote};
+use session::Engine;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+const ROW: f32 = 22.0;
+/// More results than anyone reads.
+const MOST_HITS: usize = 500;
+const TOP: u32 = 1000;
+
+pub enum ExplorerEvent {
+    /// A new tab with this text, in this database.
+    Open { login: Login, database: String, text: String, run: bool },
+}
+
+/// What a row stands for. Expanded rows are remembered by this, so it holds
+/// names and numbers that survive a refresh, never places in a list.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Node {
+    Server(u32),
+    SystemDatabases(u32),
+    Database(Place),
+    Folder(Place, Folder),
+    Object(Place, i32, Kind),
+    Group(Place, i32, Group),
+    /// A column, key, index or trigger, by its place among them.
+    Part(Place, i32, Group, u32),
+    /// Text that is no object: loading, an error, or a hint.
+    Note(SharedString, bool),
+}
+
+/// A database on a server.
+type Place = (u32, Rc<str>);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Folder {
+    Tables,
+    Views,
+    Procedures,
+    Functions,
+    Types,
+    Sequences,
+    Synonyms,
+    Triggers,
+    Clr,
+}
+
+impl Folder {
+    const ALL: [(Folder, &'static str, &'static [Kind]); 9] = [
+        (Folder::Tables, "Tables", &[Kind::Table]),
+        (Folder::Views, "Views", &[Kind::View]),
+        (Folder::Procedures, "Procedures", &[Kind::Procedure]),
+        (Folder::Functions, "Functions", &[Kind::ScalarFunction, Kind::TableFunction]),
+        (Folder::Types, "Types", &[Kind::Type, Kind::TableType]),
+        (Folder::Sequences, "Sequences", &[Kind::Sequence]),
+        (Folder::Synonyms, "Synonyms", &[Kind::Synonym]),
+        (Folder::Triggers, "Database triggers", &[Kind::DatabaseTrigger]),
+        (Folder::Clr, ".NET objects", &[Kind::Clr]),
+    ];
+
+    fn kinds(self) -> &'static [Kind] {
+        Self::ALL.iter().find(|f| f.0 == self).map_or(&[], |f| f.2)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Group {
+    Columns,
+    Keys,
+    Constraints,
+    Indexes,
+    Triggers,
+}
+
+impl Group {
+    const ALL: [(Group, &'static str); 5] = [
+        (Group::Columns, "Columns"),
+        (Group::Keys, "Keys"),
+        (Group::Constraints, "Constraints"),
+        (Group::Indexes, "Indexes"),
+        (Group::Triggers, "Triggers"),
+    ];
+}
+
+#[derive(Clone)]
+struct Row {
+    depth: u8,
+    node: Node,
+}
+
+/// Something read in the background.
+enum Load<T> {
+    Waiting,
+    Ready(T),
+    Failed(String),
+}
+
+struct Known {
+    login: Login,
+    server: Arc<Server>,
+    databases: Load<Vec<Database>>,
+    open: HashMap<Rc<str>, Opened>,
+}
+
+#[derive(Default)]
+struct Opened {
+    /// Names from last time are shown until the new ones are there.
+    catalog: Option<Arc<Catalog>>,
+    reading: bool,
+    /// Asked for again while reading, because something changed meanwhile.
+    again: bool,
+    error: Option<String>,
+    details: HashMap<i32, Load<Arc<Details>>>,
+}
+
+/// Which kinds a search shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Only {
+    All,
+    Folder(Folder),
+    Columns,
+}
+
+pub struct Explorer {
+    engine: Rc<Engine>,
+    servers: Vec<(u32, Known)>,
+    next: u32,
+    expanded: HashSet<Node>,
+    rows: Rc<Vec<Row>>,
+    selected: Option<Node>,
+    /// The selected search result. Several may be about the same object.
+    selected_hit: usize,
+    search: Entity<InputState>,
+    only: Only,
+    hits: Option<Rc<Vec<(Place, Hit)>>>,
+    searching: Option<Task<()>>,
+    scroll: UniformListScrollHandle,
+    focus: FocusHandle,
+    _events: Subscription,
+}
+
+impl EventEmitter<ExplorerEvent> for Explorer {}
+
+/// Names on their way to the editor.
+#[derive(Clone)]
+pub struct Dragged(pub SharedString);
+
+impl Render for Dragged {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().foreground)
+            .text_xs()
+            .max_w(px(400.0))
+            .child(self.0.clone())
+    }
+}
+
+impl Explorer {
+    pub fn new(engine: Rc<Engine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find objects and columns"));
+        let events = cx.subscribe_in(&search, window, |e: &mut Self, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => e.find(cx),
+            InputEvent::PressEnter { .. } => {
+                // Go on with the keyboard in the list.
+                window.focus(&e.focus, cx);
+                e.step(0, cx);
+            }
+            _ => {}
+        });
+        Self {
+            engine,
+            servers: vec![],
+            next: 0,
+            expanded: HashSet::new(),
+            rows: Rc::default(),
+            selected: None,
+            selected_hit: 0,
+            search,
+            only: Only::All,
+            hits: None,
+            searching: None,
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+            _events: events,
+        }
+    }
+
+    // ---- Servers and databases -------------------------------------------------
+
+    fn known(&self, id: u32) -> Option<&Known> {
+        self.servers.iter().find(|s| s.0 == id).map(|s| &s.1)
+    }
+    fn known_mut(&mut self, id: u32) -> Option<&mut Known> {
+        self.servers.iter_mut().find(|s| s.0 == id).map(|s| &mut s.1)
+    }
+    fn opened(&self, p: &Place) -> Option<&Opened> {
+        self.known(p.0)?.open.get(&p.1)
+    }
+    fn catalog(&self, p: &Place) -> Option<&Arc<Catalog>> {
+        self.opened(p)?.catalog.as_ref()
+    }
+
+    fn server_of(&self, login: &Login) -> Option<u32> {
+        let same = |k: &Known| {
+            let p = &k.login.profile;
+            p.server.eq_ignore_ascii_case(&login.profile.server) && p.user == login.profile.user
+        };
+        self.servers.iter().find(|s| same(&s.1)).map(|s| s.0)
+    }
+
+    /// Called whenever a tab has connected. Its database is read at once, so
+    /// that searching works without opening the tree first.
+    pub fn connected(&mut self, login: &Login, database: &str, cx: &mut Context<Self>) {
+        let id = self.server_of(login).unwrap_or_else(|| {
+            let folder = cx.global::<Shared>().folder.join("names");
+            let id = self.next;
+            self.next += 1;
+            let server = Server::new(login.options(""), Some(folder));
+            self.servers.push((id, Known { login: login.clone(), server, databases: Load::Waiting, open: HashMap::new() }));
+            self.expanded.insert(Node::Server(id));
+            self.read_databases(id, cx);
+            id
+        });
+        if let Some(k) = self.known_mut(id) {
+            // The production mark or the password may be new.
+            k.login = login.clone();
+        }
+        if !database.is_empty() {
+            self.open_database(&(id, database.into()), cx);
+        }
+        self.layout(cx);
+    }
+
+    /// Reads the names of a database again, because a script changed something.
+    pub fn changed(&mut self, login: &Login, database: &str, cx: &mut Context<Self>) {
+        if let Some(id) = self.server_of(login) {
+            self.read_databases(id, cx);
+            self.read_catalog(&(id, database.into()), cx);
+        }
+    }
+
+    fn read_databases(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(k) = self.known(id) else { return };
+        let server = k.server.clone();
+        let answer = self.engine.spawn(async move { server.databases().await });
+        cx.spawn(async move |this, cx| {
+            let Ok(list) = answer.await else { return };
+            let _ = this.update(cx, |e, cx| {
+                if let Some(k) = e.known_mut(id) {
+                    k.databases = match list {
+                        Ok(l) => Load::Ready(l),
+                        Err(e) => Load::Failed(e.to_string()),
+                    };
+                    e.layout(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_database(&mut self, p: &Place, cx: &mut Context<Self>) {
+        if self.opened(p).is_none_or(|o| o.catalog.is_none() && !o.reading) {
+            self.read_catalog(p, cx);
+        }
+    }
+
+    /// Shows the names kept from last time, then those of now, then columns.
+    fn read_catalog(&mut self, p: &Place, cx: &mut Context<Self>) {
+        let Some(k) = self.known_mut(p.0) else { return };
+        let server = k.server.clone();
+        let o = k.open.entry(p.1.clone()).or_default();
+        if o.reading {
+            o.again = true;
+            return;
+        }
+        (o.reading, o.error) = (true, None);
+        let (old, database) = (o.catalog.clone(), p.1.to_string());
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel::<(Result<Arc<Catalog>, String>, bool)>();
+        self.engine.spawn(async move {
+            let old = match old {
+                Some(o) => Some(o),
+                None => {
+                    let kept = server.remembered(&database).map(Arc::new);
+                    if let Some(k) = &kept {
+                        let _ = send.send((Ok(k.clone()), false));
+                    }
+                    kept
+                }
+            };
+            let work = async {
+                let mut c = server.names(&database, old.as_deref()).await?;
+                if !c.has_columns {
+                    let _ = send.send((Ok(Arc::new(c.clone())), false));
+                    server.add_columns(&database, &mut c, old.as_deref()).await?;
+                }
+                Ok::<_, tds::Error>(Arc::new(c))
+            };
+            let _ = send.send((work.await.map_err(|e| e.to_string()), true));
+        });
+        let p = p.clone();
+        cx.spawn(async move |this, cx| {
+            while let Some((news, last)) = receive.recv().await {
+                let _ = this.update(cx, |e, cx| e.catalog_arrived(&p, news, last, cx));
+            }
+            let _ = this.update(cx, |e, cx| {
+                let Some(o) = e.known_mut(p.0).and_then(|k| k.open.get_mut(&p.1)) else { return };
+                o.reading = false;
+                if std::mem::take(&mut o.again) {
+                    e.read_catalog(&p, cx);
+                }
+                e.layout(cx);
+            });
+        })
+        .detach();
+        self.layout(cx);
+    }
+
+    fn catalog_arrived(&mut self, p: &Place, news: Result<Arc<Catalog>, String>, last: bool, cx: &mut Context<Self>) {
+        let Some(o) = self.known_mut(p.0).and_then(|k| k.open.get_mut(&p.1)) else { return };
+        match news {
+            Ok(c) => {
+                // Freeing many thousands of names takes a while, so not here.
+                let old = o.catalog.replace(c);
+                cx.background_executor().spawn(async move { drop(old) }).detach();
+            }
+            Err(e) => o.error = Some(e),
+        }
+        // Tables that are open in the tree may have changed as well.
+        let stale: Vec<i32> = if last { o.details.drain().map(|d| d.0).collect() } else { vec![] };
+        for id in stale {
+            let open = |n: &Node| matches!(n, Node::Object(q, i, _) if q == p && *i == id);
+            if self.expanded.iter().any(open) {
+                self.read_details(p, id, cx);
+            }
+        }
+        if self.hits.is_some() {
+            self.find(cx);
+        }
+        self.layout(cx);
+    }
+
+    fn read_details(&mut self, p: &Place, id: i32, cx: &mut Context<Self>) {
+        let Some(k) = self.known_mut(p.0) else { return };
+        let (server, database) = (k.server.clone(), p.1.to_string());
+        let Some(o) = k.open.get_mut(&p.1) else { return };
+        o.details.insert(id, Load::Waiting);
+        let answer = self.engine.spawn(async move { server.details(&database, id).await });
+        let p = p.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(d) = answer.await else { return };
+            let _ = this.update(cx, |e, cx| {
+                if let Some(o) = e.known_mut(p.0).and_then(|k| k.open.get_mut(&p.1)) {
+                    o.details.insert(id, d.map_or_else(|e| Load::Failed(e.to_string()), |d| Load::Ready(Arc::new(d))));
+                    e.layout(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---- Rows --------------------------------------------------------------------
+
+    fn layout(&mut self, cx: &mut Context<Self>) {
+        let mut rows = vec![];
+        for (id, k) in &self.servers {
+            rows.push(Row { depth: 0, node: Node::Server(*id) });
+            if !self.expanded.contains(&Node::Server(*id)) {
+                continue;
+            }
+            match &k.databases {
+                Load::Waiting => rows.push(note(1, "Loading...", false)),
+                Load::Failed(e) => rows.push(note(1, e, true)),
+                Load::Ready(list) => {
+                    if list.iter().any(|d| d.system) {
+                        rows.push(Row { depth: 1, node: Node::SystemDatabases(*id) });
+                        if self.expanded.contains(&Node::SystemDatabases(*id)) {
+                            list.iter().filter(|d| d.system).for_each(|d| self.database_rows(*id, k, d, 2, &mut rows));
+                        }
+                    }
+                    list.iter().filter(|d| !d.system).for_each(|d| self.database_rows(*id, k, d, 1, &mut rows));
+                }
+            }
+        }
+        self.rows = Rc::new(rows);
+        cx.notify();
+    }
+
+    fn database_rows(&self, id: u32, k: &Known, d: &Database, depth: u8, rows: &mut Vec<Row>) {
+        let p: Place = (id, d.name.as_str().into());
+        let node = Node::Database(p.clone());
+        let open = self.expanded.contains(&node);
+        rows.push(Row { depth, node });
+        if !open || d.closed.is_some() {
+            return;
+        }
+        let depth = depth + 1;
+        let Some(o) = k.open.get(&p.1) else { return };
+        if let Some(e) = &o.error {
+            rows.push(note(depth, e, true));
+        }
+        let Some(c) = &o.catalog else {
+            if o.reading {
+                rows.push(note(depth, "Loading...", false));
+            }
+            return;
+        };
+        if !c.complete {
+            rows.push(note(depth, "Some objects may be missing: this login lacks VIEW DEFINITION", false));
+        }
+        for (f, _, kinds) in Folder::ALL {
+            let count: usize = kinds.iter().map(|k| c.of_kind(*k).len()).sum();
+            // The usual folders are always there, so that an empty one says so.
+            if count == 0 && matches!(f, Folder::Triggers | Folder::Clr | Folder::Sequences | Folder::Synonyms | Folder::Types) {
+                continue;
+            }
+            let node = Node::Folder(p.clone(), f);
+            let open = self.expanded.contains(&node);
+            rows.push(Row { depth, node });
+            if open {
+                for o in kinds.iter().flat_map(|k| &c.objects()[c.of_kind(*k)]) {
+                    self.object_rows(&p, o.id, o.kind, depth + 1, rows);
+                }
+            }
+        }
+    }
+
+    fn object_rows(&self, p: &Place, id: i32, kind: Kind, depth: u8, rows: &mut Vec<Row>) {
+        let node = Node::Object(p.clone(), id, kind);
+        let open = kind.has_details() && self.expanded.contains(&node);
+        rows.push(Row { depth, node });
+        if !open {
+            return;
+        }
+        match self.opened(p).and_then(|o| o.details.get(&id)) {
+            None | Some(Load::Waiting) => rows.push(note(depth + 1, "Loading...", false)),
+            Some(Load::Failed(e)) => rows.push(note(depth + 1, e, true)),
+            Some(Load::Ready(d)) => {
+                for (g, _) in Group::ALL {
+                    let count = parts(d, g).len();
+                    if count == 0 {
+                        continue;
+                    }
+                    let node = Node::Group(p.clone(), id, g);
+                    let open = self.expanded.contains(&node);
+                    rows.push(Row { depth: depth + 1, node });
+                    if open {
+                        rows.extend((0..count as u32).map(|i| Row { depth: depth + 2, node: Node::Part(p.clone(), id, g, i) }));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opens or closes a row, and starts reading what it needs.
+    fn toggle(&mut self, node: &Node, cx: &mut Context<Self>) {
+        if !self.can_open(node) {
+            return;
+        }
+        if !self.expanded.remove(node) {
+            self.expanded.insert(node.clone());
+            match node {
+                Node::Database(p) => self.open_database(p, cx),
+                Node::Object(p, id, _) if !self.opened(p).is_some_and(|o| matches!(o.details.get(id), Some(Load::Ready(_)))) => {
+                    self.expanded.insert(Node::Group(p.clone(), *id, Group::Columns));
+                    self.read_details(p, *id, cx);
+                }
+                _ => {}
+            }
+        }
+        self.layout(cx);
+    }
+
+    fn can_open(&self, node: &Node) -> bool {
+        match node {
+            Node::Server(_) | Node::SystemDatabases(_) | Node::Folder(..) | Node::Group(..) => true,
+            Node::Database(p) => self.database(p).is_none_or(|d| d.closed.is_none()),
+            Node::Object(_, _, kind) => kind.has_details(),
+            Node::Part(..) | Node::Note(..) => false,
+        }
+    }
+
+    fn database(&self, p: &Place) -> Option<&Database> {
+        match &self.known(p.0)?.databases {
+            Load::Ready(l) => l.iter().find(|d| *d.name == *p.1),
+            _ => None,
+        }
+    }
+
+    fn object(&self, p: &Place, id: i32, kind: Kind) -> Option<&Object> {
+        self.catalog(p)?.find(id, kind)
+    }
+
+    /// Shows an object in the tree, after a search.
+    fn reveal(&mut self, p: &Place, id: i32, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        (self.hits, self.searching) = (None, None);
+        self.expanded.insert(Node::Server(p.0));
+        if self.database(p).is_some_and(|d| d.system) {
+            self.expanded.insert(Node::SystemDatabases(p.0));
+        }
+        self.expanded.insert(Node::Database(p.clone()));
+        if let Some(f) = Folder::ALL.iter().find(|f| f.2.contains(&kind)) {
+            self.expanded.insert(Node::Folder(p.clone(), f.0));
+        }
+        let node = Node::Object(p.clone(), id, kind);
+        self.selected = Some(node.clone());
+        if kind.has_details() && !self.expanded.contains(&node) {
+            self.toggle(&node, cx);
+        }
+        self.layout(cx);
+        self.show_selected();
+        window.focus(&self.focus, cx);
+    }
+
+    // ---- Search --------------------------------------------------------------------
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+    }
+
+    fn find(&mut self, cx: &mut Context<Self>) {
+        let text = self.search.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            (self.hits, self.searching) = (None, None);
+            cx.notify();
+            return;
+        }
+        let all: Vec<(Place, Arc<Catalog>)> = self
+            .servers
+            .iter()
+            .flat_map(|(id, k)| k.open.iter().filter_map(move |(name, o)| Some(((*id, name.clone()), o.catalog.clone()?))))
+            .collect();
+        let (places, catalogs): (Vec<Place>, Vec<Arc<Catalog>>) = all.into_iter().unzip();
+        let only = self.only;
+        let work = cx.background_executor().spawn(async move {
+            let kinds = if let Only::Folder(f) = only { Some(f.kinds()) } else { None };
+            let one = |c: &Arc<Catalog>| {
+                let mut hits = c.search(&text, kinds, !matches!(only, Only::Folder(_)), MOST_HITS);
+                if only == Only::Columns {
+                    hits = c.search(&text, None, true, usize::MAX).into_iter().filter(|h| h.column.is_some()).take(MOST_HITS).collect();
+                }
+                hits
+            };
+            catalogs.iter().map(one).collect::<Vec<_>>()
+        });
+        self.searching = Some(cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |e, cx| {
+                let hits = places.into_iter().zip(found).flat_map(|(p, h)| h.into_iter().map(move |h| (p.clone(), h)));
+                e.hits = Some(Rc::new(hits.collect()));
+                e.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                e.selected_hit = 0;
+                e.selected = e.hits.as_ref().and_then(|h| h.first()).and_then(|(p, h)| e.hit_node(p, *h));
+                cx.notify();
+            });
+        }));
+    }
+
+    fn hit_node(&self, p: &Place, h: Hit) -> Option<Node> {
+        let o = self.catalog(p)?.objects().get(h.object as usize)?;
+        Some(Node::Object(p.clone(), o.id, o.kind))
+    }
+
+    // ---- Keyboard and mouse ----------------------------------------------------------
+
+    fn count(&self) -> usize {
+        self.hits.as_ref().map_or(self.rows.len(), |h| h.len())
+    }
+
+    fn node_at(&self, i: usize) -> Option<Node> {
+        match &self.hits {
+            Some(h) => h.get(i).and_then(|(p, h)| self.hit_node(p, *h)),
+            None => self.rows.get(i).map(|r| r.node.clone()),
+        }
+    }
+
+    fn selected_at(&self) -> Option<usize> {
+        if self.hits.is_some() {
+            return Some(self.selected_hit);
+        }
+        let node = self.selected.as_ref()?;
+        (0..self.count()).find(|i| self.node_at(*i).as_ref() == Some(node))
+    }
+
+    fn show_selected(&self) {
+        if let Some(i) = self.selected_at() {
+            self.scroll.scroll_to_item(i, ScrollStrategy::Center);
+        }
+    }
+
+    fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let last = self.count().saturating_sub(1);
+        let at = self.selected_at().map_or(0, |i| i.saturating_add_signed(by).min(last));
+        (self.selected, self.selected_hit) = (self.node_at(at), at);
+        self.scroll.scroll_to_item(at, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = e.keystroke.modifiers;
+        if m.control || m.alt || m.shift {
+            return;
+        }
+        const PAGE: isize = 20;
+        match e.keystroke.key.as_str() {
+            "up" => self.step(-1, cx),
+            "down" => self.step(1, cx),
+            "pageup" => self.step(-PAGE, cx),
+            "pagedown" => self.step(PAGE, cx),
+            "home" => self.step(isize::MIN, cx),
+            "end" => self.step(isize::MAX, cx),
+            "enter" => self.open_selected(window, cx),
+            "escape" if self.hits.is_some() => {
+                self.search.update(cx, |s, cx| s.set_value("", window, cx));
+                (self.hits, self.searching) = (None, None);
+                cx.notify();
+            }
+            "right" | "left" if self.hits.is_none() => {
+                let Some(node) = self.selected.clone() else { return };
+                let (open, right) = (self.expanded.contains(&node), e.keystroke.key == "right");
+                match (right, open) {
+                    (true, false) if self.can_open(&node) => self.toggle(&node, cx),
+                    (true, _) => self.step(1, cx),
+                    (false, true) => self.toggle(&node, cx),
+                    (false, false) => {
+                        // To the row this one is in.
+                        let Some(i) = self.selected_at() else { return };
+                        let depth = self.rows[i].depth;
+                        if let Some(up) = self.rows[..i].iter().rposition(|r| r.depth < depth) {
+                            self.step(up as isize - i as isize, cx);
+                        }
+                    }
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected.clone() {
+            Some(Node::Object(p, id, kind)) if self.hits.is_some() => self.reveal(&p, id, kind, window, cx),
+            Some(n) => self.toggle(&n, cx),
+            None => {}
+        }
+    }
+
+    // ---- What rows show ---------------------------------------------------------------
+
+    /// A short sign for the kind, the text, and more in grey.
+    fn shown(&self, node: &Node) -> (&'static str, SharedString, SharedString) {
+        let count = |n: usize| SharedString::from(format!("({})", grouped(n as u64)));
+        match node {
+            Node::Server(id) => {
+                let Some(k) = self.known(*id) else { return Default::default() };
+                let user = k.login.profile.user.clone().unwrap_or_else(|| "Windows sign-in".into());
+                ("", k.login.profile.server.clone().into(), user.into())
+            }
+            Node::SystemDatabases(_) => ("", "System databases".into(), "".into()),
+            Node::Database(p) => {
+                let closed = self.database(p).and_then(|d| d.closed.clone()).map(|c| format!("({c})"));
+                let busy = self.opened(p).is_some_and(|o| o.reading);
+                ("DB", p.1.to_string().into(), closed.or(busy.then(|| "reading...".into())).unwrap_or_default().into())
+            }
+            Node::Folder(p, f) => {
+                let n = self.catalog(p).map_or(0, |c| f.kinds().iter().map(|k| c.of_kind(*k).len()).sum());
+                ("", Folder::ALL.iter().find(|x| x.0 == *f).map_or("", |x| x.1).into(), count(n))
+            }
+            Node::Object(p, id, kind) => {
+                let title = self.object(p, *id, *kind).map(Object::title).unwrap_or_default();
+                let more = if *kind == Kind::TableFunction { "returns a table" } else { "" };
+                (sign(*kind), title.into(), more.into())
+            }
+            Node::Group(p, id, g) => {
+                let n = self.details(p, *id).map_or(0, |d| parts(d, *g).len());
+                ("", Group::ALL.iter().find(|x| x.0 == *g).map_or("", |x| x.1).into(), count(n))
+            }
+            Node::Part(p, id, g, i) => {
+                let part = self.details(p, *id).and_then(|d| parts(d, *g).into_iter().nth(*i as usize));
+                let (name, more) = part.unwrap_or_default();
+                ("", name.into(), more.into())
+            }
+            Node::Note(t, _) => ("", t.clone(), "".into()),
+        }
+    }
+
+    fn details(&self, p: &Place, id: i32) -> Option<&Arc<Details>> {
+        match self.opened(p)?.details.get(&id)? {
+            Load::Ready(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// The name of a row as it is written in SQL. The columns folder gives all
+    /// columns, as in SSMS.
+    fn sql_name(&self, node: &Node) -> Option<String> {
+        match node {
+            Node::Database(p) => Some(quote(&p.1)),
+            Node::Object(p, id, kind) => self.object(p, *id, *kind).map(Object::quoted),
+            Node::Group(p, id, Group::Columns) => {
+                let d = self.details(p, *id)?;
+                Some(d.columns.iter().map(|c| quote(&c.name)).collect::<Vec<_>>().join(", "))
+            }
+            Node::Part(p, id, g, i) => parts(self.details(p, *id)?, *g).into_iter().nth(*i as usize).map(|x| quote(&x.0)),
+            _ => None,
+        }
+    }
+
+    /// The database and object that a command is about.
+    fn target(&self) -> Option<(Place, Option<Object>)> {
+        Some(match self.selected.as_ref()? {
+            Node::Database(p) | Node::Folder(p, _) => (p.clone(), None),
+            Node::Object(p, id, kind) => (p.clone(), self.object(p, *id, *kind).cloned()),
+            Node::Group(p, id, _) | Node::Part(p, id, _, _) => (p.clone(), self.catalog(p)?.object(*id).cloned()),
+            _ => return None,
+        })
+    }
+
+    fn menu(&self, menu: PopupMenu) -> PopupMenu {
+        let menu = menu.action_context(self.focus.clone());
+        let Some(node) = &self.selected else { return menu };
+        if let Node::Server(_) = node {
+            return menu.menu("Refresh", Box::new(RefreshExplorer)).menu("Remove from the list", Box::new(Disconnect));
+        }
+        let Some((_, object)) = self.target() else { return menu.menu("Refresh", Box::new(RefreshExplorer)) };
+        let mut menu = menu;
+        if let Some(o) = object {
+            let rows = matches!(o.kind, Kind::Table | Kind::View);
+            if rows {
+                menu = menu.menu("Select top 1000 rows", Box::new(SelectTop)).separator();
+            }
+            if o.kind.is_module() {
+                menu = menu.menu("Modify (script as ALTER)", Box::new(ScriptAlter));
+            }
+            menu = menu.menu("Script as CREATE", Box::new(ScriptCreate)).menu("Script as DROP", Box::new(ScriptDrop));
+            if rows {
+                menu = menu
+                    .menu("Script as SELECT", Box::new(ScriptSelect))
+                    .menu("Script as INSERT", Box::new(ScriptInsert))
+                    .menu("Script as UPDATE", Box::new(ScriptUpdate))
+                    .menu("Script as DELETE", Box::new(ScriptDelete));
+            }
+            if matches!(o.kind, Kind::Procedure | Kind::ScalarFunction | Kind::TableFunction) {
+                menu = menu.menu("Script as EXEC", Box::new(ScriptExecute));
+            }
+            menu = menu.separator().menu("Copy name", Box::new(CopyName));
+        } else {
+            menu = menu.menu("New query", Box::new(QueryHere)).menu("Script many objects...", Box::new(GenerateScripts)).separator();
+        }
+        menu.menu("Refresh", Box::new(RefreshExplorer))
+    }
+
+    // ---- Commands ----------------------------------------------------------------------
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        match self.selected.clone() {
+            Some(Node::Database(p) | Node::Folder(p, _) | Node::Object(p, ..) | Node::Group(p, ..) | Node::Part(p, ..)) => {
+                self.read_catalog(&p, cx)
+            }
+            Some(Node::Server(id) | Node::SystemDatabases(id)) => {
+                self.read_databases(id, cx);
+                let open: Vec<Place> = self.known(id).map(|k| k.open.keys().map(|n| (id, n.clone())).collect()).unwrap_or_default();
+                open.iter().for_each(|p| self.read_catalog(p, cx));
+            }
+            _ => {
+                let all: Vec<u32> = self.servers.iter().map(|s| s.0).collect();
+                all.into_iter().for_each(|id| self.read_databases(id, cx));
+            }
+        }
+    }
+
+    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        let id = match &self.selected {
+            Some(Node::Server(id) | Node::SystemDatabases(id)) => *id,
+            Some(Node::Database(p) | Node::Folder(p, _) | Node::Object(p, ..) | Node::Group(p, ..) | Node::Part(p, ..)) => p.0,
+            _ => return,
+        };
+        self.servers.retain(|s| s.0 != id);
+        self.selected = None;
+        if self.hits.is_some() {
+            self.find(cx);
+        }
+        self.layout(cx);
+    }
+
+    pub fn copy_name(&self, cx: &mut Context<Self>) {
+        if let Some(name) = self.selected.as_ref().and_then(|n| self.sql_name(n)) {
+            cx.write_to_clipboard(ClipboardItem::new_string(name));
+        }
+    }
+
+    pub fn query_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.target() {
+            Some((p, _)) => self.open_text(&p, String::new(), false, cx),
+            None => nothing(window, cx),
+        }
+    }
+
+    fn open_text(&self, p: &Place, text: String, run: bool, cx: &mut Context<Self>) {
+        if let Some(k) = self.known(p.0) {
+            cx.emit(ExplorerEvent::Open { login: k.login.clone(), database: p.1.to_string(), text, run });
+        }
+    }
+
+    /// Writes a statement or script for the selected object in a new tab.
+    pub fn script(&mut self, what: What, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, Some(o))) = self.target() else {
+            nothing(window, cx);
+            return;
+        };
+        let Some(k) = self.known(p.0) else { return };
+        let fits = match what {
+            What::Create | What::Drop => true,
+            What::Alter => o.kind.is_module(),
+            What::Execute => matches!(o.kind, Kind::Procedure | Kind::ScalarFunction | Kind::TableFunction),
+            _ => matches!(o.kind, Kind::Table | Kind::View),
+        };
+        if !fits {
+            notice(format!("That does not work for a {}.", o.kind.name()), false, window, cx);
+            return;
+        }
+        let (server, database) = (k.server.clone(), p.1.to_string());
+        let work = self.engine.spawn(async move {
+            Ok::<_, tds::Error>(match what {
+                What::Create => server.script(&database, &o, How::Create).await?,
+                What::Alter => server.script(&database, &o, How::Alter).await?,
+                What::Execute => server.execute(&database, &o).await?,
+                What::Drop => format!("USE {}\nGO\n{}\n", quote(&database), Server::drop_object(&o)),
+                What::Top | What::Select | What::Insert | What::Update | What::Delete => {
+                    let d = server.details(&database, o.id).await?;
+                    match what {
+                        What::Insert => d.insert(),
+                        What::Update => d.update(),
+                        What::Delete => d.delete(),
+                        _ => d.select_top(TOP),
+                    }
+                }
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(text) = work.await else { return };
+            let _ = this.update_in(cx, |e, window, cx| match text {
+                Ok(t) => e.open_text(&p, t, what == What::Top, cx),
+                Err(e) => notice(format!("The script could not be made: {e}"), true, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, _)) = self.target() else {
+            nothing(window, cx);
+            return;
+        };
+        let (Some(k), Some(c)) = (self.known(p.0), self.catalog(&p)) else {
+            notice("The names of this database are not there yet. Open it first.".into(), false, window, cx);
+            return;
+        };
+        let (server, catalog, me, engine) = (k.server.clone(), c.clone(), cx.entity().downgrade(), self.engine.clone());
+        let database = p.1.to_string();
+        generate::open(
+            engine,
+            server,
+            database,
+            catalog,
+            move |text, cx| {
+                let _ = me.update(cx, |e, cx| e.open_text(&p, text, false, cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(test)]
+    pub fn shown_rows(&self) -> Vec<String> {
+        let line = |n: &Node, depth: u8| {
+            let (_, name, more) = self.shown(n);
+            format!("{}{name}{}{more}", "  ".repeat(depth.into()), if more.is_empty() { "" } else { " " })
+        };
+        match &self.hits {
+            Some(_) => (0..self.count()).filter_map(|i| self.node_at(i)).map(|n| line(&n, 0)).collect(),
+            None => self.rows.iter().map(|r| line(&r.node, r.depth)).collect(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn selected_row(&self) -> usize {
+        self.selected_at().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn is_reading(&self) -> bool {
+        self.searching.as_ref().is_some_and(|s| !s.is_ready())
+            || self.servers.iter().any(|(_, k)| {
+                matches!(k.databases, Load::Waiting)
+                    || k.open.values().any(|o| o.reading || o.details.values().any(|d| matches!(d, Load::Waiting)))
+            })
+    }
+
+    #[cfg(test)]
+    pub fn click(&mut self, name: &str, open: bool, cx: &mut Context<Self>) {
+        let all: Vec<Node> = (0..self.count()).filter_map(|i| self.node_at(i)).collect();
+        let node = all.into_iter().find(|n| self.shown(n).1 == name).unwrap_or_else(|| panic!("no {name} in {:#?}", self.shown_rows()));
+        self.selected = Some(node.clone());
+        if open {
+            self.toggle(&node, cx);
+        }
+    }
+
+    // ---- Drawing -----------------------------------------------------------------------
+
+    fn row(&self, i: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (node, depth) = match &self.hits {
+            Some(_) => (self.node_at(i)?, 0),
+            None => self.rows.get(i).map(|r| (r.node.clone(), r.depth))?,
+        };
+        let (sign, mut name, mut more) = self.shown(&node);
+        if let Some((p, h)) = self.hits.as_ref().and_then(|h| h.get(i)) {
+            more = p.1.to_string().into();
+            if let (Some(c), Some(o)) = (h.column, self.catalog(p).and_then(|c| c.objects().get(h.object as usize)))
+                && let Some(c) = self.catalog(p)?.columns(o.id).nth(c as usize)
+            {
+                name = format!("{}  {}", c.name, c.type_name).into();
+                more = o.title().into();
+            }
+        }
+        let t = cx.theme();
+        let (muted, hover, pick, danger) = (t.muted_foreground, t.list_hover, t.selection, t.danger);
+        let production = matches!(&node, Node::Server(id) if self.known(*id).is_some_and(|k| k.login.profile.production));
+        let closed = matches!(&node, Node::Database(p) if self.database(p).is_some_and(|d| d.closed.is_some()));
+        let selected = if self.hits.is_some() { self.selected_hit == i } else { self.selected.as_ref() == Some(&node) };
+        let arrow = match (self.hits.is_none() && self.can_open(&node), self.expanded.contains(&node)) {
+            (false, _) => "",
+            (_, true) => "\u{25BE}",
+            (_, false) => "\u{25B8}",
+        };
+        let color = match &node {
+            Node::Note(_, true) => danger,
+            Node::Note(..) => muted,
+            _ if production => danger,
+            _ if closed => muted,
+            _ => t.foreground,
+        };
+        let (a, b, dragged) = (node.clone(), node.clone(), self.sql_name(&node));
+        let row = div()
+            .id(i)
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(ROW))
+            .w_full()
+            .pl(px(6.0 + f32::from(depth) * 14.0))
+            .pr_2()
+            .text_color(color)
+            .hover(|s| s.bg(hover))
+            .when(selected, |d| d.bg(pick))
+            .child(div().flex_none().w(px(12.0)).text_xs().text_color(muted).child(arrow))
+            .when(!sign.is_empty(), |d| d.child(div().flex_none().w(px(18.0)).text_size(px(10.0)).text_color(muted).child(sign)))
+            .child(div().flex_initial().min_w_0().truncate().child(name))
+            .child(div().flex_1().min_w(px(20.0)).truncate().text_xs().text_color(muted).child(more))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |e, _, window, cx| {
+                    window.focus(&e.focus, cx);
+                    (e.selected, e.selected_hit) = (Some(b.clone()), i);
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |e, c: &ClickEvent, window, cx| {
+                window.focus(&e.focus, cx);
+                (e.selected, e.selected_hit) = (Some(a.clone()), i);
+                // The arrow opens at once, the name with a double click.
+                let on_arrow = c.position().x - e.scroll_left() < px(6.0 + f32::from(depth) * 14.0 + 14.0);
+                if c.click_count() == 2 || on_arrow && c.click_count() == 1 {
+                    e.open_selected(window, cx);
+                }
+                cx.notify();
+            }));
+        Some(match dragged {
+            Some(d) => row.on_drag(Dragged(d.into()), |d, _, _, cx| cx.new(|_| d.clone())).into_any_element(),
+            None => row.into_any_element(),
+        })
+    }
+
+    /// Where the list starts in the window.
+    fn scroll_left(&self) -> Pixels {
+        self.scroll.0.borrow().base_handle.bounds().origin.x
+    }
+}
+
+/// What to write about an object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum What {
+    Top,
+    Create,
+    Alter,
+    Drop,
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Execute,
+}
+
+fn nothing(window: &mut Window, cx: &mut App) {
+    notice("Select an object in Object Explorer first.".into(), false, window, cx);
+}
+
+fn note(depth: u8, text: &str, error: bool) -> Row {
+    Row { depth, node: Node::Note(text.to_string().into(), error) }
+}
+
+fn sign(k: Kind) -> &'static str {
+    match k {
+        Kind::Table => "TB",
+        Kind::View => "VW",
+        Kind::Procedure => "SP",
+        Kind::ScalarFunction | Kind::TableFunction => "FN",
+        Kind::Clr => "NET",
+        Kind::Trigger | Kind::DatabaseTrigger => "TR",
+        Kind::TableType | Kind::Type => "TY",
+        Kind::Sequence => "SQ",
+        Kind::Synonym => "SY",
+    }
+}
+
+/// Names in a group of a table, each with something about it.
+fn parts(d: &Details, g: Group) -> Vec<(String, String)> {
+    let key = |name: &str| d.indexes.iter().any(|i| i.kind == IndexKind::PrimaryKey && i.keys.iter().any(|k| k.0 == name));
+    let columns = |list: &[(String, bool)]| list.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join(", ");
+    match g {
+        Group::Columns => d
+            .columns
+            .iter()
+            .map(|c| {
+                let mut more = vec![];
+                if key(&c.name) {
+                    more.push("key".to_string());
+                }
+                more.push(if c.computed.is_some() { "computed".into() } else { c.type_name.clone() });
+                if c.identity.is_some() {
+                    more.push("identity".into());
+                }
+                more.push(if c.nullable { "null".into() } else { "not null".into() });
+                (c.name.clone(), more.join(", "))
+            })
+            .collect(),
+        Group::Keys => {
+            let keys = d.indexes.iter().filter(|i| i.kind != IndexKind::Index);
+            let keys = keys.map(|i| {
+                let what = if i.kind == IndexKind::PrimaryKey { "primary" } else { "unique" };
+                (i.name.clone(), format!("{what}: {}", columns(&i.keys)))
+            });
+            keys.chain(d.foreign_keys.iter().map(|f| (f.name.clone(), format!("{} to {}", f.columns.join(", "), f.target)))).collect()
+        }
+        Group::Constraints => {
+            let defaults = d.columns.iter().filter_map(|c| c.default.as_ref().map(|t| (c, t)));
+            let defaults =
+                defaults.map(|(c, t)| (if t.name.is_empty() { format!("default of {}", c.name) } else { t.name.clone() }, t.text.clone()));
+            d.checks.iter().map(|c| (c.name.clone(), c.text.clone())).chain(defaults).collect()
+        }
+        Group::Indexes => {
+            let own = d.indexes.iter().filter(|i| i.kind == IndexKind::Index);
+            own.map(|i| {
+                let mut more = vec![];
+                more.extend(i.unique.then_some("unique"));
+                more.push(if i.clustered { "clustered" } else { "nonclustered" });
+                more.extend(i.columnstore.then_some("columnstore"));
+                let list = columns(&i.keys);
+                (i.name.clone(), if list.is_empty() { more.join(" ") } else { format!("{}: {list}", more.join(" ")) })
+            })
+            .collect()
+        }
+        Group::Triggers => {
+            d.triggers.iter().map(|t| (t.name.clone(), if t.disabled { "disabled".into() } else { String::new() })).collect()
+        }
+    }
+}
+
+impl Render for Explorer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
+        let count = self.count();
+        let list = uniform_list(
+            "objects",
+            count,
+            cx.processor(|e: &mut Self, range: std::ops::Range<usize>, _, cx| range.filter_map(|i| e.row(i, cx)).collect::<Vec<_>>()),
+        )
+        .track_scroll(&self.scroll)
+        .size_full();
+        let me = cx.entity().downgrade();
+        let choice = |id: &'static str, only: Only, cx: &mut Context<Self>| {
+            let b = Button::new(id).label(id).xsmall().aria_selected(self.only == only);
+            let b = if self.only == only { b.secondary() } else { b.ghost() };
+            b.on_click(cx.listener(move |e, _, _, cx| {
+                e.only = only;
+                e.find(cx);
+            }))
+        };
+        let choices = self.hits.is_some().then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .pt_1()
+                .child(choice("All", Only::All, cx))
+                .child(choice("Tables", Only::Folder(Folder::Tables), cx))
+                .child(choice("Views", Only::Folder(Folder::Views), cx))
+                .child(choice("Procedures", Only::Folder(Folder::Procedures), cx))
+                .child(choice("Functions", Only::Folder(Folder::Functions), cx))
+                .child(choice("Columns", Only::Columns, cx))
+        });
+        let empty = if self.servers.is_empty() {
+            Some("Servers appear here when a tab connects.")
+        } else if self.hits.is_some() && count == 0 {
+            Some("Nothing found in the databases that are open here.")
+        } else {
+            None
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(border)
+            .child(div().flex_none().p_2().border_b_1().border_color(border).child(Input::new(&self.search).small()).children(choices))
+            .children(empty.map(|t| div().p_3().text_color(muted).child(t)))
+            .child(
+                div()
+                    .id("explorer")
+                    .debug_selector(|| "explorer-list".into())
+                    .flex_1()
+                    .min_h_0()
+                    .key_context("Explorer")
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|e, k: &KeyDownEvent, window, cx| e.key(k, window, cx)))
+                    .child(list)
+                    .context_menu(move |menu, _, cx| match me.upgrade() {
+                        Some(e) => e.read(cx).menu(menu),
+                        None => menu,
+                    }),
+            )
+    }
+}

@@ -58,7 +58,7 @@ fn errors_inside_procedures_keep_their_own_line() {
     let e = Engine::new().unwrap();
     let (s, mut rx) = open(&e);
     let (got, _) = talk(&s, &mut rx, "CREATE PROCEDURE #p AS\nSELECT 1/0 AS x\nGO\nEXEC #p", 0);
-    assert_eq!(got, ["results x", "Msg 8134, Level 16, State 1, Procedure #p, Line 2 [Batch Start Line 3]"]);
+    assert_eq!(got, ["results x", "Msg 8134, Level 16, State 1, Procedure #p, Line 2 [Batch Start Line 4]"]);
 }
 
 #[test]

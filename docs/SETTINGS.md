@@ -7,6 +7,7 @@
   "theme": "dark",
   "editor_font": "Consolas",
   "editor_font_size": 10.5,
+  "object_explorer": true,
   "warn_unsafe": true,
   "history": { "enabled": true, "entries": 10000, "megabytes": 50 },
   "keys": { "f9": "execute", "ctrl-e": null },
@@ -20,7 +21,7 @@
 - **`snippets`**: type the word and press Tab. `$1`, `$2` and so on are the places Tab goes to next, in the order they appear. Built in: ssf, st1, scf, ii, upd, dlf, ij, lj, cte, btr, trc, tmp.
 - **`warn_unsafe`**: ask before UPDATE or DELETE without WHERE. Production servers always ask.
 
-The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved connections, query history and unsaved tabs. Saved passwords are in Windows Credential Manager, not in these files, and the history replaces passwords inside queries with `***`. An unsaved tab is kept exactly as typed, so a password written in it is on disk until you save or close the tab.
+The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved connections, query history, unsaved tabs, and the names of tables, columns and other objects in databases you have opened, so that search works at once. Saved passwords are in Windows Credential Manager, not in these files, and the history replaces passwords inside queries with `***`. An unsaved tab is kept exactly as typed, so a password written in it is on disk until you save or close the tab.
 
 ## Commands
 
@@ -69,6 +70,22 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `copy-insert` | Copy as INSERT |  |
 | `copy-in-list` | Copy as IN list |  |
 | `select-all` | Select all | `ctrl-a` |
+| `find-object` | Find an object | `ctrl-shift-o` |
+| `select-top` | Select top 1000 rows |  |
+| `query-here` | New query in this database |  |
+| `script-create` | Script as CREATE |  |
+| `script-alter` | Script as ALTER |  |
+| `script-drop` | Script as DROP |  |
+| `script-select` | Script as SELECT |  |
+| `script-insert` | Script as INSERT |  |
+| `script-update` | Script as UPDATE |  |
+| `script-delete` | Script as DELETE |  |
+| `script-execute` | Script as EXEC |  |
+| `generate-scripts` | Script many objects |  |
+| `copy-name` | Copy name | `ctrl-c` |
+| `refresh` | Refresh | `f5` |
+| `disconnect` | Remove server from the list |  |
+| `object-explorer` | Object Explorer | `f8` |
 | `palette` | All commands | `ctrl-shift-p` |
 | `next-tab` | Next tab | `ctrl-tab` |
 | `previous-tab` | Previous tab | `ctrl-shift-tab` |

@@ -26,7 +26,7 @@ pub fn batches(src: &str, tokens: &[Token]) -> Vec<Batch> {
                 if has_code {
                     out.push(Batch { text: from..t.start as usize, count });
                 }
-                (from, has_code) = (t.end as usize, false);
+                (from, has_code) = (after_line(src, t.end as usize), false);
             }
             Kind::Comment => {}
             _ => has_code = true,
@@ -36,6 +36,14 @@ pub fn batches(src: &str, tokens: &[Token]) -> Vec<Batch> {
         out.push(Batch { text: from..src.len(), count: 1 });
     }
     out
+}
+
+/// Skips the line break after `GO`. The server stores the text of a procedure
+/// from the start of its batch, so it would gain an empty line each time.
+fn after_line(src: &str, at: usize) -> usize {
+    let rest = &src[at..];
+    let blank = rest.len() - rest.trim_start_matches([' ', '\t', '\r']).len();
+    if rest[blank..].starts_with('\n') { at + blank + 1 } else { at }
 }
 
 /// Token ranges of each statement. Expects tokens without comments.
@@ -283,6 +291,9 @@ mod tests {
         let run = |s: &str| batches(s, &lex(s)).into_iter().map(|b| (s[b.text].trim().to_string(), b.count)).collect::<Vec<_>>();
         let one = |s: &str, n| (s.to_string(), n);
         assert_eq!(run("SELECT 1\r\nGO\r\nSELECT 2\r\ngo 5 -- again\r\n"), [one("SELECT 1", 1), one("SELECT 2", 5)]);
+        let raw = |s: &'static str| batches(s, &lex(s)).into_iter().map(|b| &s[b.text]).collect::<Vec<_>>();
+        assert_eq!(raw("A\r\nGO \r\n\r\nB\nGO 2\nC"), ["A\r\n", "\r\nB\n", "C"], "only the line of GO itself goes");
+        assert_eq!(raw("A\nGO -- why\nB"), ["A\n", " -- why\nB"]);
         // Not separators: inside text or a comment, or followed by code.
         for s in ["SELECT '\nGO\n'", "SELECT 1 /*\nGO\n*/", "SELECT 1 AS go", "SELECT 1\nGO SELECT 2"] {
             assert_eq!(run(s).len(), 1, "{s}");

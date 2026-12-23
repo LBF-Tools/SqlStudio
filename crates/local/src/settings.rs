@@ -14,6 +14,8 @@ pub struct Settings {
     /// Points, as in SSMS.
     pub editor_font_size: f32,
     pub editor_font: String,
+    /// Show the panel with the objects of the connected servers.
+    pub object_explorer: bool,
     /// Ask before UPDATE or DELETE without WHERE.
     pub warn_unsafe: bool,
     pub history: HistoryLimits,
@@ -56,6 +58,7 @@ impl Default for Settings {
             theme: Theme::default(),
             editor_font_size: 10.5,
             editor_font: "Consolas".into(),
+            object_explorer: true,
             warn_unsafe: true,
             history: HistoryLimits::default(),
             keys: BTreeMap::new(),

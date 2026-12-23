@@ -14,5 +14,5 @@ mod words;
 pub use classify::{Class, classify};
 pub use lexer::{Kind, Token, lex};
 pub use scope::{Completion, Context, Source, SourceKind, complete};
-pub use script::{Risk, RiskKind, name_at, redact, risks, statement_at, whole_statements};
+pub use script::{Risk, RiskKind, changes_objects, name_at, redact, risks, statement_at, whole_statements};
 pub use split::{Batch, batches, statements};

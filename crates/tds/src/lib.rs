@@ -248,8 +248,13 @@ impl Connection {
     /// Runs something the user did not write. What it produces is returned
     /// instead of emitted, and the first server error becomes the result.
     pub async fn run_quietly(&mut self, sql: &str, cancel: &Cancel) -> Result<Vec<Event>, Error> {
+        self.run_into(sql, cancel, Arc::new(Storage::new(256 << 20))).await
+    }
+
+    /// The same, with a memory budget for the rows.
+    pub async fn run_into(&mut self, sql: &str, cancel: &Cancel, storage: Arc<Storage>) -> Result<Vec<Event>, Error> {
         *self.quiet.lock().unwrap_or_else(PoisonError::into_inner) = Some(vec![]);
-        let done = self.run(sql, cancel, &Arc::new(Storage::new(1 << 20))).await;
+        let done = self.run(sql, cancel, &storage).await;
         let events = self.quiet.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
         done?;
         let error = events.iter().find_map(|e| if let Event::Message(m) = e { m.is_error().then(|| m.clone()) } else { None });

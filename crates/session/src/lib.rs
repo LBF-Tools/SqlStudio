@@ -142,6 +142,16 @@ impl Engine {
         (Session { requests, running, abandon }, receiver)
     }
 
+    /// Runs other work on the same threads, such as reading the catalog. It goes
+    /// on to its end even when nobody waits for the answer any more.
+    pub fn spawn<T: Send + 'static>(&self, work: impl Future<Output = T> + Send + 'static) -> oneshot::Receiver<T> {
+        let (reply, receiver) = oneshot::channel();
+        self.runtime.spawn(async move {
+            let _ = reply.send(work.await);
+        });
+        receiver
+    }
+
     /// Runs one query on a connection of its own and returns the first result.
     /// The user's session is not touched, whatever state it is in.
     pub fn query(&self, options: Options, sql: &'static str) -> oneshot::Receiver<Result<Table, String>> {
