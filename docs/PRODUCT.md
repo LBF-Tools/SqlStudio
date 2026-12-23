@@ -23,13 +23,13 @@ About 14% of SSMS's core install (259 MB of roughly 1.8 GB) is SQL Server code. 
 
 ## Performance budgets
 
-These are targets. "Today" is the M2 app on the development machine, measured with `cargo xtask bench` unless noted.
+These are targets. "Today" is the M3 app on the development machine, measured with `cargo xtask bench` unless noted.
 
 | Budget | Target | Today |
 |---|---|---|
-| Launch to first usable frame (warm, median) | 250 ms or less | 237 ms with other programs using 51% of the CPU (M1 on a quiet machine: 183 ms) |
-| Private memory, one connection, idle | 100 MB or less | 65 MB after a small query |
-| Installer download | 20 MB or less | not built (exe is 31.3 MB) |
+| Launch to first usable frame (warm, median) | 250 ms or less | 185 ms, with other programs using 32% of the CPU |
+| Private memory, one connection, idle | 100 MB or less | 64 MB after a small query; 75 MB with 50,000 objects known |
+| Installer download | 20 MB or less | not built (exe is 34.1 MB) |
 | Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | not measured |
 | Key press to painted character, p99 | 16 ms or less | not measured |
 | Completion popup with 50,000 objects cached | 16 ms or less | not measured |
