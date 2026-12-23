@@ -27,9 +27,9 @@ These are targets. "Today" is the M3 app on the development machine, measured wi
 
 | Budget | Target | Today |
 |---|---|---|
-| Launch to first usable frame (warm, median) | 250 ms or less | 206 ms, with other programs using 35% of the CPU (M3: 185 ms at 32%) |
+| Launch to first usable frame (warm, median) | 250 ms or less | 186 ms, with other programs using 42% of the CPU |
 | Private memory, one connection, idle | 100 MB or less | 63 MB; 77 MB with 50,000 objects known |
-| Installer download | 20 MB or less | not built (exe is 34.5 MB) |
+| Installer download | 20 MB or less | not built (exe is 34.9 MB) |
 | Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | not measured |
 | Key press to painted character, p99 | 16 ms or less | not measured |
 | Completion popup with 50,000 objects cached | 16 ms or less | suggestions ready in 0.1 to 2 ms, 10 ms at worst in a 400 kB script; drawing not measured apart |
