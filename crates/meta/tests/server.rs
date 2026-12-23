@@ -341,9 +341,17 @@ async fn nobody_waits_for_anybody() {
     assert_eq!(c.objects().len(), 1);
     a.run("ROLLBACK").await;
     let _ = s.databases().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
-    let users = a.rows(&format!("SELECT COUNT(*) AS n FROM sys.dm_exec_sessions WHERE database_id = DB_ID('{}')", a.name)).await;
-    assert_eq!(users[0][0].1.as_deref(), Some("1"), "only the test's own session is left");
+    // Closed after 3 seconds of doing nothing, on a busy computer somewhat later.
+    let mut left = None;
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let users = a.rows(&format!("SELECT COUNT(*) AS n FROM sys.dm_exec_sessions WHERE database_id = DB_ID('{}')", a.name)).await;
+        left = users[0][0].1.clone();
+        if left.as_deref() == Some("1") {
+            break;
+        }
+    }
+    assert_eq!(left.as_deref(), Some("1"), "only the test's own session is left");
     a.drop().await;
 }
 
@@ -381,11 +389,11 @@ async fn listing_wakes_no_sleeping_database() {
         let closed = list.iter().find(|d| d.name == name).unwrap().closed.clone();
         slept = closed.is_none() && a.rows(&asleep).await[0][0].1.as_deref() == Some("1");
         tries += 1;
-        if slept || tries == 10 {
+        if slept || tries == 40 {
             break;
         }
     }
-    assert!(slept || tries < 10, "listing wakes it");
+    assert!(slept || tries < 40, "listing wakes it");
     if !slept {
         println!("no answer: it was never left alone");
     }

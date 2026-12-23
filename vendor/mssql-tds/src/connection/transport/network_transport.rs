@@ -1128,15 +1128,15 @@ impl Stream for TcpStream {
 
     fn is_connection_dead(&self) -> bool {
         // Non-blocking socket poll to detect a dead connection.
-        // try_read will consume a byte if data is available, but this is safe because
-        // is_connection_dead() is only called on idle connections (before sending a new
-        // command, when no TDS response data is expected on the socket).
+        
         // WouldBlock means the socket is alive (no data available, connection still open).
         // Ok(0) means EOF (server closed connection). Any other error means broken.
         // Ok(n > 0) means unexpected data — treat connection as alive; the data loss is
         // not an issue because the connection state is already invalid if unsolicited data
         // arrives.
-        match self.try_read(&mut [0u8; 1]) {
+        // LOCAL PATCH (idle check): looks at the byte without taking it. Below TLS
+        // even one missing byte would break the connection.
+        match socket2::SockRef::from(self).peek(&mut [std::mem::MaybeUninit::uninit(); 1]) {
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => false,
             Ok(0) => true,
             Err(_) => true,

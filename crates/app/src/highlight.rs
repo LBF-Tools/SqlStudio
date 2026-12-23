@@ -5,7 +5,7 @@ use gpui_kit::component::Rope;
 use gpui_kit::{Context, HighlightStyle, SharedString, Window};
 use std::ops::Range;
 use std::rc::Rc;
-use tsql::{Class, Token, classify};
+use tsql::{Class, Token, classify, folds};
 
 pub fn factory() -> InputHighlighterFactory {
     Rc::new(|_| Some(Box::new(Sql::default())))
@@ -14,6 +14,7 @@ pub fn factory() -> InputHighlighterFactory {
 #[derive(Default)]
 struct Sql {
     tokens: Vec<(Token, Class)>,
+    folds: Vec<FoldRange>,
 }
 
 impl InputHighlighter for Sql {
@@ -22,8 +23,10 @@ impl InputHighlighter for Sql {
     }
 
     // The whole script is read again: about 2 ms per megabyte.
-    fn update(&mut self, _: Option<InputEdit>, text: &Rope, _: bool, _: &mut Window, _: &mut Context<EditorState>) {
-        self.tokens = classify(&text.to_string());
+    fn update(&mut self, _: Option<InputEdit>, text: &Rope, folding: bool, _: &mut Window, _: &mut Context<EditorState>) {
+        let text = text.to_string();
+        self.tokens = classify(&text);
+        self.folds = if folding { folds(&text).into_iter().map(|(a, b)| FoldRange::new(a, b)).collect() } else { vec![] };
     }
 
     fn update_batch(&mut self, edits: &[(InputEdit, Rope)], folding: bool, window: &mut Window, cx: &mut Context<EditorState>) {
@@ -56,7 +59,7 @@ impl InputHighlighter for Sql {
     }
 
     fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
-        vec![]
+        self.folds.clone()
     }
 }
 

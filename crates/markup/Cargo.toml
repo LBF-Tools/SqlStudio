@@ -1,0 +1,9 @@
+[package]
+name = "markup"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Reads XML that may be cut off or slightly wrong. No I/O, no dependencies."
+
+[lints]
+workspace = true

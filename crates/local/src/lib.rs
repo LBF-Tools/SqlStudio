@@ -1,6 +1,7 @@
 //! What the app keeps on this computer. Nothing here knows about the window,
 //! and nothing here ever holds a password.
 
+pub mod crash;
 pub mod drafts;
 pub mod file;
 pub mod history;

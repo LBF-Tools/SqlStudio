@@ -6,7 +6,8 @@ use crate::value::{Column, Type};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 const PAGE_ROWS: usize = 4096;
 /// A page of long text is closed early at this size.
@@ -41,6 +42,8 @@ pub struct ResultSet {
     cache: Mutex<VecDeque<(usize, Arc<Page>)>>,
     rows: AtomicU64,
     finished: AtomicBool,
+    begun: Instant,
+    shown: OnceLock<Duration>,
 }
 
 impl ResultSet {
@@ -54,8 +57,20 @@ impl ResultSet {
             cache: Mutex::default(),
             rows: AtomicU64::new(0),
             finished: AtomicBool::new(false),
+            begun: Instant::now(),
+            shown: OnceLock::new(),
         });
         (set.clone(), Writer { set, page, error: None, text_size: 0 })
+    }
+
+    /// Called when rows are on the screen. Only the first time counts.
+    pub fn mark_shown(&self) {
+        self.shown.get_or_init(|| self.begun.elapsed());
+    }
+
+    /// Time from the first word of this result to its first rows on the screen.
+    pub fn time_to_show(&self) -> Option<Duration> {
+        self.shown.get().copied()
     }
 
     pub fn columns(&self) -> &[Column] {

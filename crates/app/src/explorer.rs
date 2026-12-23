@@ -122,6 +122,8 @@ struct Known {
     login: Login,
     server: Arc<Server>,
     databases: Load<Vec<Database>>,
+    /// Times the list is being read right now. Until then the old one stays.
+    listing: u32,
     open: HashMap<Rc<str>, Opened>,
     /// SQL Server's own objects, for suggestions.
     system: Option<Arc<Catalog>>,
@@ -251,7 +253,10 @@ impl Explorer {
             let id = self.next;
             self.next += 1;
             let server = Server::new(login.options(""), Some(folder));
-            self.servers.push((id, Known { login: login.clone(), server, databases: Load::Waiting, open: HashMap::new(), system: None }));
+            self.servers.push((
+                id,
+                Known { login: login.clone(), server, databases: Load::Waiting, listing: 0, open: HashMap::new(), system: None },
+            ));
             self.expanded.insert(Node::Server(id));
             self.read_databases(id, cx);
             id
@@ -275,13 +280,15 @@ impl Explorer {
     }
 
     fn read_databases(&mut self, id: u32, cx: &mut Context<Self>) {
-        let Some(k) = self.known(id) else { return };
+        let Some(k) = self.known_mut(id) else { return };
+        k.listing += 1;
         let server = k.server.clone();
         let answer = self.engine.spawn(async move { server.databases().await });
         cx.spawn(async move |this, cx| {
             let Ok(list) = answer.await else { return };
             let _ = this.update(cx, |e, cx| {
                 if let Some(k) = e.known_mut(id) {
+                    k.listing -= 1;
                     match list {
                         Ok(l) => k.databases = Load::Ready(l),
                         // A list that is a little old is better than none.
@@ -1020,7 +1027,7 @@ impl Explorer {
     pub fn is_reading(&self) -> bool {
         self.searching.as_ref().is_some_and(|s| !s.is_ready())
             || self.servers.iter().any(|(_, k)| {
-                matches!(k.databases, Load::Waiting)
+                k.listing > 0
                     || k.is_recovering()
                     || k.open.values().any(|o| o.reading || o.details.values().any(|d| matches!(d, Load::Waiting)))
             })
@@ -1071,8 +1078,22 @@ impl Explorer {
             _ => t.foreground,
         };
         let (a, b, dragged) = (node.clone(), node.clone(), self.sql_name(&node));
+        let kind = match &node {
+            Node::Server(_) => "Server ",
+            Node::Database(_) => "Database ",
+            Node::Object(_, _, k) => spoken_kind(*k),
+            _ => "",
+        };
+        let spoken = format!("{kind}{name} {more}").trim_end().to_string();
+        let opens = self.hits.is_none() && self.can_open(&node);
         let row = div()
             .id(i)
+            .role(Role::TreeItem)
+            .aria_label(spoken)
+            .aria_level(usize::from(depth) + 1)
+            .aria_selected(selected)
+            .when(opens, |d| d.aria_expanded(self.expanded.contains(&node)))
+            .when(selected, |d| d.aria_active_descendant())
             .flex()
             .items_center()
             .gap_1()
@@ -1206,6 +1227,21 @@ fn parts(d: &Details, g: Group) -> Vec<(String, String)> {
     }
 }
 
+fn spoken_kind(k: Kind) -> &'static str {
+    match k {
+        Kind::Table => "Table ",
+        Kind::View => "View ",
+        Kind::Procedure => "Procedure ",
+        Kind::ScalarFunction | Kind::TableFunction => "Function ",
+        Kind::Clr => ".NET object ",
+        Kind::Trigger | Kind::DatabaseTrigger => "Trigger ",
+        Kind::TableType => "Table type ",
+        Kind::Type => "Type ",
+        Kind::Sequence => "Sequence ",
+        Kind::Synonym => "Synonym ",
+    }
+}
+
 impl Render for Explorer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
@@ -1257,6 +1293,8 @@ impl Render for Explorer {
             .child(
                 div()
                     .id("explorer")
+                    .role(Role::Tree)
+                    .aria_label("Objects")
                     .debug_selector(|| "explorer-list".into())
                     .flex_1()
                     .min_h_0()

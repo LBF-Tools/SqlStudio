@@ -1,8 +1,11 @@
 //! The main window: menu, toolbar, tabs and status bar.
 
+#[path = "measure.rs"]
+mod measure;
+
 use crate::ask::{ask, notice};
 use crate::commands::*;
-use crate::connect::{ConnectForm, FormEvent, Login};
+use crate::connect::{ConnectForm, FormEvent, Login, shade};
 use crate::explorer::{Explorer, ExplorerEvent, What};
 use crate::picker::{self, Item};
 use crate::query::{QueryTab, Status, TabEvent};
@@ -109,7 +112,14 @@ impl Workspace {
         let me = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| me.update(cx, |w, cx| w.may_close(window, cx)).unwrap_or(true));
         std::mem::take(&mut w.start.problems).into_iter().for_each(|p| notice(p, true, window, cx));
+        if !local::crash::fresh(&cx.global::<Shared>().folder).is_empty() {
+            let text = "The app failed the last time. A report is on this computer and was not sent: Help > Reports about failures.";
+            notice(text.into(), true, window, cx);
+        }
         w.restore(left, window, cx);
+        if let Some(file) = w.start.measure.take() {
+            measure::start(file, window, cx);
+        }
         let named = w.start.options.take().map(|o| w.form.read(cx).complete(Profile::from_options(&o)));
         let files = std::mem::take(&mut w.start.files);
         if files.is_empty() {
@@ -873,7 +883,7 @@ impl Workspace {
             .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_none().w(px(385.0)).child(self.menu.clone()))
+            .child(div().flex_none().w(px(435.0)).child(self.menu.clone()))
             .child(div().w(px(1.0)).h(px(16.0)).bg(cx.theme().border))
             .child(act("New query", "New query on this connection (Ctrl+N)").on_click(|_, w, cx| w.dispatch_action(Box::new(NewQuery), cx)))
             .child(
@@ -918,13 +928,18 @@ impl Workspace {
             } else {
                 ""
             };
-            let close = Button::new(("close", i)).label("x").xsmall().ghost().on_click(cx.listener(move |w, _, window, cx| {
-                cx.stop_propagation();
-                w.close(i, window, cx);
-            }));
+            let close = Button::new(("close", i)).label("x").accessibility_label(format!("Close {}", t.title)).xsmall().ghost().on_click(
+                cx.listener(move |w, _, window, cx| {
+                    cx.stop_propagation();
+                    w.close(i, window, cx);
+                }),
+            );
+            // Red is for production, whatever color was chosen.
+            let color = if t.is_production() { Some(danger) } else { t.login.as_ref().and_then(|l| l.profile.color).map(|c| shade(c, cx)) };
             Tab::new()
-                .when(t.is_production(), |b| b.prefix(div().pl_2().child(div().size(px(8.0)).rounded_full().bg(danger))))
+                .when_some(color, |b, color| b.prefix(div().pl_2().child(div().size(px(8.0)).rounded_full().bg(color))))
                 .label(format!("{}{mark}", t.title))
+                .aria_label(format!("{}{mark}{}", t.title, if t.is_production() { ", production" } else { "" }))
                 .suffix(close)
         });
         TabBar::new("tabs")
@@ -979,6 +994,17 @@ impl Workspace {
             .children(t.login.as_ref().map(|l| format!("{}{}", l.profile.server, version.map(|v| format!(" ({v})")).unwrap_or_default())))
             .children(encrypted)
     }
+}
+
+fn about() -> String {
+    format!(
+        "**{} {}**\n\nA light, fast client for SQL Server. The licenses of all libraries in it are in `LICENSES.txt` in the program's folder.\n\n{}",
+        crate::APP_NAME,
+        crate::crash::VERSION,
+        include_str!("../../../THIRD_PARTY_NOTICES.md")
+            .replacen("# Third-party code", "### Third-party code", 1)
+            .replace("\n## ", "\n#### ")
+    )
 }
 
 fn history_item(e: Entry, now: u64) -> Item<Entry> {
@@ -1063,6 +1089,20 @@ impl Render for Workspace {
                     w.activate((w.active + w.tabs.len() - 1) % w.tabs.len(), window, cx)
                 }
             }))
+            .on_action(|_: &UserGuide, window, cx| {
+                let guide = include_str!("../../../docs/USER_GUIDE.md");
+                viewer::read("User guide", guide.trim_start_matches("# User guide"), window, cx)
+            })
+            .on_action(|_: &About, window, cx| viewer::read(format!("About {}", crate::APP_NAME), &about(), window, cx))
+            .on_action(|_: &CheckUpdates, window, cx| crate::update::check(window, cx))
+            .on_action(|_: &CrashReports, window, cx| {
+                let folder = local::crash::folder(&cx.global::<Shared>().folder);
+                if folder.is_dir() {
+                    cx.open_with_system(&folder)
+                } else {
+                    notice("There are none. The app has not failed on this computer.".into(), false, window, cx)
+                }
+            })
             .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {
                 let theme = if cx.theme().is_dark() { "light" } else { "dark" };
                 if let Err(e) = Shared::set("theme", theme, cx) {
@@ -1694,6 +1734,161 @@ mod tests {
         assert_eq!(shown_key("ctrl-k ctrl-shift-f5"), "Ctrl+K, Ctrl+Shift+F5");
     }
 
+    /// What a screen reader is told: role and label of everything.
+    fn spoken(cx: &mut VisualTestContext) -> Vec<(String, String)> {
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = cx.update(|window, _| window.debug_a11y_tree_json()).unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let word = |n: &serde_json::Value, k: &str| n["aria"][k].as_str().unwrap_or("").to_string();
+        tree["nodes"].as_object().unwrap().values().map(|n| (word(n, "role"), word(n, "label"))).collect()
+    }
+    #[track_caller]
+    fn says(cx: &mut VisualTestContext, role: &str, label: &str) {
+        let all = spoken(cx);
+        assert!(all.iter().any(|x| x.0 == role && x.1.starts_with(label)), "{role} {label} is not in {all:#?}");
+    }
+
+    #[gpui::test]
+    fn a_screen_reader_hears_what_is_chosen(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        run(&w, "PRINT 'hello'; SELECT 5 AS id, CAST(NULL AS int) AS price UNION ALL SELECT 6, 7", cx);
+        press("f6 ctrl-home", cx);
+        says(cx, "Grid", "Results, 2 rows, 2 columns");
+        says(cx, "GridCell", "5, id, row 1");
+        press("right", cx);
+        says(cx, "GridCell", "NULL, price, row 1");
+        says(cx, "Button", "Close ");
+
+        says(cx, "TreeItem", &format!("Database {name}"));
+        cx.simulate_keystrokes("ctrl-l");
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).plan_view().is_some());
+        let plan = tab(&w, cx).read_with(cx, |t, _| t.plan_view().cloned()).unwrap();
+        plan.update_in(cx, |p, window, cx| p.focus(window, cx));
+        press("home", cx);
+        says(cx, "TreeItem", "Constant Scan, 100% of the cost, 2 rows");
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn blocks_can_be_folded(cx: &mut TestAppContext) {
+        let (w, cx) = open("BEGIN\n  SELECT 1\nEND\nSELECT 2", false, cx);
+        let palette = |name: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("ctrl-shift-p");
+            assert!(dialog(cx));
+            cx.simulate_input(name);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        };
+        palette("fold everything", cx);
+        // The caret goes over what is folded away.
+        cx.simulate_keystrokes("ctrl-home down end");
+        let line = |cx: &mut VisualTestContext| tab(&w, cx).read_with(cx, |t, cx| t.editor.read(cx).cursor_position().line);
+        assert!(line(cx) >= 2, "{}", line(cx));
+        palette("unfold everything", cx);
+        cx.simulate_keystrokes("ctrl-home down end");
+        assert_eq!(line(cx), 1);
+        assert_eq!(text(&w, cx), "BEGIN\n  SELECT 1\nEND\nSELECT 2");
+    }
+
+    #[gpui::test]
+    fn help_and_contrast_are_there(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        folder.file("settings.json", r#"{"theme": "contrast"}"#);
+        let (_, cx) = open_in(&folder, "", false, cx);
+        cx.update(|window, cx| {
+            crate::apply_theme(Some(window), cx);
+            assert_eq!((cx.theme().background, cx.theme().foreground), (Hsla::from(rgb(0)), Hsla::from(rgb(0xFFFFFF))));
+        });
+        cx.simulate_keystrokes("f1");
+        wait_for_dialog(cx);
+        cx.simulate_keystrokes("escape");
+        assert!(!dialog(cx));
+        assert!(about().contains(crate::APP_NAME) && about().contains("MIT"));
+    }
+
+    /// Needs some minutes and a server of its own, which it stops and removes:
+    /// `cargo test -p app -- --ignored fifty_tabs --nocapture`.
+    #[gpui::test]
+    #[ignore = "slow, and makes a LocalDB instance"]
+    fn fifty_tabs_live_through_a_restart_of_the_server(cx: &mut TestAppContext) {
+        const TABS: usize = 50;
+        const NAME: &str = "AppSoakTest";
+        let local_db = |args: &[&str]| {
+            let out = std::process::Command::new("sqllocaldb").args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+        };
+        // Left by a run that failed.
+        for args in [&["stop", NAME, "-k"][..], &["delete", NAME]] {
+            let _ = std::process::Command::new("sqllocaldb").args(args).output();
+        }
+        local_db(&["create", NAME, "-s"]);
+        let folder = Folder::new();
+        let mut o = Options::new(format!(r"(localdb)\{NAME}"));
+        (o.database, o.encryption, o.connect_timeout) = ("tempdb".into(), Encryption::Optional, 60);
+        let (w, cx) = start(&folder, Start { options: Some(o), ..Default::default() }, cx);
+        wait(&w, cx, |w, _| !w.connecting && !w.tabs.is_empty());
+        for i in 1..TABS {
+            cx.simulate_keystrokes("ctrl-n");
+            wait(&w, cx, |w, cx| w.tabs.len() == i + 1 && w.tabs[i].read(cx).status == Status::Ready);
+        }
+        let everywhere = |sql: &str, cx: &mut VisualTestContext| {
+            for i in 0..TABS {
+                w.update_in(cx, |w, window, cx| w.activate(i, window, cx));
+                set_text(&w, sql, cx);
+                cx.simulate_keystrokes("f5");
+            }
+        };
+        let done = |w: &Workspace, cx: &App| w.tabs.iter().all(|t| t.read(cx).status != Status::Running && t.read(cx).outcome().is_some());
+        let outcomes =
+            |cx: &mut VisualTestContext| w.read_with(cx, |w, cx| w.tabs.iter().map(|t| t.read(cx).outcome()).collect::<Vec<_>>());
+        let mut memory = vec![];
+        let rounds = std::env::var("SOAK_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(12);
+        for round in 0..rounds {
+            everywhere("SELECT TOP 20000 a.object_id, a.name, b.name AS other FROM sys.all_columns a CROSS JOIN sys.all_objects b", cx);
+            wait_for(300, &w, cx, done);
+            assert_eq!(outcomes(cx), vec![Some(Outcome::Completed); TABS]);
+            memory.push(crate::bench::private_mb());
+            println!("round {round}: {} MB", memory[round]);
+        }
+        // The first rounds fill what is kept for later.
+        if rounds > 5 {
+            assert!(memory[rounds - 1] < memory[4] + memory[4] / 10 + 20, "memory grows: {memory:?}");
+        }
+
+        // Half of them are at work when the server goes away.
+        for i in 0..TABS / 2 {
+            w.update_in(cx, |w, window, cx| w.activate(i, window, cx));
+            set_text(&w, "WAITFOR DELAY '00:05:00'", cx);
+            cx.simulate_keystrokes("f5");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        local_db(&["stop", NAME, "-k"]);
+        // The idle ones notice it as well.
+        wait_for(60, &w, cx, |w, cx| w.tabs.iter().all(|t| t.read(cx).status == Status::Offline));
+        for i in 0..TABS {
+            assert!(!w.read_with(cx, |w, cx| w.tabs[i].read(cx).text(cx)).is_empty(), "the text is still there");
+        }
+        // LocalDB starts again when somebody connects.
+        everywhere("SELECT 7 AS n", cx);
+        let began = Instant::now();
+        wait_for(180, &w, cx, |w, cx| {
+            let back = w.tabs.iter().filter(|t| t.read(cx).row_count(cx) == Some(1)).count();
+            if began.elapsed() > Duration::from_secs(100) {
+                let all: Vec<_> = w.tabs.iter().map(|t| (t.read(cx).status, t.read(cx).outcome(), t.read(cx).message_text())).collect();
+                panic!("only {back} tabs are back: {all:#?}");
+            }
+            back == TABS && done(w, cx)
+        });
+        println!("all back after {:?}", began.elapsed());
+        assert_eq!(outcomes(cx), vec![Some(Outcome::Completed); TABS]);
+        println!("after the restart: {} MB", crate::bench::private_mb());
+        w.update(cx, |w, _| w.tabs.clear());
+        cx.run_until_parked();
+        local_db(&["stop", NAME, "-k"]);
+        local_db(&["delete", NAME]);
+    }
+
     #[gpui::test]
     fn shortcuts_come_from_the_settings(cx: &mut TestAppContext) {
         let folder = Folder::new();
@@ -1742,12 +1937,19 @@ mod tests {
         let (now, n) =
             (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let name = format!("app_test_{now}_{n}");
-        let script = format!(
-            "CREATE DATABASE {name};\nGO\nUSE {name};\nGO\nCREATE TABLE dbo.Orders (Id int IDENTITY PRIMARY KEY, Customer nvarchar(50) NULL);\n\
+        // First alone: otherwise, if it fails, the rest would end up in tempdb and
+        // disturb every later run. Only one can copy `model` at a time.
+        for _ in 0..5 {
+            run(&w, &format!("CREATE DATABASE {name};\nGO\nUSE {name};"), cx);
+            if tab(&w, cx).read_with(cx, |t, _| t.database == name) {
+                break;
+            }
+        }
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.database.clone()), name, "{:?}", messages(&w, cx));
+        let script = "CREATE TABLE dbo.Orders (Id int IDENTITY PRIMARY KEY, Customer nvarchar(50) NULL);\n\
              INSERT dbo.Orders VALUES (N'One'), (N'Two');\nGO\nCREATE PROC dbo.GetOrders @Id int AS SELECT * FROM dbo.Orders WHERE Id = @Id;\nGO\n\
-             CREATE VIEW dbo.Names AS SELECT Customer FROM dbo.Orders;"
-        );
-        run(&w, &script, cx);
+             CREATE VIEW dbo.Names AS SELECT Customer FROM dbo.Orders;";
+        run(&w, script, cx);
         assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(&w, cx));
         quiet(&w, cx);
         (name, w, cx)

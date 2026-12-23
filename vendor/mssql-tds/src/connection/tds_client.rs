@@ -1598,6 +1598,16 @@ impl TdsClient {
         self.transport.connection_known_dead()
     }
 
+    /// LOCAL PATCH (idle check): asks the operating system whether an idle
+    /// connection is still there, without sending anything. Only for use between
+    /// requests.
+    pub fn probe_connection_dead(&mut self) -> bool {
+        if !self.transport.connection_known_dead() && self.transport.is_connection_dead() {
+            self.transport.mark_known_dead();
+        }
+        self.transport.connection_known_dead()
+    }
+
     /// Marks the connection known-dead so [`is_connection_dead`] reports it
     /// without touching the socket. A caller that observes the session in an
     /// unrecoverable state — e.g. a connection-pool reset that failed partway —

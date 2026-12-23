@@ -18,6 +18,8 @@
 }
 ```
 
+`theme` is `dark`, `light` or `contrast`. If Windows has a contrast theme when the app starts, `contrast` is used whatever this says.
+
 - **`keys`**: a shortcut and the command it runs. `null` turns a shortcut off. Two steps are written with a space: `ctrl-k ctrl-c`.
 - **`query_shortcuts`**: a shortcut and the SQL it runs. `{name}` becomes the name at the caret as quoted text, and `{selection}` the selected text as it is. Built in: `alt-f1` (sp_help), `ctrl-1` (sp_who), `ctrl-2` (sp_lock).
 - **`snippets`**: type the word and press Tab. `$1`, `$2` and so on are the places Tab goes to next, in the order they appear. Built in: ssf, st1, scf, ii, upd, dlf, ij, lj, cte, btr, trc, tmp.
@@ -45,6 +47,8 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `upper-case` | Upper case | `ctrl-shift-u` |
 | `lower-case` | Lower case | `ctrl-shift-l` |
 | `format` | Format | `ctrl-k ctrl-d` |
+| `fold-all` | Fold everything |  |
+| `unfold-all` | Unfold everything |  |
 | `suggest` | Suggest | `ctrl-j`, `ctrl-space` |
 | `parameter-info` | Parameter help | `ctrl-shift-space` |
 | `quick-info` | Details of the name at the caret | `ctrl-k ctrl-i` |
@@ -113,3 +117,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `next-tab` | Next tab | `ctrl-tab` |
 | `previous-tab` | Previous tab | `ctrl-shift-tab` |
 | `theme` | Dark or light |  |
+| `guide` | User guide | `f1` |
+| `check-updates` | Check for updates |  |
+| `crash-reports` | Reports about failures |  |
+| `about` | About |  |

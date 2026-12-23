@@ -25,6 +25,13 @@ unsafe extern "system" {
     fn K32GetProcessMemoryInfo(process: isize, memory: *mut Memory, size: u32) -> i32;
 }
 
+pub fn private_mb() -> usize {
+    let mut m = Memory { size: size_of::<Memory>() as u32, ..Default::default() };
+    // SAFETY: the pointer is to a local value of the documented size.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.size) };
+    m.private >> 20
+}
+
 /// Writes "milliseconds since the process started, private MB" once two frames
 /// are on screen, then exits.
 pub fn after_first_frames(file: PathBuf, window: &mut Window) {
@@ -32,15 +39,13 @@ pub fn after_first_frames(file: PathBuf, window: &mut Window) {
         window.refresh();
         window.on_next_frame(move |_, _| {
             let (mut created, mut now, mut other) = (0u64, 0u64, [0u64; 3]);
-            let mut m = Memory { size: size_of::<Memory>() as u32, ..Default::default() };
             // SAFETY: every pointer is to a local value of the documented size.
             unsafe {
                 GetSystemTimePreciseAsFileTime(&mut now);
                 let [a, b, c] = &mut other;
                 GetProcessTimes(GetCurrentProcess(), &mut created, a, b, c);
-                K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.size);
             }
-            let line = format!("{},{}", now.saturating_sub(created) / 10_000, m.private >> 20);
+            let line = format!("{},{}", now.saturating_sub(created) / 10_000, private_mb());
             let _ = std::fs::write(&file, line);
             std::process::exit(0);
         });

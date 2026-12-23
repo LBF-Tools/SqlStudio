@@ -169,6 +169,10 @@ impl Grid {
         (!parts.is_empty()).then(|| parts.join("   "))
     }
 
+    pub fn shown_place(&self) -> (u64, f64) {
+        (self.row, self.x)
+    }
+
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
     }
@@ -415,6 +419,25 @@ impl Grid {
             f.only = false;
         }
         self.rearrange(cx);
+    }
+
+    /// The chosen cell for a screen reader: value, column, row.
+    fn spoken(&self) -> Option<impl IntoElement + use<>> {
+        let (row, column) = self.head;
+        if self.anchor.is_none() || row >= self.shown_rows() || column >= self.set.columns().len() {
+            return None;
+        }
+        let value = self.now((row, column)).unwrap_or_else(|_| Some("not readable".into()));
+        let value = value.map_or("NULL".into(), |v| if v.is_empty() { "empty".into() } else { v.chars().take(500).collect::<String>() });
+        let name = shown_name(&self.set.columns()[column].name);
+        let y = HEAD + (row as f64 - self.row as f64) as f32 * ROW - self.offset;
+        let (x, w) = (self.gutter() + (self.edges[column] - self.x) as f32, (self.edges[column + 1] - self.edges[column]) as f32);
+        Some(crate::shared::spoken(
+            "current-cell",
+            Role::GridCell,
+            format!("{value}, {name}, row {}", grouped(row + 1)),
+            rect(x, y, w, ROW),
+        ))
     }
 
     fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -873,9 +896,16 @@ impl Render for Grid {
         let typing = self.can_edit().then(|| (self.focus.clone(), cx.entity()));
         let resizing = matches!(self.drag, Some(Drag::Column { .. }));
         let me = cx.entity().downgrade();
+        let (all_rows, all_columns) = (self.shown_rows(), self.set.columns().len());
+        let spoken = if window.is_a11y_active() { self.spoken() } else { None };
         let cells =
             div()
                 .id("cells")
+                .relative()
+                .role(Role::Grid)
+                .aria_label(format!("Results, {} rows, {all_columns} columns", grouped(all_rows)))
+                .aria_row_count(all_rows as usize)
+                .aria_column_count(all_columns)
                 .debug_selector(|| "grid-cells".into())
                 .size_full()
                 .key_context("Grid")
@@ -963,6 +993,7 @@ impl Render for Grid {
                     )
                     .size_full(),
                 )
+                .children(spoken)
                 .context_menu(move |menu, _, cx| match me.upgrade() {
                     Some(g) if g.read(cx).edits.is_some() => g.read(cx).edit_menu(menu),
                     Some(g) => g.read(cx).menu(menu),
@@ -1018,6 +1049,9 @@ impl Painter {
         // A grid scrolled out of the results list costs nothing.
         if !window.content_mask().bounds.intersects(&b) {
             return;
+        }
+        if self.rows > 0 {
+            self.data.set().mark_shown();
         }
         let t = cx.theme();
         let (back, fore, dim, line, head, pick) = (t.background, t.foreground, t.muted_foreground, t.border, t.table_head, t.selection);

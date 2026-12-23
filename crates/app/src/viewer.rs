@@ -2,6 +2,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -26,6 +27,17 @@ pub fn open(title: String, text: String, window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |d, window, _| {
         let height = window.viewport_size().height * 0.7;
         d.title(title.clone()).w(px(900.0)).child(div().h(height).child(viewer.clone()))
+    });
+}
+
+/// Shows a text of our own to read.
+pub fn read(title: impl Into<SharedString>, text: &str, window: &mut Window, cx: &mut App) {
+    let (title, text) = (title.into(), SharedString::from(text.to_string()));
+    window.open_dialog(cx, move |d, window, _| {
+        let height = window.viewport_size().height * 0.7;
+        d.title(title.clone())
+            .w(px(820.0))
+            .child(div().id("read").h(height).overflow_y_scroll().child(TextView::markdown("text", text.clone()).selectable(true)))
     });
 }
 

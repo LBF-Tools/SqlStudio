@@ -6,6 +6,8 @@ mod assist;
 mod bench;
 mod commands;
 mod connect;
+mod contrast;
+mod crash;
 mod edit;
 mod explorer;
 mod generate;
@@ -16,6 +18,7 @@ mod plan_view;
 mod query;
 mod row_editor;
 mod shared;
+mod update;
 mod viewer;
 mod workspace;
 
@@ -43,6 +46,8 @@ pub struct Start {
     pub problems: Vec<String>,
     /// Measure the launch, write it here and exit (`-bench`).
     pub bench: Option<PathBuf>,
+    /// Measure everything else in the same way (`-measure`).
+    pub measure: Option<PathBuf>,
 }
 
 impl Start {
@@ -56,6 +61,9 @@ impl Start {
                 "-E" => {}
                 "-C" => trust = true,
                 "-run" => s.run = true,
+                // To see that reports work, also in a finished build.
+                "-fail" => panic!("asked to fail with \"a secret\""),
+                "-measure" => s.measure = args.next().map(Into::into),
                 "-bench" => s.bench = args.next().map(Into::into),
                 file => s.files.push(file.into()),
             }
@@ -73,11 +81,12 @@ impl Start {
 
 /// Dark or light, as the settings say.
 pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
-    let mode = match Shared::settings(cx).theme {
-        local::Theme::Dark => ThemeMode::Dark,
-        local::Theme::Light => ThemeMode::Light,
-    };
+    let theme = Shared::settings(cx).theme;
+    let mode = if theme == local::Theme::Light { ThemeMode::Light } else { ThemeMode::Dark };
     Theme::change(mode, window, cx);
+    if theme == local::Theme::Contrast || contrast::windows_wants_it() {
+        contrast::apply(cx);
+    }
 }
 
 // Pictures the UI kit draws in its own buttons and menus.
@@ -105,12 +114,29 @@ gpui_kit::assets::icon_assets!(
     ]
 );
 
+/// People who write SQL often have a build running beside it. This thread has
+/// little to do, so it may go first; the ones that read results stay as usual.
+fn stay_responsive() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    }
+    const ABOVE_NORMAL: i32 = 1;
+    // SAFETY: takes no pointers. If it fails, nothing changes.
+    unsafe { SetThreadPriority(GetCurrentThread(), ABOVE_NORMAL) };
+}
+
 fn main() {
+    let data = profiles::data_folder().unwrap_or_else(|_| std::env::temp_dir());
+    crash::watch(data.clone());
+    update::finish_install();
     let mut start = Start::read(std::env::args().skip(1));
+    stay_responsive();
     let engine = Engine::new().expect("Windows could not start the network threads");
     gpui_kit::application().with_assets(Icons).run(move |cx| {
         gpui_kit::init(cx);
-        let problem = Shared::load(profiles::data_folder().unwrap_or_else(|_| std::env::temp_dir()), cx);
+        let problem = Shared::load(data, cx);
         apply_theme(None, cx);
         let settings = Shared::settings(cx).clone();
         start.problems.extend(problem);

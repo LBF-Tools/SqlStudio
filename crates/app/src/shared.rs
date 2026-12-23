@@ -61,3 +61,11 @@ impl Shared {
             .detach();
     }
 }
+
+/// Says to a screen reader what is chosen in something that is painted by hand,
+/// and where it is. Nothing is seen of it.
+pub fn spoken(id: &'static str, role: gpui_kit::Role, text: String, at: gpui_kit::Bounds<gpui_kit::Pixels>) -> impl gpui_kit::IntoElement {
+    use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _, Styled as _};
+    let it = gpui_kit::div().id(id).absolute().left(at.origin.x).top(at.origin.y).w(at.size.width).h(at.size.height);
+    it.role(role).aria_label(text).aria_active_descendant()
+}

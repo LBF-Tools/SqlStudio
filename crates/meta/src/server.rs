@@ -109,9 +109,16 @@ impl Server {
     pub async fn databases(&self) -> Result<Vec<Database>, Error> {
         // LocalDB and Express close databases that nobody uses, and asking about
         // access opens them again, one after another. So those are not asked
-        // about; if one cannot be entered, opening it says so.
+        // about; if one cannot be entered, opening it says so. Asking goes into
+        // each database, where it can deadlock with somebody who changes or
+        // drops it. Administrators may enter all of them, so it is not asked.
         const SQL: &str = "SELECT name, CASE WHEN database_id <= 4 THEN 1 ELSE 0 END AS system, LOWER(state_desc) AS state, \
-            CASE WHEN state <> 0 THEN 0 WHEN is_auto_close_on = 1 AND is_cleanly_shutdown = 1 THEN 1 ELSE HAS_DBACCESS(name) END AS access FROM sys.databases WHERE source_database_id IS NULL ORDER BY name";
+            CASE WHEN state <> 0 THEN 0 WHEN is_auto_close_on = 1 AND is_cleanly_shutdown = 1 THEN 1 \
+            WHEN IS_SRVROLEMEMBER('sysadmin') = 1 THEN 1 ELSE HAS_DBACCESS(name) END AS access FROM sys.databases WHERE source_database_id IS NULL ORDER BY name";
+        // Names alone are hardly ever locked. A database that turns out to be
+        // closed says so when it is opened.
+        const NAMES_ONLY: &str = "SELECT name, CASE WHEN database_id <= 4 THEN 1 ELSE 0 END AS system, 'online' AS state, 1 AS access \
+            FROM sys.databases WHERE source_database_id IS NULL ORDER BY name";
         // Not `master`: a contained user may only enter their own database.
         let mut lease = self.lease(&self.options.database).await?;
         // The question about access is refused nearly always while someone creates
@@ -119,11 +126,12 @@ impl Server {
         // The rest is only locked for a moment.
         let locked = |t: &Result<Vec<Table>, Error>| matches!(t, Err(Error::Server(m)) if m.iter().any(|m| m.number == LOCKED));
         let mut t = lease.query(&format!("SET LOCK_TIMEOUT 500; {SQL}; SET LOCK_TIMEOUT 5000;")).await;
-        for _ in 0..6 {
+        for i in 0..8 {
             if !locked(&t) {
                 break;
             }
-            t = lease.query(&format!("SET LOCK_TIMEOUT 5000; {};", SQL.replace("HAS_DBACCESS(name)", "1"))).await;
+            let sql = if i < 2 { SQL.replace("HAS_DBACCESS(name)", "1") } else { NAMES_ONLY.into() };
+            t = lease.query(&format!("SET LOCK_TIMEOUT {}; {sql}; SET LOCK_TIMEOUT 5000;", if i < 2 { 1500 } else { 5000 })).await;
         }
         let t = t?;
         let rows = t.first().map(|t| t.rows().collect::<Vec<_>>()).unwrap_or_default();

@@ -1,6 +1,6 @@
 # Third-party code
 
-Libraries that are used unchanged are listed in `Cargo.lock`, each under its own license. This file is about code and data that were copied or ported.
+Libraries that are used unchanged are listed in `Cargo.lock`, each under its own license. `cargo xtask licenses` collects their texts; the installer brings them as `LICENSES.txt`. This file is about code and data that were copied or ported.
 
 ## Performance Studio
 

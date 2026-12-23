@@ -210,7 +210,18 @@ impl Connection {
         };
         c.encryption_options.trust_server_certificate = o.trust_certificate;
         let connecting = cancel.forward(None);
-        let mut client = TdsConnectionProvider {}.create_client(c, &o.server, Some(&connecting.handle)).await?;
+        // The driver waits 5 seconds for a busy pipe, however long it was given.
+        let patience = Instant::now() + Duration::from_secs(o.connect_timeout.into());
+        let mut client = loop {
+            match (TdsConnectionProvider {}).create_client(c.clone(), &o.server, Some(&connecting.handle)).await {
+                Err(Driver::Io(e))
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        && e.to_string().starts_with("Named pipe")
+                        && Instant::now() < patience
+                        && !cancel.is_cancelled() => {}
+                r => break r?,
+            }
+        };
         let settings = format!("{SESSION_SETTINGS} SET ARITHABORT {};", if o.like_application { "OFF" } else { "ON" });
         client.execute(settings, ()).await?;
         client.close_query().await?;
@@ -363,6 +374,12 @@ impl Connection {
     /// A hint; confirm with `@@TRANCOUNT` before acting on it.
     pub fn in_transaction(&self) -> bool {
         self.client.has_active_transaction()
+    }
+
+    /// Looks whether the connection went away while nothing was running. Sends
+    /// nothing, and does not wait.
+    pub fn went_away(&mut self) -> bool {
+        self.client.probe_connection_dead()
     }
 
     pub fn is_dead(&self) -> bool {

@@ -23,6 +23,8 @@ actions!(
         UpperCase,
         LowerCase,
         ExpandSnippet,
+        FoldAll,
+        UnfoldAll,
         Suggest,
         ParameterInfo,
         QuickInfo,
@@ -90,7 +92,11 @@ actions!(
         ShowPalette,
         NextTab,
         PreviousTab,
-        ToggleTheme
+        ToggleTheme,
+        UserGuide,
+        About,
+        CheckUpdates,
+        CrashReports
     ]
 );
 
@@ -158,6 +164,8 @@ pub const COMMANDS: &[Command] = commands! {
         "upper-case" "Upper case" UpperCase ["ctrl-shift-u"] separate;
         "lower-case" "Lower case" LowerCase ["ctrl-shift-l"];
         "format" "Format" FormatSql ["ctrl-k ctrl-d"];
+        "fold-all" "Fold everything" FoldAll [];
+        "unfold-all" "Unfold everything" UnfoldAll [];
         "suggest" "Suggest" Suggest ["ctrl-j" "ctrl-space"] separate;
         "parameter-info" "Parameter help" ParameterInfo ["ctrl-shift-space"];
         "quick-info" "Details of the name at the caret" QuickInfo ["ctrl-k ctrl-i"];
@@ -247,9 +255,15 @@ pub const COMMANDS: &[Command] = commands! {
         "previous-tab" "Previous tab" PreviousTab ["ctrl-shift-tab"];
         "theme" "Dark or light" ToggleTheme [] separate;
     }
+    "Help" Anywhere {
+        "guide" "User guide" UserGuide ["f1"];
+        "check-updates" "Check for updates" CheckUpdates [] separate;
+        "crash-reports" "Reports about failures..." CrashReports [];
+        "about" "About" About [];
+    }
 };
 
-const MENUS: [&str; 7] = ["File", "Edit", "Query", "Results", "Rows", "Objects", "View"];
+const MENUS: [&str; 8] = ["File", "Edit", "Query", "Results", "Rows", "Objects", "View", "Help"];
 
 fn contexts(s: Scope) -> &'static [Option<&'static str>] {
     match s {

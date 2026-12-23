@@ -49,6 +49,8 @@ fn listen(rx: &mut UnboundedReceiver<Update>) -> (Vec<String>, Outcome) {
             Update::Results(r) => out.push(format!("results {}", r.columns()[0].name)),
             Update::Message(n) => out.push(n.heading().unwrap_or(n.message.text)),
             Update::Finished { outcome, .. } => return (out, outcome),
+            // Noticed before the next script was sent.
+            Update::WentAway => return (out, Outcome::Lost),
             _ => {}
         }
     }
@@ -102,6 +104,33 @@ fn cancel_stops_the_whole_script_and_only_that_script() {
 }
 
 #[test]
+fn an_idle_connection_that_goes_away_is_noticed() {
+    let e = Engine::new().unwrap();
+    let ((a, mut rx_a), (b, mut rx_b)) = (open(&e), open(&e));
+    a.run(Script { text: "SELECT @@SPID AS id".into(), first_line: None, mode: Mode::Run });
+    let mut id = String::new();
+    loop {
+        match next(&mut rx_a) {
+            Update::Results(r) => {
+                while !r.is_finished() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                id = r.full_text(0, 0).unwrap().unwrap();
+            }
+            Update::Finished { .. } => break,
+            _ => {}
+        }
+    }
+    talk(&b, &mut rx_b, &format!("KILL {id}"), 0);
+    // Nothing is asked of it.
+    assert!(matches!(next(&mut rx_a), Update::WentAway));
+    assert!(rx_a.blocking_recv().is_none());
+    // The other one was idle for longer than it takes to look, and still works.
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(talk(&b, &mut rx_b, "PRINT 'here'", 0), (vec!["here".into()], Outcome::Completed));
+}
+
+#[test]
 fn a_lost_connection_ends_only_its_own_session() {
     let e = Engine::new().unwrap();
     let ((a, mut rx_a), (b, mut rx_b)) = (open(&e), open(&e));
@@ -119,7 +148,8 @@ fn a_lost_connection_ends_only_its_own_session() {
     while !matches!(next(&mut rx_a), Update::Finished { .. }) {}
     talk(&b, &mut rx_b, &format!("KILL {id}"), 0);
     let (got, outcome) = talk(&a, &mut rx_a, "SELECT 1", 0);
-    assert_eq!((got.len(), outcome), (1, Outcome::Lost));
+    // An error if it was sent, and none if the loss was noticed before.
+    assert!(got.len() <= 1 && outcome == Outcome::Lost, "{got:?} {outcome:?}");
     assert!(!a.run(Script { text: "SELECT 1".into(), ..Default::default() }) || rx_a.blocking_recv().is_none());
     assert_eq!(talk(&b, &mut rx_b, "SELECT 1 AS ok", 0).0, ["results ok"]);
 }
@@ -166,6 +196,8 @@ fn checking_the_syntax_runs_nothing() {
                 Update::Message(n) => out.push(n.heading().unwrap_or(n.message.text)),
                 Update::Results(_) => panic!("it ran"),
                 Update::Finished { outcome, .. } => return (out, outcome),
+                // Noticed before the next script was sent.
+                Update::WentAway => return (out, Outcome::Lost),
                 _ => {}
             }
         }

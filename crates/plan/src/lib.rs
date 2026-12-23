@@ -8,7 +8,6 @@ mod findings;
 mod layout;
 mod read;
 mod time;
-mod xml;
 
 pub use findings::count;
 pub use layout::Layout;

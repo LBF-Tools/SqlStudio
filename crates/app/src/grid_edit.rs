@@ -198,7 +198,7 @@ impl Grid {
     }
 
     /// The value of a cell with the changes.
-    fn now(&self, at: Place) -> std::io::Result<Option<String>> {
+    pub(super) fn now(&self, at: Place) -> std::io::Result<Option<String>> {
         let l = self.line(at.0);
         let Some(e) = &self.edits else { return self.view.full_text(at.0, at.1) };
         let new = match l {

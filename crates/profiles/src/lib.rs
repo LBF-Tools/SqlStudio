@@ -3,7 +3,10 @@
 //! The file holds everything except passwords, so it is safe to read, copy or
 //! back up. Passwords go to Windows Credential Manager under the profile's ID.
 
+mod import;
 mod secret;
+
+pub use import::{Imported, import, known_files};
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
@@ -21,6 +24,10 @@ pub struct Profile {
     pub id: String,
     /// Shown in the list. Empty means show the server.
     pub name: String,
+    /// Heading in the list.
+    pub group: String,
+    /// Marks the tabs of this connection.
+    pub color: Option<Color>,
     pub server: String,
     pub database: String,
     /// `None` signs in with Windows.
@@ -34,6 +41,58 @@ pub struct Profile {
     pub no_history: bool,
     /// Seconds since 1970, for sorting by last use.
     pub last_used: u64,
+}
+
+/// Red is left out, because it means production.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Color {
+    Blue,
+    Green,
+    Yellow,
+    Purple,
+    Gray,
+}
+
+impl Color {
+    pub const ALL: [Self; 5] = [Self::Blue, Self::Green, Self::Yellow, Self::Purple, Self::Gray];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Blue => "Blue",
+            Self::Green => "Green",
+            Self::Yellow => "Yellow",
+            Self::Purple => "Purple",
+            Self::Gray => "Gray",
+        }
+    }
+
+    /// Ours that is closest to `#A1634D` or to a name.
+    fn nearest(text: &str) -> Option<Self> {
+        if let Some(c) = Self::ALL.into_iter().find(|c| c.name().eq_ignore_ascii_case(text)) {
+            return Some(c);
+        }
+        let n = text.strip_prefix('#').filter(|h| h.len() == 6).and_then(|h| u32::from_str_radix(h, 16).ok())?;
+        let (r, g, b) = ((n >> 16 & 255) as f32, (n >> 8 & 255) as f32, (n & 255) as f32);
+        let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+        if most - least < 30.0 {
+            return Some(Self::Gray);
+        }
+        let hue = 60.0
+            * if most == r {
+                ((g - b) / (most - least)).rem_euclid(6.0)
+            } else if most == g {
+                (b - r) / (most - least) + 2.0
+            } else {
+                (r - g) / (most - least) + 4.0
+            };
+        Some(match hue as u32 {
+            20..=70 => Self::Yellow,
+            71..=165 => Self::Green,
+            166..=245 => Self::Blue,
+            _ => Self::Purple,
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -85,7 +144,8 @@ impl Profile {
         self.server.eq_ignore_ascii_case(&other.server)
     }
 
-    fn same_place(&self, other: &Self) -> bool {
+    /// The same server, database and user.
+    pub fn same_place(&self, other: &Self) -> bool {
         self.same_server(other) && self.database.eq_ignore_ascii_case(&other.database) && self.user == other.user
     }
 }
@@ -128,9 +188,7 @@ impl Profiles {
         match self.list.iter_mut().find(|p| p.same_place(&profile)) {
             Some(old) => {
                 profile.id.clone_from(&old.id);
-                if profile.name.is_empty() {
-                    profile.name.clone_from(&old.name);
-                }
+
                 *old = profile.clone();
             }
             None => {
@@ -147,6 +205,27 @@ impl Profiles {
             (Some(user), Some(p)) => secret::write(&profile.id, user, p),
             _ => Ok(()),
         }
+    }
+
+    /// Adds connections from elsewhere. Those that are here already stay as they
+    /// are. Returns how many were new.
+    pub fn add(&mut self, all: Vec<Profile>) -> io::Result<usize> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let before = self.list.len();
+        for (i, mut p) in all.into_iter().enumerate() {
+            if self.list.iter().any(|x| x.same_place(&p)) {
+                continue;
+            }
+            if let Some((production, no_history)) = self.marks(&p.server) {
+                (p.production, p.no_history) = (production, no_history);
+            }
+            p.id = format!("{:x}-{:x}-{i}", now.as_nanos(), std::process::id());
+            self.list.push(p);
+        }
+        if self.list.len() > before {
+            self.save()?;
+        }
+        Ok(self.list.len() - before)
     }
 
     /// Forgets a connection and its password.
@@ -176,6 +255,10 @@ impl Profiles {
         let place = self.list.iter().filter(|p| p.same_server(profile) && p.user == profile.user);
         let found = place.max_by_key(|p| p.same_place(profile))?;
         profile.no_history = found.no_history;
+        if found.same_place(profile) {
+            (profile.name, profile.group) = (found.name.clone(), found.group.clone());
+        }
+        profile.color = profile.color.or(found.color);
         self.password(&found.id)
     }
 
@@ -253,9 +336,13 @@ mod tests {
         let t = Temp::new("again");
         let mut p = Profiles::open(&t.0).unwrap();
         p.remember(Profile { name: "Shop".into(), ..sql("one") }, None).unwrap();
-        p.remember(sql("ONE"), None).unwrap();
+        p.remember(Profile { name: "Store".into(), ..sql("ONE") }, None).unwrap();
         let p = Profiles::open(&t.0).unwrap();
-        assert_eq!((p.list().len(), p.list()[0].title()), (1, "Shop"));
+        assert_eq!((p.list().len(), p.list()[0].title()), (1, "Store"));
+        // From the command line or a draft, where there is no name.
+        let mut again = sql("one");
+        p.complete(&mut again);
+        assert_eq!(again.title(), "Store");
     }
 
     #[test]

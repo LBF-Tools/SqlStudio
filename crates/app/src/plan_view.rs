@@ -488,6 +488,23 @@ impl PlanView {
             .into_any_element()
     }
 
+    /// The chosen operator for a screen reader.
+    fn spoken(&self) -> Option<impl IntoElement + use<>> {
+        let (s, i) = (self.statement()?, self.selected?);
+        let n = &s.nodes[i];
+        let mut text = format!("{}, {}", n.physical, amount(s, n));
+        if let Some(o) = &n.object {
+            text += &format!(", on {}", o.title());
+        }
+        text += &format!(", {} rows", count(n.actual.as_ref().map_or(n.estimated_total().round(), |a| a.rows)));
+        for f in &n.findings {
+            text += &format!(". {}", f.title);
+        }
+        let (c, r) = self.layout.cells[i];
+        let (x, y) = (self.at.0 + (MARGIN + c as f32 * PLACE.0) * self.zoom, self.at.1 + (MARGIN + r as f32 * PLACE.1) * self.zoom);
+        Some(crate::shared::spoken("current-operator", Role::TreeItem, text, rect(x, y, CARD.0 * self.zoom, CARD.1 * self.zoom)))
+    }
+
     fn picture(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(p) = self.places.get(self.shown) else { return div().into_any_element() };
         let painter = Painter {
@@ -502,6 +519,7 @@ impl PlanView {
         let area = self.area.clone();
         div()
             .id("plan-picture")
+            .relative()
             .debug_selector(|| "plan-picture".into())
             .size_full()
             .overflow_hidden()
@@ -559,6 +577,7 @@ impl PlanView {
                 cx.stop_propagation();
             }))
             .child(canvas(move |b, _, _| area.set(b), move |b, (), window, cx| painter.paint(b, window, cx)).size_full())
+            .children(self.spoken())
             .into_any_element()
     }
 
@@ -621,6 +640,9 @@ impl Render for PlanView {
             )
         });
         div()
+            .id("plan")
+            .role(Role::Tree)
+            .aria_label("Execution plan. The arrow keys move between operators.")
             .key_context("Plan")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| v.key(e, cx)))

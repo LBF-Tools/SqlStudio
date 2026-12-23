@@ -3,7 +3,10 @@ name = "plan"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Reads execution plans: operators, times, findings and where to draw them. No I/O, no dependencies."
+description = "Reads execution plans: operators, times, findings and where to draw them. No I/O."
+
+[dependencies]
+markup = { path = "../markup" }
 
 [lints]
 workspace = true

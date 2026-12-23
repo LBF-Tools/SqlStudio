@@ -1,8 +1,8 @@
 //! From XML to statements and operators.
 
 use crate::time::{EXCHANGE_SPILL, SPILL};
-use crate::xml::{Document, Element};
 use crate::{Finding, Memory, MissingIndex, Node, Object, Parameter, Plan, Severity, Statement, Thread, Time, Wait};
+use markup::{Document, Element};
 use std::sync::Arc;
 
 /// A detail as it is in the file, with a readable name.

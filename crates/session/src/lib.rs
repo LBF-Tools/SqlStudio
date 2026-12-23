@@ -121,6 +121,9 @@ pub enum Update {
         outcome: Outcome,
         elapsed: Duration,
     },
+    /// The connection went away while nothing was running, and the session is
+    /// over. A script that was given to it since then did not run.
+    WentAway,
     /// Something other than the user's script failed, such as changing the database.
     Refused(String),
 }
@@ -333,7 +336,28 @@ async fn work(
     let _ = updates.send(Update::Connected(Info { version: c.server_version(), encrypted: c.is_encrypted() }));
     let _ = updates.send(state(&c));
 
-    while let Some(request) = requests.recv().await {
+    let mut look = tokio::time::interval(LOOK_EVERY);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        // A server that restarts and a computer that slept are noticed here, not
+        // when the next query fails.
+        let request = tokio::select! {
+            biased;
+            r = requests.recv() => r,
+            _ = look.tick() => {
+                if c.went_away() {
+                    let _ = updates.send(Update::WentAway);
+                    return;
+                }
+                continue;
+            }
+        };
+        let Some(request) = request else { break };
+        if matches!(request, Request::Script(_)) && c.went_away() {
+            lock(&running).busy = false;
+            let _ = updates.send(Update::WentAway);
+            return;
+        }
         let script = match request {
             Request::Script(s) => s,
             Request::Quiet(sql) => {
@@ -436,6 +460,9 @@ async fn work(
     }
     c.close().await;
 }
+
+/// How often an idle connection is looked at. That costs nothing on the network.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
 
 /// Runs SQL of our own, and gives up when the server takes too long.
 async fn quietly(c: &mut Connection, sql: &str, abandoned: &mut watch::Receiver<bool>) -> Result<Vec<Event>, Error> {

@@ -1,7 +1,7 @@
-//! A small XML reader for plans.
+//! A small XML reader.
 //!
 //! It keeps what it understood when a file ends too early or has a mistake in
-//! it, because half a plan is still worth looking at.
+//! it, because half a file is often still worth looking at.
 
 use std::borrow::Cow;
 

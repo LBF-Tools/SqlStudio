@@ -5,6 +5,7 @@
 //! one statement never affects another.
 
 pub mod classify;
+pub mod fold;
 pub mod format;
 pub mod lexer;
 pub mod scope;
@@ -13,6 +14,7 @@ pub mod split;
 mod words;
 
 pub use classify::{Class, classify};
+pub use fold::folds;
 pub use format::{Refused, format};
 pub use lexer::{Kind, Token, lex};
 pub use scope::{Call, Completion, Context, Source, SourceKind, Star, call_at, complete, declared_at, star_at, written};

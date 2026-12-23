@@ -57,7 +57,7 @@ xtask          check, bench, seed, package
 Rules:
 
 - Only `app` may depend on GPUI. Everything else is testable without a window, and survives a UI change.
-- `tsql` and `plan` do no I/O at all.
+- `tsql`, `markup` and `plan` do no I/O at all.
 - Only `tds` may name a driver type.
 - Crate names carry no product name.
 
@@ -347,13 +347,19 @@ Left out on purpose:
 
 ### M7: release 1.0
 
-- [ ] Final name, icon and app ID (**user decision**)
-- [ ] Import connections from `.regsrvr`, Azure Data Studio and VS Code, without passwords
-- [ ] Velopack installer and updates; code signing (**user decision**, needs a certificate; unsigned installers trigger SmartScreen)
-- [ ] Local crash reports with secrets removed; nothing is sent without consent
-- [ ] Accessibility pass with Narrator and keyboard only; high contrast
-- [ ] Soak test: 50 tabs, sleep and resume, network loss, server restart
-- [ ] Third-party notices, user guide, and a measured comparison with a current SSMS 22 on the same machine
+- [ ] Final name, icon and app ID (**user decision**; each has one place, see docs/RELEASE.md)
+- [x] Import connections from `.regsrvr`, Azure Data Studio and VS Code, without passwords
+- [x] Velopack installer and updates (`cargo xtask package`)
+- [ ] Code signing (**user decision**, needs a certificate; unsigned installers trigger SmartScreen) and a place to publish updates
+- [x] Local crash reports with secrets removed; nothing is sent
+- [x] Names and roles for screen readers in everything painted by hand; contrast theme
+- [ ] A pass with Narrator itself, by hand (docs/RELEASE.md)
+- [x] Soak test: 50 tabs, server killed and started again
+- [ ] Sleep and resume, and network loss on a real network (LocalDB has none)
+- [x] Third-party notices and user guide
+- [ ] A measured comparison with a current SSMS 22 on the same machine (**user decision**: it has to be installed)
+- [x] What the 1.0 scope still lacked: names, groups and colours of connections, folding
+- [x] All budgets measured (`cargo xtask bench` and `measure`)
 
 **Exit:** every budget in PRODUCT.md passes on a clean Windows install. No known data-loss bug.
 
@@ -389,6 +395,18 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-23 | Administrators are not asked with `HAS_DBACCESS` whether they may enter each database. Asking goes into the database, and the server's log showed it deadlocking with people's own `ALTER DATABASE` and `DROP DATABASE`. Listing also takes half the time on a busy server |
+| 2026-12-23 | If the list of databases stays locked, the names alone are read. They were never refused, even with four connections creating databases all the time |
+| 2026-12-23 | A busy named pipe is waited for as long as the connect timeout says, not for the driver's 5 seconds |
+| 2026-12-23 | What people get is built with the profile `ship` (whole-program optimization, code for pictures and fonts made small): 27 MB instead of 41 MB. `bench` and `measure` use it too |
+| 2026-12-23 | Updates are fetched with the HTTP client of Windows, for its proxy and certificates, and because the updater's own costs 4 MB |
+| 2026-12-23 | An idle connection is looked at every 3 seconds without sending anything, so a restart of the server or a sleep of the computer shows at once. A script that could not be sent is still never repeated by itself: if a transaction was open before, the same text would now be committed at once |
+| 2026-12-23 | Third driver patch: the check of an idle connection looks at the next byte and no longer takes it. Below TLS one missing byte breaks the connection |
+| 2026-12-23 | The UI thread runs slightly above normal priority. With a build using 80% of the CPU beside it, the worst 1% of key presses went from 23 ms to 11 ms |
+| 2026-12-23 | New versions are only looked for when somebody asks, and where is given when the program is built. Without it, the app says that it cannot look |
+| 2026-12-23 | Crash reports keep the place of a failure and drop everything in quotes, because messages of failures can carry parts of a query |
+| 2026-12-23 | The small XML reader moved out of `plan` into `markup`, because the import of registered servers needs it too |
+| 2026-12-23 | A name belongs to one server, database and user. Choosing a saved connection and typing another server does not take the name along |
 | 2026-12-23 | Changes to rows are applied over a connection of their own, with `XACT_ABORT` and a lock timeout of 10 seconds. Any error at all undoes everything, even one that SQL Server would continue after |
 | 2026-12-23 | A trigger that runs `COMMIT` itself makes a part of the changes stay. A temp table made in the transaction shows it, because a rollback would remove it, and the user is told the truth |
 | 2026-12-23 | Tables without a key are read-only. A row that cannot be told apart could change its twin |

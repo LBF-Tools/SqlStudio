@@ -40,6 +40,9 @@ pub enum Theme {
     #[default]
     Dark,
     Light,
+    /// Black, white and strong colors. Also used when Windows has a contrast
+    /// theme.
+    Contrast,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

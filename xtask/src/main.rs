@@ -13,8 +13,12 @@ fn main() -> ExitCode {
         Some("setup") => setup(),
         Some("check") => check(),
         Some("bench") => bench(),
+        Some("measure") => measure(),
         Some("layers") => layers(),
-        _ => Err("usage: cargo xtask <setup|check|bench|layers>".into()),
+        Some("licenses") => licenses(&root().join("target/LICENSES.txt")),
+        Some("package") => package(),
+        Some("where") => address(&env::args().skip(2).collect::<Vec<_>>()),
+        _ => Err("usage: cargo xtask <setup|check|bench|measure|layers|licenses|package|where ADDRESS...>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -61,8 +65,7 @@ fn check() -> Res {
 /// Launches the release build and records the result in docs/bench.csv.
 fn bench() -> Res {
     const RUNS: usize = 12;
-    run("cargo", &["build", "--release", "-p", "app"])?;
-    let exe = root().join("target/release/app.exe");
+    let exe = build()?;
     let size = fs::metadata(&exe).map_err(|e| e.to_string())?.len();
     let out = env::temp_dir().join(format!("app-bench-{}.txt", std::process::id()));
     let (mut ms, mut mb) = (vec![], vec![]);
@@ -135,7 +138,7 @@ fn layers() -> Res {
             let allowed = match dependency {
                 d if d.starts_with("gpui") => name == "app",
                 "mssql-tds" => name == "tds",
-                _ => name != "tsql",
+                _ => !["tsql", "markup"].contains(&name.as_str()),
             };
             if !allowed {
                 broken.push(format!("{name} must not depend on {dependency}"));
@@ -163,4 +166,230 @@ mod tests {
         let m = "[package]\nname = \"x\"\n\n[dependencies]\n# gpui = no\ngpui-kit = \"1\"\ntds = { path = \"../tds\" }\n\n[dev-dependencies]\nmssql-tds = \"1\"\n";
         assert_eq!(super::dependencies(m).collect::<Vec<_>>(), ["gpui-kit", "tds"]);
     }
+}
+
+/// The texts of the licenses of everything that ends up in the program.
+fn licenses(to: &Path) -> Res {
+    let out = Command::new("cargo")
+        .args(["tree", "-p", "app", "-e", "normal", "--prefix", "none", "--no-dedupe", "-f", "{p}|{l}|{r}"])
+        .current_dir(root())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into());
+    }
+    let cargo = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(env::var_os("USERPROFILE")?).join(".cargo")))
+        .ok_or("no cargo folder")?;
+    let registries: Vec<PathBuf> =
+        fs::read_dir(cargo.join("registry/src")).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
+    let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(Into::into).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let (mut list, mut without) = (String::new(), vec![]);
+    // Text of a license, and who uses it. Many have the same.
+    let mut texts: Vec<(String, String, Vec<String>)> = vec![];
+    let sysroot = Command::new("rustc").args(["--print", "sysroot"]).current_dir(root()).output().map_err(|e| e.to_string())?;
+    let library = Path::new(String::from_utf8_lossy(&sysroot.stdout).trim()).join("share/doc/rust/licenses");
+    let mut add = |name: &str, dir: &Path| {
+        let mut any = false;
+        for f in fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|f| f.is_file()) {
+            let file = f.file_name().unwrap_or_default().to_string_lossy().to_uppercase();
+            if !["LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT"].iter().any(|k| file.contains(k))
+                || file.ends_with(".HTML")
+            {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&f) else { continue };
+            any = true;
+            let same: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            match texts.iter_mut().find(|t| t.0 == same) {
+                Some(t) => t.2.push(name.into()),
+                None => texts.push((same, text, vec![name.into()])),
+            }
+        }
+        any
+    };
+    for l in &lines {
+        let mut parts = l.split('|');
+        let (what, license, link) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let mut words = what.split(' ');
+        let (name, version) = (words.next().unwrap_or(""), words.next().unwrap_or("").trim_start_matches('v'));
+        let here = what.rsplit_once('(').map(|x| PathBuf::from(x.1.trim_end_matches(')'))).filter(|p| p.is_absolute());
+        // Our own crates.
+        if here.as_ref().is_some_and(|p| p.starts_with(root().join("crates"))) {
+            continue;
+        }
+        let dirs = here.map_or_else(|| registries.iter().map(|r| r.join(format!("{name}-{version}"))).collect(), |p| vec![p]);
+        let name = format!("{name} {version}");
+        list += &format!("{name}: {license} {link}\n");
+        if !dirs.iter().any(|d| add(&name, d)) {
+            without.push(format!("{name} ({license})"));
+        }
+    }
+    add("Rust standard library", &library);
+    let own = fs::read_to_string(root().join("THIRD_PARTY_NOTICES.md")).map_err(|e| e.to_string())?;
+    let mut text = format!("{own}\n\nLibraries\n=========\n\n{list}\n");
+    if !without.is_empty() {
+        text += &format!("These name their license but come without its text. The texts below apply: {}.\n", without.join(", "));
+    }
+    for (_, license, users) in &texts {
+        text += &format!("\n{}\n{}\n\n{}\n", "-".repeat(80), users.join(", "), license.trim());
+    }
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::write(to, &text).map_err(|e| e.to_string())?;
+    println!("{}: {} libraries, {} different texts, {} without a text", to.display(), list.lines().count(), texts.len(), without.len());
+    Ok(())
+}
+
+/// The part of a source file between two marks, such as the product name, so
+/// that there is only one place for it.
+fn read_const(file: &str, before: &str) -> Result<String, String> {
+    let text = fs::read_to_string(root().join(file)).map_err(|e| format!("{file}: {e}"))?;
+    let at = text.find(before).ok_or(format!("{file} has no {before}"))? + before.len();
+    text[at..].split('"').next().map(Into::into).ok_or(format!("{file} is not as expected"))
+}
+
+/// Builds the program as people get it. What is needed to read its crash reports
+/// with `cargo xtask where` goes to `target/symbols`.
+fn build() -> Result<PathBuf, String> {
+    run("cargo", &["build", "--profile", "ship", "-p", "app"])?;
+    let version = read_const("Cargo.toml", "version = \"")?;
+    let (built, symbols, exe) =
+        (root().join("target/ship/app.exe"), root().join("target/symbols"), root().join("target/ship/small/app.exe"));
+    fs::create_dir_all(&symbols).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root().join("target/ship/small")).map_err(|e| e.to_string())?;
+    fs::copy(&built, symbols.join(format!("{version}.exe"))).map_err(|e| e.to_string())?;
+    run("objcopy", &["--strip-all", &built.to_string_lossy(), &exe.to_string_lossy()])?;
+    Ok(exe)
+}
+
+/// Builds the installer into `target/installer`. Nothing is installed or sent.
+///
+/// `APP_UPDATES` is the address where new versions are published, and
+/// `APP_SIGN` what signtool.exe needs to sign with a certificate.
+fn package() -> Res {
+    const PACKER: &str = "1.2.161";
+    let name = read_const("crates/app/src/main.rs", "APP_NAME: &str = \"")?;
+    let id = read_const("crates/profiles/src/lib.rs", "APP_ID: &str = \"")?;
+    let version = read_const("Cargo.toml", "version = \"")?;
+    let vpk = root().join("target/tools/vpk");
+    if !vpk.join("vpk.exe").is_file() {
+        run("dotnet", &["tool", "install", "vpk", "--version", PACKER, "--tool-path", &vpk.to_string_lossy()])?;
+    }
+    let built = build()?;
+    let (folder, out) = (root().join("target/ship/files"), root().join("target/installer"));
+    for d in [&folder, &out] {
+        let _ = fs::remove_dir_all(d);
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    fs::copy(&built, folder.join(format!("{name}.exe"))).map_err(|e| e.to_string())?;
+    licenses(&folder.join("LICENSES.txt"))?;
+    let (dir, main, to) = (folder.to_string_lossy(), format!("{name}.exe"), out.to_string_lossy());
+    let mut args = vec![
+        "pack",
+        "-u",
+        &id,
+        "-v",
+        &version,
+        "-p",
+        &dir,
+        "-e",
+        &main,
+        "-o",
+        &to,
+        "--packTitle",
+        &name,
+        "--packAuthors",
+        &name,
+        "-r",
+        "win-x64",
+        "--shortcuts",
+        "StartMenuRoot",
+    ];
+    args.push("--skip-updates");
+    let icon = root().join("assets/app.ico");
+    let icon = icon.is_file().then(|| icon.to_string_lossy().to_string());
+    if let Some(i) = &icon {
+        args.extend(["-i", i]);
+    }
+    let sign = env::var("APP_SIGN").ok();
+    match &sign {
+        Some(s) => args.extend(["-n", s]),
+        None => println!("NOT SIGNED: Windows will warn about this installer. Set APP_SIGN to sign it."),
+    }
+    run(&vpk.join("vpk.exe").to_string_lossy(), &args)?;
+    let mut over = false;
+    for f in fs::read_dir(&out).map_err(|e| e.to_string())?.flatten() {
+        let mb = f.metadata().map_err(|e| e.to_string())?.len() as f64 / 1_048_576.0;
+        let file = f.file_name().to_string_lossy().to_string();
+        println!("{mb:6.1} MB  {file}");
+        over |= file.ends_with("Setup.exe") && mb > 20.0;
+    }
+    if over {
+        println!("OVER BUDGET: the installer should be 20 MB or less");
+    }
+    Ok(())
+}
+
+/// Turns `app+0x1234` from a crash report into lines of code.
+fn address(all: &[String]) -> Res {
+    let version = read_const("Cargo.toml", "version = \"")?;
+    let exe = root().join(format!("target/symbols/{version}.exe"));
+    let exe = exe.to_string_lossy();
+    // Addresses in the file start at the place the program would like to have.
+    let out = Command::new("objdump").args(["-p", &exe]).output().map_err(|e| format!("objdump: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let base = text
+        .lines()
+        .find_map(|l| l.strip_prefix("ImageBase"))
+        .and_then(|b| u64::from_str_radix(b.trim(), 16).ok())
+        .ok_or(format!("{exe} cannot be read"))?;
+    let mut args: Vec<String> = ["-f", "-C", "-i", "-p", "-e", &exe].map(Into::into).to_vec();
+    for a in all {
+        let n =
+            u64::from_str_radix(a.trim_start_matches("app+").trim_start_matches("0x"), 16).map_err(|_| format!("{a} is not an address"))?;
+        // The frame says where it goes on. The call is right before that.
+        args.push(format!("{:#x}", base + n.saturating_sub(1)));
+    }
+    run("addr2line", &args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Everything in the budgets that `bench` does not measure. Needs the LocalDB
+/// instance `SqlStudioDev` with `SqlStudioMany`; see crates/meta/examples/seed.rs.
+fn measure() -> Res {
+    let exe = build()?;
+    let out = env::temp_dir().join(format!("app-measure-{}.txt", std::process::id()));
+    let server = env::var("TEST_SQL_SERVER").unwrap_or(r"(localdb)\SqlStudioDev".into());
+    // Not the data of whoever works here.
+    let data = env::temp_dir().join(format!("app-measure-{}", std::process::id()));
+    fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+    let load = cpu_load();
+    let s = Command::new(exe)
+        .args(["-S", &server, "-d", "SqlStudioMany", "-measure"])
+        .arg(&out)
+        .env("LOCALAPPDATA", &data)
+        .status()
+        .map_err(|e| e.to_string())?;
+    let text = fs::read_to_string(&out).map_err(|e| format!("no result from the app ({s}): {e}"))?;
+    let _ = (fs::remove_file(&out), fs::remove_dir_all(&data));
+    println!("{:<32}{:>8}{:>10}{:>10}{:>10}{:>10}{:>10}", "milliseconds", "times", "median", "p95", "p99", "worst", "budget");
+    let mut over = vec![];
+    for l in text.lines() {
+        let p: Vec<&str> = l.split('|').collect();
+        if p.len() < 7 {
+            return Err(l.replace('|', ": "));
+        }
+        println!("{:<32}{:>8}{:>10}{:>10}{:>10}{:>10}{:>10}", p[0], p[1], p[2], p[3], p[4], p[5], p[6].replace("NaN", "-"));
+        if let (Ok(p99), Ok(budget)) = (p[4].parse::<f64>(), p[6].parse::<f64>())
+            && p99 > budget
+        {
+            over.push(p[0]);
+        }
+    }
+    println!("Other programs were using {load}% of the CPU.");
+    if over.is_empty() { Ok(()) } else { Err(format!("OVER BUDGET: {}", over.join(", "))) }
 }

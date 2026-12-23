@@ -36,6 +36,8 @@ use tsql::RiskKind;
 const RESULT_MEMORY: usize = 256 << 20;
 /// How often a running query repaints. Rows arrive much faster than that.
 const REFRESH: Duration = Duration::from_millis(50);
+/// The same during the first moments, when somebody waits for the first rows.
+const EARLY: Duration = Duration::from_millis(10);
 /// How long the server may take to stop before we offer to disconnect.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// How long nobody types before the syntax is checked.
@@ -193,6 +195,8 @@ pub struct QueryTab {
     outcome: Option<Outcome>,
     /// Waits for a connection.
     queued: Option<Script>,
+    /// The connection ended while nothing was running.
+    went_away: bool,
     ran: Option<Ran>,
     /// The running script may change objects.
     changes_objects: bool,
@@ -225,7 +229,7 @@ impl QueryTab {
     pub fn new(title: SharedString, text: String, engine: Rc<Engine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let assist = Assist::new(cx.weak_entity());
         let editor = cx.new(|cx| {
-            let mut e = EditorState::new(window, cx).language("sql").line_number(true).default_value(text);
+            let mut e = EditorState::new(window, cx).language("sql").line_number(true).folding(true).default_value(text);
             e.set_highlighter_factory(highlight::factory(), cx);
             assist.attach(&mut e);
             e
@@ -273,6 +277,7 @@ impl QueryTab {
             stopping: None,
             outcome: None,
             queued: None,
+            went_away: false,
             ran: None,
             changes_objects: false,
             export: None,
@@ -421,9 +426,10 @@ impl QueryTab {
                 self.info = Some(info);
                 self.status = Status::Ready;
                 self.in_transaction = false;
+                let went_away = std::mem::take(&mut self.went_away);
                 cx.emit(TabEvent::Connected);
                 if let Some(script) = self.queued.take() {
-                    let again = self.outcome == Some(Outcome::Lost);
+                    let again = self.outcome == Some(Outcome::Lost) || went_away;
                     self.start(script, cx);
                     if again {
                         self.say("Connected again. Temp tables, settings and open transactions from before are gone.", false, None);
@@ -471,6 +477,15 @@ impl QueryTab {
                     cx.emit(TabEvent::DatabaseChanged);
                 }
                 self.in_transaction = in_transaction;
+            }
+            Update::WentAway if self.status == Status::Running => {
+                self.say("The connection was gone already, so nothing was run.", true, None);
+                self.finished(Outcome::Lost, Duration::ZERO, cx);
+            }
+            Update::WentAway => {
+                (self.session, self.status, self.went_away) = (None, Status::Offline, true);
+                let undone = if std::mem::take(&mut self.in_transaction) { " The server undoes the open transaction." } else { "" };
+                self.say(&format!("The connection was lost.{undone} Running a query connects again."), true, None);
             }
             Update::Refused(text) => cx.emit(TabEvent::Notice { text, error: true }),
             Update::Finished { outcome, elapsed } => self.finished(outcome, elapsed, cx),
@@ -793,9 +808,11 @@ impl QueryTab {
         cx.emit(TabEvent::Changed);
         cx.notify();
         // Shows arriving rows and the clock, and watches for Alt+Break.
+        let started = Instant::now();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(REFRESH).await;
+                let pause = if started.elapsed() < Duration::from_secs(1) { EARLY } else { REFRESH };
+                cx.background_executor().timer(pause).await;
                 let running = this.update(cx, |t, cx| {
                     cx.notify();
                     cx.emit(TabEvent::Changed);
@@ -856,6 +873,11 @@ impl QueryTab {
         (!self.grids.is_empty()).then(|| self.grids.iter().map(|g| g.read(cx).set().rows()).sum())
     }
 
+    /// Where the grid is scrolled to.
+    pub fn shown_place(&self, cx: &App) -> Option<(u64, f64)> {
+        self.grids.get(self.active_grid).map(|g| g.read(cx).shown_place())
+    }
+
     pub fn outcome(&self) -> Option<Outcome> {
         self.outcome
     }
@@ -875,7 +897,6 @@ impl QueryTab {
         self.grids.first().is_some_and(|g| g.read(cx).view().is_arranged())
     }
 
-    #[cfg(test)]
     pub fn first_result(&self, cx: &App) -> Option<Arc<ResultSet>> {
         self.grids.first().map(|g| g.read(cx).set().clone())
     }
@@ -1338,6 +1359,8 @@ impl QueryTab {
                     let (l, me) = (&lines[i], me.clone());
                     let row = div()
                         .id(i)
+                        .role(Role::ListItem)
+                        .aria_label(l.text.clone())
                         .px_3()
                         .h(px(20.0))
                         .whitespace_nowrap()
@@ -1353,6 +1376,9 @@ impl QueryTab {
                 .collect::<Vec<_>>()
         });
         div()
+            .id("message-list")
+            .role(Role::List)
+            .aria_label(format!("Messages, {count} lines"))
             .size_full()
             .py_1()
             .key_context("Messages")
@@ -1580,6 +1606,8 @@ impl Render for QueryTab {
             .on_action(cx.listener(|t, _: &LowerCase, window, cx| t.with_selection(|s, r| edit::change_case(s, r, false), window, cx)))
             .on_action(cx.listener(|t, _: &ExpandSnippet, window, cx| t.tab_key(window, cx)))
             .on_action(cx.listener(|t, _: &FormatSql, window, cx| t.format(window, cx)))
+            .on_action(cx.listener(|t, _: &FoldAll, _, cx| t.editor.update(cx, |e, cx| e.fold_all(cx))))
+            .on_action(cx.listener(|t, _: &UnfoldAll, _, cx| t.editor.update(cx, |e, cx| e.unfold_all(cx))))
             .on_action(cx.listener(|t, _: &Suggest, window, cx| t.editor.update(cx, |e, cx| e.show_completions(window, cx))))
             .on_action(cx.listener(|t, _: &ParameterInfo, _, cx| t.show_help(cx)))
             .on_action(cx.listener(|t, _: &QuickInfo, window, cx| t.editor.update(cx, |e, cx| e.show_hover(window, cx))))
