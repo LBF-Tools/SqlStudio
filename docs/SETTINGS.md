@@ -83,8 +83,18 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `copy-insert` | Copy as INSERT |  |
 | `copy-in-list` | Copy as IN list |  |
 | `select-all` | Select all | `ctrl-a` |
+| `edit-cell` | Edit the cell | `f2` |
+| `edit-cell-window` | Edit the cell in a window | `shift-f2` |
+| `set-null` | Set to NULL | `ctrl-0` |
+| `delete-rows` | Delete rows | `ctrl-delete` |
+| `paste-cells` | Paste cells | `ctrl-v`, `shift-insert` |
+| `undo-change` | Undo a change | `ctrl-z` |
+| `redo-change` | Redo a change | `ctrl-y` |
+| `apply-changes` | Preview and apply changes |  |
+| `discard-changes` | Discard changes |  |
 | `find-object` | Find an object | `ctrl-shift-o` |
 | `select-top` | Select top 1000 rows |  |
+| `edit-rows` | Edit rows |  |
 | `query-here` | New query in this database |  |
 | `script-create` | Script as CREATE |  |
 | `script-alter` | Script as ALTER |  |

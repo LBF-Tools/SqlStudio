@@ -109,6 +109,7 @@ SSAS, SSIS and SSRS; replication; Always On wizards; Maintenance Plans; Database
 | Ctrl+K, Ctrl+I | Details of the name at the caret |
 | Ctrl+K, Ctrl+D | Format the text or the selected lines |
 | F12, Ctrl+click | Go to definition |
+| F2, Ctrl+0, Ctrl+Delete | In rows being edited: edit the cell, set NULL, delete rows. Ctrl+S shows the SQL |
 | F8 | Object Explorer |
 | Shift+Alt+arrows | Block selection |
 

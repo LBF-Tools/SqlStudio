@@ -49,6 +49,7 @@ app            GPUI shell, editor host, grid, tree, plan view, dialogs
  ├─ local      settings, query history, unsaved tabs, script files
  ├─ meta       catalog cache, object tree model, search, scripting
  ├─ plan       showplan parser, layout, analysis rules
+ ├─ edit       changes to rows: checking, SQL, conflicts, applying
  └─ tsql       lexer, batches, statements, scope, completion, formatter
 xtask          check, bench, seed, package
 ```
@@ -320,12 +321,27 @@ Not checked yet:
 
 ### M6: data editing
 
-- [ ] Row identity: primary key, then a unique index without NULLs, otherwise read-only
-- [ ] Pending inserts, updates and deletes shown in colour; nothing sent until applied
-- [ ] SQL preview; apply in one transaction; exactly one row per statement or everything rolls back
-- [ ] Conflict detection with `rowversion`, otherwise original values
-- [ ] Identity, computed, generated and default columns; triggers; a separate set-NULL command
-- [ ] A row filter instead of a fixed top 200
+- [x] Row identity: primary key, then the shortest unique index without NULLs or a filter, otherwise read-only
+- [x] Changed cells, new rows and rows to delete in colour. Nothing is sent until it is applied, and every step can be undone
+- [x] The SQL is shown first; it is one transaction, and each statement must change exactly one row. There is one way to write, `edit::Script`, and what is shown is what is sent
+- [x] Conflicts: each row is read again under an update lock and compared value by value, `rowversion` included. Comparing in `WHERE` would miss case, spaces at the end, `xml` and `text`
+- [x] Identity, computed, generated and `rowversion` columns are left to the server, defaults are used where nothing was typed. Triggers and cascades are named in the preview. NULL has its own key (Ctrl+0)
+- [x] A filter and a number of rows instead of a fixed top 200
+- [x] Copy and paste of blocks, also from Excel, all of it or nothing; long values in a window
+
+| Measured | |
+|---|---|
+| Opening a table with 1,000 rows or fewer | 0.1 s the first time, 4 ms after that |
+| Types written and read back exactly | 32, with their largest and smallest values |
+| Kinds of keys | 16 |
+
+What is checked before anything is sent, because the server would store something else without a word: too many decimals, dates in another order than year, month, day, letters that a `varchar` cannot hold.
+
+Left out on purpose:
+
+- `sql_variant` and CLR types (`geometry`, `hierarchyid`) are shown and not edited. A `hierarchyid` can be a key
+- Views, and inserting your own identity values. Both need SQL
+- Rows are not restored after a restart. They would be out of date
 
 **Exit:** tests cover conflicts, triggers, composite keys and every editable type. No path writes without a preview.
 
@@ -373,6 +389,11 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-23 | Changes to rows are applied over a connection of their own, with `XACT_ABORT` and a lock timeout of 10 seconds. Any error at all undoes everything, even one that SQL Server would continue after |
+| 2026-12-23 | A trigger that runs `COMMIT` itself makes a part of the changes stay. A temp table made in the transaction shows it, because a rollback would remove it, and the user is told the truth |
+| 2026-12-23 | Tables without a key are read-only. A row that cannot be told apart could change its twin |
+| 2026-12-23 | The filter for rows is checked to be one condition, so that nothing can hide behind it |
+| 2026-12-23 | Redrawing the grid once its size is known has to wait for the next frame. Asked for while drawing, it was lost, and a grid without a running clock beside it stayed empty |
 | 2026-12-23 | Opening a plan file shows its SQL in the editor and the plan below, in an ordinary tab. A kind of tab only for plans would need its own saving, restoring and closing |
 | 2026-12-23 | An operator's time is shown without what is below it. SSMS shows the sum in row mode, which makes the root look slowest in every plan |
 | 2026-12-23 | A wrong estimate or uneven threads are reported where they begin, not at every operator above |

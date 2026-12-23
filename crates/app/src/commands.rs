@@ -61,6 +61,16 @@ actions!(
         ExportCsv,
         ExportExcel,
         ExportJson,
+        EditCell,
+        EditCellWindow,
+        SetNull,
+        DeleteRows,
+        PasteCells,
+        UndoChange,
+        RedoChange,
+        ApplyChanges,
+        DiscardChanges,
+        EditRows,
         ToggleExplorer,
         FindObject,
         SelectTop,
@@ -197,11 +207,25 @@ pub const COMMANDS: &[Command] = commands! {
         "copy-in-list" "Copy as IN list" CopyInList [];
         "select-all" "Select all" SelectAll ["ctrl-a"];
     }
+    "Rows" Grid {
+        "edit-cell" "Edit the cell" EditCell ["f2"];
+        "edit-cell-window" "Edit the cell in a window..." EditCellWindow ["shift-f2"];
+        "set-null" "Set to NULL" SetNull ["ctrl-0"];
+        "delete-rows" "Delete rows" DeleteRows ["ctrl-delete"];
+        "paste-cells" "Paste cells" PasteCells ["ctrl-v" "shift-insert"] separate;
+        "undo-change" "Undo a change" UndoChange ["ctrl-z"];
+        "redo-change" "Redo a change" RedoChange ["ctrl-y"];
+    }
+    "Rows" Query {
+        "apply-changes" "Preview and apply changes..." ApplyChanges [] separate;
+        "discard-changes" "Discard changes..." DiscardChanges [];
+    }
     "Objects" Anywhere {
         "find-object" "Find an object..." FindObject ["ctrl-shift-o"];
     }
     "Objects" Explorer {
         "select-top" "Select top 1000 rows" SelectTop [] separate;
+        "edit-rows" "Edit rows..." EditRows [];
         "query-here" "New query in this database" QueryHere [];
         "script-create" "Script as CREATE" ScriptCreate [] separate;
         "script-alter" "Script as ALTER" ScriptAlter [];
@@ -225,7 +249,7 @@ pub const COMMANDS: &[Command] = commands! {
     }
 };
 
-const MENUS: [&str; 6] = ["File", "Edit", "Query", "Results", "Objects", "View"];
+const MENUS: [&str; 7] = ["File", "Edit", "Query", "Results", "Rows", "Objects", "View"];
 
 fn contexts(s: Scope) -> &'static [Option<&'static str>] {
     match s {

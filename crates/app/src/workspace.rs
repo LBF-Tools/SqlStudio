@@ -268,6 +268,10 @@ impl Workspace {
 
     fn choose_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.current().cloned() else { return };
+        if tab.read(cx).rows().is_some() {
+            notice("This tab belongs to one table. Open another one from the tree.".into(), false, window, cx);
+            return;
+        }
         let Some(login) = tab.read(cx).login.clone().filter(|l| !l.lacks_password()) else {
             self.show_form(Some(tab), window, cx);
             return;
@@ -308,9 +312,25 @@ impl Workspace {
     }
 
     fn explorer_event(&mut self, _: &Entity<Explorer>, e: &ExplorerEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let ExplorerEvent::Open { login, database, text, run } = e else {
-            self.tabs.iter().for_each(|t| self.tell(t, cx));
-            return;
+        let (login, database, text, run) = match e {
+            ExplorerEvent::Open { login, database, text, run } => (login, database, text, run),
+            ExplorerEvent::Edit { login, server, database, object } => {
+                let tab = self.make_tab(String::new(), window, cx);
+                let mut login = Login::clone(login);
+                login.profile.database.clone_from(database);
+                tab.update(cx, |t, cx| {
+                    t.title = format!("{} (rows)", object.title()).into();
+                    t.set_login(login);
+                    t.edit_rows(server.clone(), database.clone(), object.id, window, cx);
+                });
+                self.tabs.push(tab);
+                self.activate(self.tabs.len() - 1, window, cx);
+                return;
+            }
+            ExplorerEvent::Names => {
+                self.tabs.iter().for_each(|t| self.tell(t, cx));
+                return;
+            }
         };
         let tab = self.make_tab(text.clone(), window, cx);
         let mut login = Login::clone(login);
@@ -328,8 +348,8 @@ impl Workspace {
         if let Err(e) = Shared::set("object_explorer", on, cx) {
             notice(e, true, window, cx);
         }
-        if !on && let Some(e) = self.current().map(|t| t.read(cx).editor.clone()) {
-            e.update(cx, |e, cx| e.focus(window, cx));
+        if !on && let Some(t) = self.current().cloned() {
+            t.update(cx, |t, cx| t.focus_editor(window, cx));
         }
         cx.notify();
     }
@@ -346,7 +366,7 @@ impl Workspace {
         match self.tabs.get(self.active).cloned() {
             Some(t) => {
                 window.set_window_title(&format!("{} - {}", t.read(cx).title, crate::APP_NAME));
-                t.read(cx).editor.clone().update(cx, |e, cx| e.focus(window, cx));
+                t.update(cx, |t, cx| t.focus_editor(window, cx));
             }
             None => {
                 window.set_window_title(crate::APP_NAME);
@@ -423,6 +443,14 @@ impl Workspace {
         if t.status == Status::Running {
             losses.push("Its query is still running and will be cancelled.");
         }
+        let pending = t.rows().map_or(0, |r| r.read(cx).pending(cx));
+        if pending > 0 {
+            losses.push("It has changed rows that were not applied. They will be lost.");
+        }
+        if t.rows().is_some_and(|r| r.read(cx).is_applying()) {
+            notice("Wait until the changes are applied.".into(), false, window, cx);
+            return;
+        }
         let unsaved = t.edited && (t.file.is_some() || !t.text(cx).trim().is_empty());
         if losses.is_empty() && !unsaved {
             self.remove(&tab, window, cx);
@@ -473,7 +501,8 @@ impl Workspace {
         self.keep_now(cx);
         let count = |f: &dyn Fn(&QueryTab) -> bool| self.tabs.iter().filter(|t| f(t.read(cx))).count();
         let (open, running) = (count(&|t| t.in_transaction), count(&|t| t.status == Status::Running));
-        if self.closing || open + running == 0 {
+        let changed = count(&|t| t.rows().is_some_and(|r| r.read(cx).pending(cx) > 0));
+        if self.closing || open + running + changed == 0 {
             return true;
         }
         let mut losses = vec![];
@@ -483,6 +512,9 @@ impl Workspace {
         }
         if running > 0 {
             losses.push(format!("{} a running query, which will be cancelled.", tabs(running)));
+        }
+        if changed > 0 {
+            losses.push(format!("{} changed rows that were not applied. They will be lost.", tabs(changed)));
         }
         let me = cx.entity().downgrade();
         ask(format!("Close {}?", crate::APP_NAME), losses, "Close", window, cx, move |window, cx| {
@@ -576,6 +608,11 @@ impl Workspace {
 
     /// Saves a tab, asking for a name when it has none or `rename` is set.
     fn save(&mut self, tab: Entity<QueryTab>, rename: bool, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // For rows, saving is applying the changes. The SQL is shown first.
+        if let Some(r) = tab.read(cx).rows().cloned() {
+            r.update(cx, |r, cx| r.preview(window, cx));
+            return;
+        }
         let t = tab.read(cx);
         if let Some(f) = t.file.clone().filter(|_| !rename) {
             if !f.changed_outside() {
@@ -735,7 +772,8 @@ impl Workspace {
     #[expect(clippy::type_complexity, reason = "used twice, right above")]
     fn tabs_to_keep(&self, cx: &App) -> Option<(Arc<Mutex<Drafts>>, Vec<(Draft, gpui_kit::component::Rope)>)> {
         let drafts = self.drafts.clone()?;
-        let tabs = self.tabs.iter().enumerate().map(|(i, tab)| {
+        // Rows are not kept: they would be out of date by then.
+        let tabs = self.tabs.iter().enumerate().filter(|(_, t)| t.read(cx).rows().is_none()).map(|(i, tab)| {
             let t = tab.read(cx);
             let e = t.editor.read(cx);
             let connection = t.login.as_ref().map(|l| Profile { database: t.database.clone(), ..l.profile.clone() });
@@ -835,7 +873,7 @@ impl Workspace {
             .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_none().w(px(335.0)).child(self.menu.clone()))
+            .child(div().flex_none().w(px(385.0)).child(self.menu.clone()))
             .child(div().w(px(1.0)).h(px(16.0)).bg(cx.theme().border))
             .child(act("New query", "New query on this connection (Ctrl+N)").on_click(|_, w, cx| w.dispatch_action(Box::new(NewQuery), cx)))
             .child(
@@ -912,7 +950,7 @@ impl Workspace {
             .when(production, |b| b.bg(danger).child(div().font_weight(FontWeight::BOLD).child("PRODUCTION")));
         let Some(tab) = self.current() else { return bar.child("Not connected") };
         let t = tab.read(cx);
-        let exporting = t.exporting();
+        let exporting = t.exporting().or_else(|| t.rows().map(|r| r.read(cx).status(cx)));
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -985,7 +1023,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &NewConnection, window, cx| w.show_form(None, window, cx)))
             .on_action(cx.listener(|w, _: &ChangeConnection, window, cx| {
                 if let Some(t) = w.current().cloned() {
-                    if t.read(cx).status == Status::Running {
+                    if t.read(cx).rows().is_some() {
+                        notice("This tab belongs to one table. Open another one from the tree.".into(), false, window, cx);
+                    } else if t.read(cx).status == Status::Running {
                         notice("Wait until the query has finished to change the connection.".into(), false, window, cx);
                     } else {
                         w.show_form(Some(t), window, cx);
@@ -1053,6 +1093,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ScriptUpdate, window, cx| w.script(What::Update, window, cx)))
             .on_action(cx.listener(|w, _: &ScriptDelete, window, cx| w.script(What::Delete, window, cx)))
             .on_action(cx.listener(|w, _: &ScriptExecute, window, cx| w.script(What::Execute, window, cx)))
+            .on_action(cx.listener(|w, _: &EditRows, window, cx| w.explorer.update(cx, |e, cx| e.edit_rows(window, cx))))
             .on_action(cx.listener(|w, _: &GenerateScripts, window, cx| w.explorer.update(cx, |e, cx| e.generate(window, cx))))
             .on_action(cx.listener(|w, _: &QueryHere, window, cx| w.explorer.update(cx, |e, cx| e.query_here(window, cx))))
             .on_action(cx.listener(|w, _: &CopyName, _, cx| w.explorer.update(cx, |e, cx| e.copy_name(cx))))
@@ -2163,6 +2204,305 @@ mod tests {
             println!("1,000 operators {what}: {:?} for a frame, worst {:?}", times[20], times[39]);
             assert!(times[20] < Duration::from_millis(100), "{:?}", times[20]);
         }
+    }
+
+    /// A table to edit: rows 1 to 3, with a note in the first.
+    const GOODS: &str = "CREATE TABLE dbo.Goods (Id int IDENTITY PRIMARY KEY, Name nvarchar(20) NOT NULL, Price decimal(9, 2) NULL, Note nvarchar(max) NULL); \
+        INSERT dbo.Goods VALUES (N'Apple', 1.5, N'one' + CHAR(13) + CHAR(10) + N'two'), (N'Pear', 2, NULL), (N'Plum', NULL, NULL)";
+    const ALL_GOODS: &str = "SELECT STRING_AGG(CONCAT(Id, ' ', Name, ' ', ISNULL(CONVERT(varchar(20), Price), '-')), '; ') WITHIN GROUP (ORDER BY Id) FROM dbo.Goods";
+
+    fn row_editor(w: &Entity<Workspace>, cx: &VisualTestContext) -> Entity<crate::row_editor::RowEditor> {
+        tab(w, cx).read_with(cx, |t, _| t.rows().cloned().expect("not a tab with rows"))
+    }
+    fn row_grid(w: &Entity<Workspace>, cx: &VisualTestContext) -> Entity<crate::grid::Grid> {
+        row_editor(w, cx).read_with(cx, |r, _| r.grid().cloned().expect("no grid"))
+    }
+    fn rows_ready(w: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        wait(w, cx, |w, cx| w.tabs[w.active].read(cx).rows().is_some_and(|r| r.read(cx).is_ready()));
+    }
+    /// Opens the rows of a table from the tree.
+    fn edit_rows<'a>(table: &str, script: &str, cx: &'a mut TestAppContext) -> (String, Entity<Workspace>, &'a mut VisualTestContext) {
+        let (name, w, cx) = shop(cx);
+        run(&w, script, cx);
+        quiet(&w, cx);
+        click(&w, &name, true, cx);
+        click(&w, "Tables", true, cx);
+        click(&w, table, false, cx);
+        cx.dispatch_action(EditRows);
+        rows_ready(&w, cx);
+        (name, w, cx)
+    }
+    /// What is in the table, asked by the first tab.
+    fn stored(w: &Entity<Workspace>, sql: &str, cx: &mut VisualTestContext) -> String {
+        let now = w.read_with(cx, |w, _| w.active);
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        run(w, sql, cx);
+        let a = answer(w, cx);
+        w.update_in(cx, |w, window, cx| w.activate(now, window, cx));
+        cx.run_until_parked();
+        a
+    }
+    fn press_button(name: &'static str, cx: &mut VisualTestContext) {
+        wait_for_dialog(cx);
+        cx.run_until_parked();
+        let b = cx.debug_bounds(name).unwrap_or_else(|| panic!("no button {name}")).center();
+        cx.simulate_click(b, Modifiers::none());
+        cx.run_until_parked();
+    }
+    fn choose_cell(w: &Entity<Workspace>, at: (u64, usize), cx: &mut VisualTestContext) {
+        row_grid(w, cx).update_in(cx, |g, window, cx| {
+            g.focus(window, cx);
+            g.select(at, cx);
+        });
+        cx.run_until_parked();
+    }
+    fn row_status(w: &Entity<Workspace>, cx: &VisualTestContext) -> String {
+        row_editor(w, cx).read_with(cx, |r, cx| r.status(cx))
+    }
+
+    #[gpui::test]
+    fn rows_are_edited_and_applied_after_a_preview(cx: &mut TestAppContext) {
+        let (name, w, cx) = edit_rows("dbo.Goods", GOODS, cx);
+        let before = "1 Apple 1.50; 2 Pear 2.00; 3 Plum -";
+        // Typing replaces, Enter goes down, F2 keeps what is there, Tab goes right.
+        choose_cell(&w, (0, 1), cx);
+        type_text("Fig", cx);
+        press("enter f2 end", cx);
+        type_text("s", cx);
+        press("tab", cx);
+        type_text("2.25", cx);
+        press("shift-tab", cx);
+        assert_eq!(row_grid(&w, cx).read_with(cx, |g, _| g.selected_place()), (1, 1));
+        assert_eq!(row_status(&w, cx), "2 changed");
+        // A new row in the empty line, and one to delete.
+        choose_cell(&w, (3, 1), cx);
+        type_text("Kiwi", cx);
+        press("enter", cx);
+        choose_cell(&w, (2, 0), cx);
+        press("ctrl-delete", cx);
+        assert_eq!(row_status(&w, cx), "2 changed, 1 new, 1 to delete");
+        assert_eq!(stored(&w, ALL_GOODS, cx), before, "nothing is sent yet");
+        // Ctrl+S shows the SQL. Leaving it sends nothing.
+        press("ctrl-s", cx);
+        wait_for_dialog(cx);
+        press("escape", cx);
+        assert_eq!(stored(&w, ALL_GOODS, cx), before);
+        choose_cell(&w, (0, 0), cx);
+        press("ctrl-s", cx);
+        press_button("apply", cx);
+        wait(&w, cx, |w, cx| w.tabs[1].read(cx).rows().unwrap().read(cx).pending(cx) == 0);
+        rows_ready(&w, cx);
+        assert_eq!(stored(&w, ALL_GOODS, cx), "1 Fig 1.50; 2 Pears 2.25; 4 Kiwi -");
+        assert_eq!(row_status(&w, cx), "No changes");
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn a_click_chooses_the_cell_at_once(cx: &mut TestAppContext) {
+        let (name, w, cx) = edit_rows("dbo.Goods", GOODS, cx);
+        // The first click counts, wherever the keyboard was before.
+        for (before, row) in [("grid", 0u64), ("palette", 1), ("search", 2)] {
+            if before != "grid" {
+                w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+                let tabs = w.read_with(cx, |w, _| w.tabs.len());
+                if before == "search" {
+                    press("ctrl-shift-o", cx);
+                    type_text("goods", cx);
+                    quiet(&w, cx);
+                    let list = cx.debug_bounds("explorer-list").unwrap();
+                    cx.simulate_click(list.origin + point(px(80.0), px(11.0)), Modifiers::none());
+                    // The SQL editor beside it.
+                    let editor = cx.debug_bounds("editor").unwrap().center();
+                    cx.simulate_click(editor, Modifiers::none());
+                    assert!(
+                        tab(&w, cx).update_in(cx, |t, window, cx| t.editor.focus_handle(cx).is_focused(window)),
+                        "the editor has the keyboard"
+                    );
+                    cx.simulate_click(list.origin + point(px(80.0), px(11.0)), Modifiers::none());
+                } else {
+                    click(&w, "dbo.Goods", false, cx);
+                }
+                press("ctrl-shift-p", cx);
+                wait_for_dialog(cx);
+                type_text("edit rows", cx);
+                press("enter", cx);
+                wait(&w, cx, |w, _| w.tabs.len() == tabs + 1);
+                rows_ready(&w, cx);
+            }
+            let area = cx.debug_bounds("grid-cells").unwrap();
+            cx.simulate_click(area.origin + point(px(150.0), px(26.0 + 22.0 * row as f32 + 11.0)), Modifiers::none());
+            assert_eq!(row_grid(&w, cx).read_with(cx, |g, _| g.selected_place()), (row, 1), "after {before}");
+            type_text("X", cx);
+            press("enter", cx);
+            assert_eq!(row_status(&w, cx), "1 changed", "after {before}");
+        }
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn mistakes_stay_in_their_cell(cx: &mut TestAppContext) {
+        let (name, w, cx) = edit_rows("dbo.Goods", GOODS, cx);
+        let open = |cx: &VisualTestContext| row_grid(&w, cx).read_with(cx, |g, cx| g.open_text(cx));
+        choose_cell(&w, (0, 2), cx);
+        type_text("1.999", cx);
+        press("enter", cx);
+        assert_eq!(open(cx), Some(("1.999".into(), Some("Only 2 decimals fit. The server would round the rest.".into()))));
+        // Nothing can be applied while it is wrong.
+        row_editor(&w, cx).update_in(cx, |r, window, cx| r.preview(window, cx));
+        assert!(!dialog(cx));
+        press("backspace enter", cx);
+        assert_eq!((open(cx), row_status(&w, cx)), (None, "1 changed".into()));
+        // Escape keeps the old value, and an untouched NULL stays NULL.
+        choose_cell(&w, (1, 1), cx);
+        type_text("X", cx);
+        press("escape", cx);
+        choose_cell(&w, (1, 3), cx);
+        press("f2 enter", cx);
+        assert_eq!(row_status(&w, cx), "1 changed");
+        // NULL has its own key, and only where it is allowed.
+        choose_cell(&w, (1, 2), cx);
+        press("ctrl-0", cx);
+        choose_cell(&w, (1, 1), cx);
+        press("ctrl-0", cx);
+        // The identity is not ours to change.
+        choose_cell(&w, (1, 0), cx);
+        type_text("9", cx);
+        assert_eq!((open(cx), row_status(&w, cx)), (None, "2 changed".into()));
+        // Text from an input method, which has no key.
+        choose_cell(&w, (0, 1), cx);
+        row_grid(&w, cx).update_in(cx, |g, window, cx| g.replace_text_in_range(None, "سلام", window, cx));
+        assert_eq!(open(cx), Some(("سلام".into(), None)));
+        press("escape", cx);
+        // One step back, and forward again.
+        press("ctrl-z", cx);
+        assert_eq!(row_status(&w, cx), "1 changed");
+        press("ctrl-y ctrl-z ctrl-z", cx);
+        assert_eq!(row_status(&w, cx), "No changes");
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn cells_are_copied_and_pasted(cx: &mut TestAppContext) {
+        let (name, w, cx) = edit_rows("dbo.Goods", GOODS, cx);
+        let clip = |cx: &mut VisualTestContext| cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        let paste = |text: &str, cx: &mut VisualTestContext| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+            press("ctrl-v", cx);
+        };
+        // A single value keeps its lines.
+        choose_cell(&w, (0, 3), cx);
+        press("ctrl-c", cx);
+        assert_eq!(clip(cx), "one\r\ntwo");
+        choose_cell(&w, (1, 3), cx);
+        press("ctrl-v", cx);
+        // A block from Excel goes on into new rows. The identity is left out.
+        choose_cell(&w, (2, 0), cx);
+        paste("7\tPrune\t3.5\r\n8\tQuince\tNULL\r\n", cx);
+        assert_eq!(row_status(&w, cx), "2 changed, 1 new");
+        // All or nothing: the second price is wrong.
+        choose_cell(&w, (0, 2), cx);
+        paste("5\r\nfive", cx);
+        assert_eq!(row_status(&w, cx), "2 changed, 1 new");
+        // Copies show the changes.
+        choose_cell(&w, (2, 1), cx);
+        press("shift-right shift-down ctrl-c", cx);
+        assert_eq!(clip(cx), "Prune\t3.50\r\nQuince\tNULL");
+        press("ctrl-s", cx);
+        press_button("apply", cx);
+        wait(&w, cx, |w, cx| w.tabs[1].read(cx).rows().unwrap().read(cx).pending(cx) == 0);
+        rows_ready(&w, cx);
+        assert_eq!(stored(&w, ALL_GOODS, cx), "1 Apple 1.50; 2 Pear 2.00; 3 Prune 3.50; 4 Quince -");
+        assert_eq!(stored(&w, "SELECT COUNT(*) FROM dbo.Goods WHERE Note = N'one' + CHAR(13) + CHAR(10) + N'two'", cx), "2");
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn long_values_open_in_a_window(cx: &mut TestAppContext) {
+        let (name, w, cx) = edit_rows("dbo.Goods", GOODS, cx);
+        choose_cell(&w, (0, 3), cx);
+        press("enter", cx);
+        wait_for_dialog(cx);
+        press("ctrl-end", cx);
+        type_text("!", cx);
+        press_button("cell-set", cx);
+        assert_eq!(row_status(&w, cx), "1 changed");
+        press("ctrl-s", cx);
+        press_button("apply", cx);
+        wait(&w, cx, |w, cx| w.tabs[1].read(cx).rows().unwrap().read(cx).pending(cx) == 0);
+        rows_ready(&w, cx);
+        assert_eq!(stored(&w, "SELECT COUNT(*) FROM dbo.Goods WHERE Note = N'one' + CHAR(13) + CHAR(10) + N'two!'", cx), "1");
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn a_conflict_writes_nothing_and_keeps_the_changes(cx: &mut TestAppContext) {
+        let (name, w, cx) = edit_rows("dbo.Goods", GOODS, cx);
+        choose_cell(&w, (0, 1), cx);
+        type_text("Mine", cx);
+        press("enter", cx);
+        choose_cell(&w, (1, 1), cx);
+        type_text("Mine", cx);
+        press("enter", cx);
+        stored(&w, "UPDATE dbo.Goods SET Price = 9 WHERE Id = 1; SELECT 1", cx);
+        choose_cell(&w, (0, 0), cx);
+        press("ctrl-s", cx);
+        press_button("apply", cx);
+        rows_ready(&w, cx);
+        wait_for_dialog(cx);
+        assert_eq!(stored(&w, ALL_GOODS, cx), "1 Apple 9.00; 2 Pear 2.00; 3 Plum -");
+        // Read again: the changes are still there, on top of what is new.
+        press_button("failed-read", cx);
+        rows_ready(&w, cx);
+        assert_eq!(row_status(&w, cx), "2 changed");
+        press("ctrl-s", cx);
+        press_button("apply", cx);
+        wait(&w, cx, |w, cx| w.tabs[1].read(cx).rows().unwrap().read(cx).pending(cx) == 0);
+        rows_ready(&w, cx);
+        assert_eq!(stored(&w, ALL_GOODS, cx), "1 Mine 9.00; 2 Mine 2.00; 3 Plum -");
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn changed_rows_are_not_lost_silently(cx: &mut TestAppContext) {
+        let (name, w, cx) = edit_rows("dbo.Goods", GOODS, cx);
+        // Without changes the tab just closes, and a filter reads other rows.
+        row_editor(&w, cx).update_in(cx, |r, window, cx| {
+            r.set_filter("Price IS NULL", window, cx);
+            r.read(window, cx);
+        });
+        rows_ready(&w, cx);
+        assert_eq!(row_grid(&w, cx).read_with(cx, |g, _| g.set().rows()), 1);
+        choose_cell(&w, (0, 1), cx);
+        type_text("X", cx);
+        press("enter ctrl-w", cx);
+        wait_for_dialog(cx);
+        press("escape", cx);
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 2);
+        assert!(!w.update_in(cx, |w, window, cx| w.may_close(window, cx)), "the window asks too");
+        press("escape", cx);
+        choose_cell(&w, (0, 0), cx);
+        press("ctrl-z ctrl-w", cx);
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 1);
+        assert!(!dialog(cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn tables_without_a_key_are_only_shown(cx: &mut TestAppContext) {
+        let (name, w, cx) = edit_rows("dbo.Loose", "CREATE TABLE dbo.Loose (a int NULL); INSERT dbo.Loose VALUES (1), (1)", cx);
+        choose_cell(&w, (0, 0), cx);
+        type_text("5", cx);
+        press("enter ctrl-0 ctrl-delete ctrl-s", cx);
+        assert_eq!((row_status(&w, cx), dialog(cx)), ("No changes".into(), false));
+        assert_eq!(row_grid(&w, cx).read_with(cx, |g, _| g.selected_place()), (0, 0), "there is no empty row below");
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
     }
 
     #[gpui::test]

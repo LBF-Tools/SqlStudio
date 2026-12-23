@@ -30,6 +30,8 @@ const TOP: u32 = 1000;
 pub enum ExplorerEvent {
     /// A new tab with this text, in this database.
     Open { login: Box<Login>, database: String, text: String, run: bool },
+    /// Edit the rows of a table.
+    Edit { login: Box<Login>, server: Arc<Server>, database: String, object: Object },
     /// More is known about a server than before.
     Names,
 }
@@ -831,7 +833,11 @@ impl Explorer {
         if let Some(o) = object {
             let rows = matches!(o.kind, Kind::Table | Kind::View);
             if rows {
-                menu = menu.menu("Select top 1000 rows", Box::new(SelectTop)).separator();
+                menu = menu.menu("Select top 1000 rows", Box::new(SelectTop));
+                if o.kind == Kind::Table {
+                    menu = menu.menu("Edit rows...", Box::new(EditRows));
+                }
+                menu = menu.separator();
             }
             if o.kind.is_module() {
                 menu = menu.menu("Modify (script as ALTER)", Box::new(ScriptAlter));
@@ -953,6 +959,20 @@ impl Explorer {
             });
         })
         .detach();
+    }
+
+    pub fn edit_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, Some(object))) = self.target() else {
+            nothing(window, cx);
+            return;
+        };
+        if object.kind != Kind::Table {
+            notice(format!("The rows of a {} cannot be edited, only those of a table.", object.kind.name()), false, window, cx);
+            return;
+        }
+        if let Some(k) = self.known(p.0) {
+            cx.emit(ExplorerEvent::Edit { login: Box::new(k.login.clone()), server: k.server.clone(), database: p.1.to_string(), object });
+        }
     }
 
     pub fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {

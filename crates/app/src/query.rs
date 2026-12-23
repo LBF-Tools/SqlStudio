@@ -9,6 +9,7 @@ use crate::explorer::Dragged;
 use crate::grid::{Grid, GridEvent, grouped};
 use crate::highlight;
 use crate::plan_view::{PlanEvent, PlanView};
+use crate::row_editor::{RowEditor, RowsEvent};
 use crate::shared::Shared;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
@@ -211,6 +212,8 @@ pub struct QueryTab {
     /// The text that has these mistakes.
     checked: Rope,
     messages_focus: FocusHandle,
+    /// Edits the rows of a table instead of SQL.
+    rows: Option<(Entity<RowEditor>, Subscription)>,
     _changes: [Subscription; 2],
     grid_events: Vec<Subscription>,
 }
@@ -283,6 +286,7 @@ impl QueryTab {
             mistakes: vec![],
             checked: Rope::new(),
             messages_focus: cx.focus_handle(),
+            rows: None,
             _changes: [changes, moves],
             grid_events: vec![],
         }
@@ -297,7 +301,32 @@ impl QueryTab {
         cx.notify();
     }
 
+    /// Makes this a tab for the rows of a table.
+    pub fn edit_rows(&mut self, server: Arc<Server>, database: String, id: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let (engine, production) = (self.engine.clone(), self.is_production());
+        let rows = cx.new(|cx| RowEditor::new(engine, server, database, id, production, window, cx));
+        let events = cx.subscribe(&rows, |t, _, e: &RowsEvent, cx| {
+            cx.emit(match e {
+                RowsEvent::Changed => TabEvent::Changed,
+                RowsEvent::Applied => TabEvent::Changed,
+                RowsEvent::Open(text) => TabEvent::OpenScript(text.clone()),
+                RowsEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
+            });
+            let _ = t;
+            cx.notify();
+        });
+        self.rows = Some((rows, events));
+    }
+
+    pub fn rows(&self) -> Option<&Entity<RowEditor>> {
+        self.rows.as_ref().map(|r| &r.0)
+    }
+
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
+        if let Some(r) = self.rows().cloned() {
+            r.update(cx, |r, cx| r.focus(window, cx));
+            return;
+        }
         self.editor.update(cx, |e, cx| e.focus(window, cx));
     }
 
@@ -573,6 +602,8 @@ impl QueryTab {
         match e {
             GridEvent::Changed => cx.emit(TabEvent::Changed),
             GridEvent::Failed(text) => cx.emit(TabEvent::Notice { text: text.clone(), error: true }),
+            GridEvent::Note(text) => cx.emit(TabEvent::Notice { text: text.clone(), error: false }),
+            GridEvent::Edited => {}
             GridEvent::Open { title, text } if text.trim_start_matches('\u{feff}').trim_start().starts_with("<ShowPlanXML") => {
                 cx.emit(TabEvent::OpenPlan { title: title.clone(), text: text.clone() });
             }
@@ -1464,6 +1495,17 @@ fn break_pressed() -> bool {
 
 impl Render for QueryTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(r) = self.rows().cloned() {
+            let (read, apply, discard) = (r.clone(), r.clone(), r.clone());
+            return div()
+                .size_full()
+                .key_context("Query")
+                .on_action(move |_: &Execute, window, cx| read.update(cx, |r, cx| r.read(window, cx)))
+                .on_action(move |_: &ApplyChanges, window, cx| apply.update(cx, |r, cx| r.preview(window, cx)))
+                .on_action(move |_: &DiscardChanges, window, cx| discard.update(cx, |r, cx| r.discard(window, cx)))
+                .child(r)
+                .into_any_element();
+        }
         let editor = div()
             .size_full()
             .capture_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
@@ -1555,5 +1597,6 @@ impl Render for QueryTab {
             }))
             .on_action(cx.listener(|t, _: &SwitchPane, window, cx| t.switch_pane(window, cx)))
             .child(body)
+            .into_any_element()
     }
 }

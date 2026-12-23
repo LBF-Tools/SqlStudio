@@ -14,6 +14,7 @@ mod highlight;
 mod picker;
 mod plan_view;
 mod query;
+mod row_editor;
 mod shared;
 mod viewer;
 mod workspace;
