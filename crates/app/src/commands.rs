@@ -32,6 +32,9 @@ actions!(
         Execute,
         ExecuteStatement,
         Parse,
+        EstimatedPlan,
+        ActualPlan,
+        SavePlan,
         Stop,
         ChooseDatabase,
         LikeApplication,
@@ -159,6 +162,9 @@ pub const COMMANDS: &[Command] = commands! {
         "run-statement" "Execute statement at the caret" ExecuteStatement ["ctrl-enter"];
         "parse" "Check syntax without running" Parse ["ctrl-f5"];
         "stop" "Stop" Stop ["shift-escape"];
+        "estimated-plan" "Show the estimated plan" EstimatedPlan ["ctrl-l"] separate;
+        "actual-plan" "Include the actual plan" ActualPlan ["ctrl-m"];
+        "save-plan" "Save the plan..." SavePlan [];
         "choose-database" "Change database..." ChooseDatabase ["ctrl-u"] separate;
         "like-application" "Run like my application (ARITHABORT OFF)" LikeApplication [];
     }

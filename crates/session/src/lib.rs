@@ -23,8 +23,53 @@ pub struct Script {
     /// Editor line the text starts on, from 0. Not 0 when a selection is run,
     /// and `None` for SQL that is not in the editor.
     pub first_line: Option<u32>,
+    pub mode: Mode,
+}
+
+/// What to do with a script.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    #[default]
+    Run,
     /// Only check the syntax.
-    pub parse_only: bool,
+    Check,
+    /// Ask how it would be run, without running it.
+    Estimate,
+    /// Run it, and ask how that was done.
+    RunWithPlan,
+}
+
+impl Mode {
+    /// Whether the script really runs.
+    pub fn runs(self) -> bool {
+        matches!(self, Mode::Run | Mode::RunWithPlan)
+    }
+
+    /// The setting of the connection that does it.
+    fn setting(self) -> Option<&'static str> {
+        match self {
+            Mode::Run => None,
+            Mode::Check => Some("PARSEONLY"),
+            Mode::Estimate => Some("SHOWPLAN_XML"),
+            Mode::RunWithPlan => Some("STATISTICS XML"),
+        }
+    }
+
+    /// Why a script cannot be handled without running it. The server obeys these
+    /// settings even while they are on, so a script that turns one off would run
+    /// for real from there.
+    fn refusal(self, script: &str, tokens: &[tsql::Token]) -> Option<String> {
+        let (words, wish): (&[&str], _) = match self {
+            Mode::Check => (&["PARSEONLY"], "checked"),
+            Mode::Estimate => (&["SHOWPLAN_XML", "SHOWPLAN_ALL", "SHOWPLAN_TEXT"], "estimated"),
+            _ => return None,
+        };
+        let sets_it = |t: &&tsql::Token| t.kind == tsql::Kind::Word && words.iter().any(|w| t.text(script).eq_ignore_ascii_case(w));
+        tokens
+            .iter()
+            .find(sets_it)
+            .map(|t| format!("This script sets {} itself, so it cannot be {wish} without running it.", t.text(script).to_uppercase()))
+    }
 }
 
 /// What a session is asked to do. Requests wait for the one before them.
@@ -63,6 +108,8 @@ pub enum Update {
     ConnectFailed(Error),
     Started,
     Results(Arc<ResultSet>),
+    /// An execution plan, as Showplan XML.
+    Plan(String),
     RowsAffected(u64),
     Message(Note),
     /// Sent after connecting and after every batch.
@@ -214,12 +261,37 @@ fn first_table(events: &[Event]) -> Table {
     (0..set.rows()).map(|r| (0..set.columns().len()).map(|c| cell(r, c)).collect()).collect()
 }
 
-/// Where the current batch sits, shared with the message callback.
-#[derive(Clone, Copy, Default)]
+/// Where the current batch sits, shared with the callback for what arrives.
+#[derive(Default)]
 struct Place {
     /// Editor lines before the batch.
     before: Option<u32>,
     errors: bool,
+    /// A plan that is still arriving.
+    plan: Option<Arc<ResultSet>>,
+    plans: usize,
+}
+
+/// Plans kept from one run. A loop makes one for every statement in every round,
+/// and nobody looks at thousands of them.
+const MOST_PLANS: usize = 200;
+
+/// Plans arrive as a result set of one column with this name.
+fn is_plan(s: &ResultSet) -> bool {
+    matches!(s.columns(), [c] if c.name == "Microsoft SQL Server 2005 XML Showplan")
+}
+
+impl Place {
+    /// Takes the plan that has arrived, once something else follows it.
+    fn finished_plan(&mut self) -> Option<Update> {
+        let set = self.plan.take()?;
+        self.plans += 1;
+        if self.plans > MOST_PLANS {
+            return None;
+        }
+        let xml: String = (0..set.rows()).filter_map(|r| set.full_text(r, 0).ok().flatten()).collect();
+        (!xml.is_empty()).then_some(Update::Plan(xml))
+    }
 }
 
 async fn work(
@@ -233,11 +305,18 @@ async fn work(
     let place = Arc::new(Mutex::new(Place::default()));
     let (out, p) = (updates.clone(), place.clone());
     let emit = move |e| {
+        let mut p = p.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(plan) = p.finished_plan() {
+            let _ = out.send(plan);
+        }
         let _ = out.send(match e {
+            Event::Results(s) if is_plan(&s) => {
+                p.plan = Some(s);
+                return;
+            }
             Event::Results(s) => Update::Results(s),
             Event::RowsAffected(n) => Update::RowsAffected(n),
             Event::Message(m) => {
-                let mut p = p.lock().unwrap_or_else(PoisonError::into_inner);
                 p.errors |= m.is_error();
                 Update::Message(note(m, p.before))
             }
@@ -286,26 +365,29 @@ async fn work(
         *place.lock().unwrap_or_else(PoisonError::into_inner) = Place::default();
         let mut outcome = Outcome::Completed;
         let tokens = tsql::lex(&script.text);
-        if script.parse_only {
-            // The server obeys this setting while it parses, so a script that
-            // turns it off would run for real.
-            let sets_it = |t: &tsql::Token| t.kind == tsql::Kind::Word && t.text(&script.text).eq_ignore_ascii_case("PARSEONLY");
-            let refusal = if tokens.iter().any(sets_it) {
-                Some("This script sets PARSEONLY itself, so it cannot be checked without running it.".to_string())
-            } else {
-                quietly(&mut c, "SET PARSEONLY ON", &mut abandoned).await.err().map(|e| e.to_string())
+        if let Some(setting) = script.mode.setting() {
+            let refusal = match script.mode.refusal(&script.text, &tokens) {
+                Some(r) => Some(r),
+                None => quietly(&mut c, &format!("SET {setting} ON"), &mut abandoned).await.err().map(|e| e.to_string()),
             };
             if let Some(text) = refusal {
                 let _ = updates.send(Update::Message(note(own_error(text), None)));
+                // It may have been turned on after all, so make sure.
+                let lost =
+                    c.is_dead() || *abandoned.borrow() || quietly(&mut c, &format!("SET {setting} OFF"), &mut abandoned).await.is_err();
                 lock(&running).busy = false;
-                let _ = updates.send(Update::Finished { outcome: Outcome::Errors, elapsed: started.elapsed() });
+                let outcome = if lost { Outcome::Lost } else { Outcome::Errors };
+                let _ = updates.send(Update::Finished { outcome, elapsed: started.elapsed() });
+                if lost {
+                    return;
+                }
                 continue;
             }
         }
         'script: for b in tsql::batches(&script.text, &tokens) {
             let before = script.first_line.map(|l| l + script.text[..b.text.start].matches('\n').count() as u32);
             place.lock().unwrap_or_else(PoisonError::into_inner).before = before;
-            for _ in 0..if script.parse_only { 1 } else { b.count } {
+            for _ in 0..if script.mode.runs() { b.count } else { 1 } {
                 let r = tokio::select! {
                     r = c.run(&script.text[b.text.clone()], &cancel, &storage) => r,
                     _ = abandoned.wait_for(|a| *a) => {
@@ -313,6 +395,9 @@ async fn work(
                         break 'script;
                     }
                 };
+                if let Some(plan) = place.lock().unwrap_or_else(PoisonError::into_inner).finished_plan() {
+                    let _ = updates.send(plan);
+                }
                 let _ = updates.send(state(&c));
                 match r {
                     Ok(()) => {}
@@ -328,9 +413,17 @@ async fn work(
                 }
             }
         }
-        if script.parse_only && outcome != Outcome::Lost && quietly(&mut c, "SET PARSEONLY OFF", &mut abandoned).await.is_err() {
+        if let Some(setting) = script.mode.setting()
+            && outcome != Outcome::Lost
+            && quietly(&mut c, &format!("SET {setting} OFF"), &mut abandoned).await.is_err()
+        {
             // A session that silently runs nothing would be worse than none.
             outcome = Outcome::Lost;
+        }
+        let skipped = place.lock().unwrap_or_else(PoisonError::into_inner).plans.saturating_sub(MOST_PLANS);
+        if skipped > 0 {
+            let text = format!("{skipped} more execution plans were left out. Only the first {MOST_PLANS} of a run are kept.");
+            let _ = updates.send(Update::Message(note(Message { severity: 0, ..own_error(text) }, None)));
         }
         if outcome == Outcome::Completed && place.lock().unwrap_or_else(PoisonError::into_inner).errors {
             outcome = Outcome::Errors;

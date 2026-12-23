@@ -215,7 +215,7 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 
 ### M2: comfortable all day
 
-- [x] SSMS keymap from PRODUCT.md, user-configurable. One table in `commands.rs` feeds the menus, the command palette, the shortcuts and the settings file. Plans (Ctrl+L, Ctrl+M) come with M5, completion keys with M4, F8 with M3
+- [x] SSMS keymap from PRODUCT.md, user-configurable. One table in `commands.rs` feeds the menus, the command palette, the shortcuts and the settings file. Plans (Ctrl+L, Ctrl+M) came with M5, completion keys with M4, F8 with M3
 - [x] SSMS session defaults, plus the "run like my application" toggle
 - [x] Database switcher that follows `USE`. The list comes from a connection of its own, so the session's state does not matter
 - [x] Open-transaction indicator, and a check with `@@TRANCOUNT` before closing a tab. Closing the window relies on the driver's hint, because Windows wants an answer at once
@@ -293,13 +293,28 @@ Not checked yet:
 
 ### M5: execution plans
 
-- [ ] Capture estimated and actual plans, and always switch the plan mode off again, including after cancel or error. If that fails, close the session
-- [ ] Streaming plan parser that tolerates unknown elements
-- [ ] Layout and drawing with zoom, pan and visible-only painting
-- [ ] Node card: self time, share of query, actual versus estimated rows, warnings
-- [ ] Slowest five operators, list of warnings, missing-index script
-- [ ] Properties panel; open and save `.sqlplan`
-- [ ] Port the analysis rules worth having, with attribution
+- [x] Estimated and actual plans. The setting is switched off again after success, error and cancel; if that fails, the session is closed. A script that sets `SHOWPLAN` itself is refused, because it would run the rest for real
+- [x] Plan reader that keeps unknown operators, attributes and warnings, and what came before the end of a cut-off file. It reads the text as a whole rather than streaming: the largest real plan takes under a millisecond
+- [x] Picture with zoom, drag, wheel and keyboard. Only what is visible is drawn
+- [x] Card for each operator: time by itself, share, actual and expected rows, warnings
+- [x] The five slowest operators, everything worth looking at, missing indexes as a script
+- [x] All details of an operator; opening and saving `.sqlplan` (UTF-16, as SSMS writes it); a plan found in the results opens as a plan
+- [x] SQL Server's own warnings and 22 rules, most of them with limits from Performance Studio (MIT, see `THIRD_PARTY_NOTICES.md`)
+
+| Measured | |
+|---|---|
+| Real plans read | 77 of 77, all 447 operators, 7 ms together |
+| A frame while moving 1,000 operators, debug build | 5.5 ms at 100%, 4.9 ms with all of them visible |
+| Plans kept from one run | the first 200. A loop makes one for every statement in every round |
+
+Left out on purpose:
+
+- `USE` is not followed in an estimate. SQL Server does not, and SSMS does not either
+- Comparing two plans and live statistics are for later, as planned
+
+Not checked yet:
+
+- [ ] Plans from SQL Server 2012, 2016 and 2019. The test plans are from 2014 (one), 2017, 2022 and 2025
 
 **Exit:** all saved plans render. A 1,000-operator plan pans within the frame budget.
 
@@ -358,6 +373,10 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-23 | Opening a plan file shows its SQL in the editor and the plan below, in an ordinary tab. A kind of tab only for plans would need its own saving, restoring and closing |
+| 2026-12-23 | An operator's time is shown without what is below it. SSMS shows the sum in row mode, which makes the root look slowest in every plan |
+| 2026-12-23 | A wrong estimate or uneven threads are reported where they begin, not at every operator above |
+| 2026-12-23 | Plans of a run are shown when it has finished, not one by one |
 | 2026-12-23 | Suggestions never take a key they were not asked for: a finished word, a new name and a pasted text close the menu, and a space opens it only after words such as FROM and JOIN |
 | 2026-12-23 | Table names are inserted with their schema, columns with their alias when more than one table is in reach, and brackets only where they are needed |
 | 2026-12-23 | A formatted text whose tokens differ is thrown away. Comparing tokens was not enough: `||=` and `<<` are two tokens to us and one to the server, so operators that touch must keep touching |

@@ -12,6 +12,7 @@ tsql = { path = "../tsql" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+plan = { path = "../plan" }
 tokio = { version = "1", features = ["macros", "time"] }
 
 [lints]

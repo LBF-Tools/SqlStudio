@@ -336,6 +336,7 @@ dependencies = [
  "local",
  "lsp-types",
  "meta",
+ "plan",
  "profiles",
  "results",
  "serde_json",
@@ -5655,6 +5656,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plan"
+version = "0.1.0"
+
+[[package]]
 name = "plotters"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6860,6 +6865,7 @@ dependencies = [
 name = "session"
 version = "0.1.0"
 dependencies = [
+ "plan",
  "results",
  "tds",
  "tokio",

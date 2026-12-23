@@ -1,5 +1,5 @@
 //! Runs against `TEST_SQL_SERVER`, or the project's LocalDB.
-use session::{Engine, Outcome, Script, Session, Update};
+use session::{Engine, Mode, Outcome, Script, Session, Update};
 use std::time::Duration;
 use tds::{Encryption, Options};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -25,10 +25,27 @@ fn open(e: &Engine) -> (Session, UnboundedReceiver<Update>) {
 
 /// Runs a script to its end and returns a line per interesting update.
 fn talk(s: &Session, rx: &mut UnboundedReceiver<Update>, text: &str, first_line: u32) -> (Vec<String>, Outcome) {
-    assert!(s.run(Script { text: text.into(), first_line: Some(first_line), parse_only: false }));
+    assert!(s.run(Script { text: text.into(), first_line: Some(first_line), mode: Mode::Run }));
+    listen(rx)
+}
+
+fn talk_as(mode: Mode, s: &Session, rx: &mut UnboundedReceiver<Update>, text: &str) -> (Vec<String>, Outcome) {
+    assert!(s.run(Script { text: text.into(), first_line: Some(0), mode }));
+    listen(rx)
+}
+
+fn listen(rx: &mut UnboundedReceiver<Update>) -> (Vec<String>, Outcome) {
     let mut out = vec![];
     loop {
         match next(rx) {
+            Update::Plan(xml) => {
+                let p = plan::Plan::parse(&xml).unwrap();
+                assert!(!p.broken);
+                let one = |s: &plan::Statement| {
+                    format!("{}{}", s.nodes.first().map_or("nothing", |n| &n.physical), if s.actual { "!" } else { "" })
+                };
+                out.push(format!("plan {}", p.statements.iter().map(one).collect::<Vec<_>>().join(", ")));
+            }
             Update::Results(r) => out.push(format!("results {}", r.columns()[0].name)),
             Update::Message(n) => out.push(n.heading().unwrap_or(n.message.text)),
             Update::Finished { outcome, .. } => return (out, outcome),
@@ -142,7 +159,7 @@ fn checking_the_syntax_runs_nothing() {
     let (s, mut rx) = open(&e);
     talk(&s, &mut rx, "CREATE TABLE #t (a int)", 0);
     let mut check = |text: &str| {
-        assert!(s.run(Script { text: text.into(), first_line: Some(0), parse_only: true }));
+        assert!(s.run(Script { text: text.into(), first_line: Some(0), mode: Mode::Check }));
         let mut out = vec![];
         loop {
             match next(&mut rx) {
@@ -177,4 +194,89 @@ fn our_own_requests_do_not_disturb_the_session() {
     // Nobody executes a query now, so only the driver knows.
     talk(&s, &mut rx, "SET NOEXEC ON", 0);
     assert_eq!(s.has_transaction().blocking_recv(), Ok(true));
+}
+
+#[test]
+fn an_estimated_plan_runs_nothing() {
+    let e = Engine::new().unwrap();
+    let (s, mut rx) = open(&e);
+    talk(&s, &mut rx, "CREATE TABLE #t (a int)", 0);
+    let mut estimate = |text: &str| talk_as(Mode::Estimate, &s, &mut rx, text);
+    // Temp tables of the session are known.
+    assert_eq!(
+        estimate("INSERT #t VALUES (1)\nGO 5\nSELECT * FROM #t; DELETE #t"),
+        (vec!["plan Table Insert".into(), "plan Table Scan, Table Delete".into()], Outcome::Completed)
+    );
+    let (got, outcome) = estimate("SELECT * FROM #t\nGO\n\nSELECT * FROM no_such_table");
+    assert_eq!((got[0].as_str(), got[1].as_str(), outcome), ("plan Table Scan", "Msg 208, Level 16, State 1, Line 4", Outcome::Errors));
+    // Turning it off inside of the script would run the rest.
+    for word in ["SHOWPLAN_XML", "showplan_all", "SHOWPLAN_TEXT"] {
+        let (got, outcome) = estimate(&format!("SELECT 1\nGO\nSET {word} OFF\nGO\nINSERT #t VALUES (3)"));
+        assert_eq!((got.len(), outcome), (1, Outcome::Errors), "{got:?}");
+    }
+    // As in SSMS, USE is not followed.
+    assert_eq!(estimate("USE master\nGO\nSELECT * FROM dbo.spt_values").1, Outcome::Errors);
+    // Nothing went in, and the session runs things again.
+    assert_eq!(
+        talk(&s, &mut rx, "IF EXISTS (SELECT 1 FROM #t) PRINT 'it ran' ELSE PRINT 'empty'\nPRINT DB_NAME()", 0).0,
+        ["empty", "tempdb"]
+    );
+}
+
+#[test]
+fn an_actual_plan_comes_with_the_results() {
+    let e = Engine::new().unwrap();
+    let (s, mut rx) = open(&e);
+    let (got, outcome) = talk_as(
+        Mode::RunWithPlan,
+        &s,
+        &mut rx,
+        "CREATE TABLE #t (a int)\nINSERT #t VALUES (1), (2)\nGO\nSELECT a FROM #t\nPRINT 'end'\nSELECT 1/a AS b FROM #t",
+    );
+    assert_eq!(
+        (got, outcome),
+        (
+            vec![
+                "plan Table Insert!".into(),
+                "results a".into(),
+                "plan Table Scan!".into(),
+                "end".into(),
+                "results b".into(),
+                "plan Compute Scalar!".into()
+            ],
+            Outcome::Completed
+        )
+    );
+    // It is off again: after an error, and after a cancel in the middle.
+    let nothing = |s: &Session, rx: &mut UnboundedReceiver<Update>| {
+        assert_eq!(talk(s, rx, "SELECT a FROM #t", 0), (vec!["results a".into()], Outcome::Completed))
+    };
+    nothing(&s, &mut rx);
+    assert_eq!(talk_as(Mode::RunWithPlan, &s, &mut rx, "SELECT 1/0 AS x").1, Outcome::Errors);
+    nothing(&s, &mut rx);
+    assert!(s.run(Script { text: "SELECT a FROM #t; WAITFOR DELAY '00:00:20'".into(), first_line: Some(0), mode: Mode::RunWithPlan }));
+    std::thread::sleep(Duration::from_millis(500));
+    s.cancel();
+    assert_eq!(listen(&mut rx).1, Outcome::Cancelled);
+    nothing(&s, &mut rx);
+    // A script may also ask for plans itself.
+    assert_eq!(
+        talk(&s, &mut rx, "SET STATISTICS XML ON\nGO\nSELECT a FROM #t\nGO\nSET STATISTICS XML OFF", 0).0,
+        ["results a", "plan Table Scan!"]
+    );
+}
+
+#[test]
+fn a_loop_does_not_bury_us_in_plans() {
+    let e = Engine::new().unwrap();
+    let (s, mut rx) = open(&e);
+    let (got, _) = talk_as(
+        Mode::RunWithPlan,
+        &s,
+        &mut rx,
+        "DECLARE @i int = 0, @n int; WHILE @i < 1000 BEGIN SELECT @n = COUNT(*) FROM sys.schemas; SET @i += 1 END",
+    );
+    let plans = got.iter().filter(|l| l.starts_with("plan ")).count();
+    assert_eq!(plans, 200);
+    assert!(got.last().unwrap().contains("more execution plans were left out"), "{:?}", got.last());
 }

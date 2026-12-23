@@ -47,6 +47,12 @@ pub struct Script {
     stamp: Option<Stamp>,
 }
 
+/// Writes a text as UTF-16 with its mark, as SSMS writes plans.
+pub fn write_utf16(path: &Path, text: &str) -> io::Result<()> {
+    let units = std::iter::once(0xFEFF).chain(text.encode_utf16());
+    std::fs::write(path, units.flat_map(u16::to_le_bytes).collect::<Vec<u8>>())
+}
+
 const TOO_LARGE: u64 = 512 << 20;
 
 impl Script {

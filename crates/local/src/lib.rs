@@ -8,7 +8,7 @@ pub mod recent;
 pub mod settings;
 
 pub use drafts::{Draft, Drafts};
-pub use file::{Encoding, Script};
+pub use file::{Encoding, Script, write_utf16};
 pub use history::{Entry, History};
 pub use recent::Recent;
 pub use settings::{Settings, SettingsFile, Theme};

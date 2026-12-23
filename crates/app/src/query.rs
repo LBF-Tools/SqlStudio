@@ -8,6 +8,7 @@ use crate::edit::{self, Edit, Stops};
 use crate::explorer::Dragged;
 use crate::grid::{Grid, GridEvent, grouped};
 use crate::highlight;
+use crate::plan_view::{PlanEvent, PlanView};
 use crate::shared::Shared;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
@@ -16,8 +17,9 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, resizable::resizable_p
 use gpui_kit::*;
 use local::{Entry, Script as File};
 use meta::{Definition, Mistake, Object, Server, Signature, World, definition, expand_star, signature};
+use plan::Plan;
 use results::{Area, Format, Job, ResultSet, View, write_excel};
-use session::{Engine, Info, Outcome, Script, Session, Update};
+use session::{Engine, Info, Mode, Outcome, Script, Session, Update};
 use std::cell::RefCell;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -80,6 +82,13 @@ pub enum TabEvent {
         title: String,
         text: String,
     },
+    /// The user wants to see an execution plan that was a value in the results.
+    OpenPlan {
+        title: String,
+        text: String,
+    },
+    /// A script for a new tab beside this one.
+    OpenScript(String),
     /// Something to tell the user outside of the results.
     Notice {
         text: String,
@@ -91,6 +100,7 @@ pub enum TabEvent {
 enum Pane {
     Results,
     Messages,
+    Plan,
 }
 
 struct Line {
@@ -154,6 +164,16 @@ pub struct QueryTab {
     /// Counts changes, so that saving can tell whether more was typed.
     pub revision: u64,
     pub like_application: bool,
+    /// Every run also asks for its plan.
+    pub actual_plan: bool,
+    /// Plans of the last run as they came, until they are read.
+    plan_texts: Vec<String>,
+    plan_view: Option<Entity<PlanView>>,
+    plan_events: Option<Subscription>,
+    /// The last run was only for its plan.
+    estimated: bool,
+    /// The tab was opened for a plan rather than for its SQL.
+    pub plan_first: bool,
     as_text: bool,
     grids: Vec<Entity<Grid>>,
     /// How many message lines came before each grid.
@@ -230,6 +250,12 @@ impl QueryTab {
             edited: false,
             revision: 0,
             like_application: false,
+            actual_plan: false,
+            plan_texts: vec![],
+            plan_view: None,
+            plan_events: None,
+            estimated: false,
+            plan_first: false,
             as_text: false,
             grids: vec![],
             grids_at: vec![],
@@ -401,6 +427,7 @@ impl QueryTab {
                     self.show(Pane::Results);
                 }
             }
+            Update::Plan(xml) => self.plan_texts.push(xml),
             Update::RowsAffected(n) => self.say(&format!("({n} {} affected)", if n == 1 { "row" } else { "rows" }), false, None),
             Update::Message(n) => {
                 let error = n.message.is_error();
@@ -468,6 +495,77 @@ impl QueryTab {
         if self.as_text {
             self.write_text(cx);
         }
+        self.read_plans(cx);
+    }
+
+    /// Reads the plans of the run in the background and shows them.
+    fn read_plans(&mut self, cx: &mut Context<Self>) {
+        let texts = std::mem::take(&mut self.plan_texts);
+        if texts.is_empty() {
+            return;
+        }
+        let work = cx
+            .background_executor()
+            .spawn(async move { texts.iter().filter_map(|t| Plan::parse(t).ok()).map(Arc::new).collect::<Vec<_>>() });
+        let lines = self.lines.clone();
+        cx.spawn(async move |this, cx| {
+            let plans = work.await;
+            let _ = this.update(cx, |t, cx| {
+                // Unless another run has started since.
+                if Rc::ptr_eq(&t.lines, &lines) {
+                    t.show_plans(plans, t.estimated, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows plans, and brings them to the front if `now`.
+    pub fn show_plans(&mut self, plans: Vec<Arc<Plan>>, now: bool, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| PlanView::new(plans, cx));
+        if view.read(cx).is_empty() {
+            return;
+        }
+        self.plan_events =
+            Some(cx.subscribe(&view, |_, _, PlanEvent::Open(text): &PlanEvent, cx| cx.emit(TabEvent::OpenScript(text.clone()))));
+        self.plan_view = Some(view);
+        if now {
+            self.show(Pane::Plan);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn plan_view(&self) -> Option<&Entity<PlanView>> {
+        self.plan_view.as_ref()
+    }
+    #[cfg(test)]
+    pub fn shows_plan(&self) -> bool {
+        self.show_results && self.pane == Pane::Plan
+    }
+
+    fn save_plan(&self, cx: &mut Context<Self>) {
+        let Some(plan) = self.plan_view.as_ref().and_then(|v| v.read(cx).plan()) else {
+            cx.emit(TabEvent::Notice { text: "There is no plan to save. Ctrl+L makes one.".into(), error: false });
+            return;
+        };
+        let asked = cx.prompt_for_new_path(&self.folder(), Some("Plan.sqlplan"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = asked.await else { return };
+            if path.extension().is_none() {
+                path.set_extension("sqlplan");
+            }
+            let to = path.clone();
+            let saved = cx.background_executor().spawn(async move { local::write_utf16(&to, &plan.to_file()) }).await;
+            let _ = this.update(cx, |_, cx| {
+                let (text, error) = match saved {
+                    Ok(()) => (format!("Saved the plan to {}.", path.display()), false),
+                    Err(e) => (format!("The plan could not be saved to {}: {e}", path.display()), true),
+                };
+                cx.emit(TabEvent::Notice { text, error });
+            });
+        })
+        .detach();
     }
 
     fn grid_event(&mut self, n: usize, e: &GridEvent, cx: &mut Context<Self>) {
@@ -475,6 +573,9 @@ impl QueryTab {
         match e {
             GridEvent::Changed => cx.emit(TabEvent::Changed),
             GridEvent::Failed(text) => cx.emit(TabEvent::Notice { text: text.clone(), error: true }),
+            GridEvent::Open { title, text } if text.trim_start_matches('\u{feff}').trim_start().starts_with("<ShowPlanXML") => {
+                cx.emit(TabEvent::OpenPlan { title: title.clone(), text: text.clone() });
+            }
             GridEvent::Open { title, text } => cx.emit(TabEvent::OpenValue { title: title.clone(), text: text.clone() }),
         }
     }
@@ -526,11 +627,16 @@ impl QueryTab {
     fn selected(&self, cx: &App) -> Script {
         let e = self.editor.read(cx);
         let (text, range) = (e.text().to_string(), e.selected_range());
-        if range.is_empty() { Script { text, first_line: Some(0), parse_only: false } } else { part(&text, range) }
+        if range.is_empty() { Script { text, first_line: Some(0), mode: Mode::Run } } else { part(&text, range) }
     }
 
     pub fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.request(self.selected(cx), window, cx);
+    }
+
+    /// Asks how the script would be run. Nothing runs.
+    pub fn estimate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request(Script { mode: Mode::Estimate, ..self.selected(cx) }, window, cx);
     }
 
     pub fn execute_statement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -545,7 +651,7 @@ impl QueryTab {
     }
 
     pub fn parse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.request(Script { parse_only: true, ..self.selected(cx) }, window, cx);
+        self.request(Script { mode: Mode::Check, ..self.selected(cx) }, window, cx);
     }
 
     /// Runs SQL bound to a key, with the name or selection put in.
@@ -559,7 +665,7 @@ impl QueryTab {
         };
         let name = name.map(|n| format!("N'{}'", n.replace('\'', "''"))).unwrap_or_default();
         let text = sql.replace("{name}", &name).replace("{selection}", &selection);
-        self.request(Script { text, first_line: None, parse_only: false }, window, cx);
+        self.request(Script { text, first_line: None, mode: Mode::Run }, window, cx);
     }
 
     /// Runs a script, after a question if it would change more than was meant.
@@ -569,7 +675,7 @@ impl QueryTab {
         }
         let production = self.is_production();
         let warn = Shared::settings(cx).warn_unsafe || production;
-        let risks: Vec<String> = if script.parse_only || !warn { vec![] } else { tsql::risks(&script.text) }
+        let risks: Vec<String> = if !script.mode.runs() || !warn { vec![] } else { tsql::risks(&script.text) }
             .into_iter()
             .filter_map(|r| match r.kind {
                 RiskKind::UpdateAll => Some(format!("UPDATE {} has no WHERE, so it changes every row.", r.name)),
@@ -617,19 +723,29 @@ impl QueryTab {
         self.queued = None;
     }
 
-    fn start(&mut self, script: Script, cx: &mut Context<Self>) {
-        let ran = self.login.as_ref().filter(|l| !l.profile.no_history && !script.parse_only).map(|l| Ran {
+    fn start(&mut self, mut script: Script, cx: &mut Context<Self>) {
+        if script.mode == Mode::Run && self.actual_plan {
+            script.mode = Mode::RunWithPlan;
+        }
+        let estimated = script.mode == Mode::Estimate;
+        let ran = self.login.as_ref().filter(|l| !l.profile.no_history && script.mode.runs()).map(|l| Ran {
             time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
             server: l.profile.server.clone(),
             database: self.database.clone(),
             sql: script.text.trim().into(),
         });
-        let changes_objects = !script.parse_only && tsql::changes_objects(&script.text);
+        let changes_objects = script.mode.runs() && tsql::changes_objects(&script.text);
         if !self.session.as_ref().is_some_and(|s| s.run(script)) {
             return;
         }
         self.changes_objects = changes_objects;
         self.ran = ran;
+        self.estimated = estimated;
+        self.plan_texts.clear();
+        (self.plan_view, self.plan_events) = (None, None);
+        if self.pane == Pane::Plan {
+            self.pane = Pane::Messages;
+        }
         self.grids.clear();
         self.grid_events.clear();
         self.grids_at.clear();
@@ -1230,7 +1346,11 @@ impl QueryTab {
     }
 
     fn pane_button(&self, pane: Pane, label: String, cx: &mut Context<Self>) -> Button {
-        let id = if pane == Pane::Results { "results" } else { "messages" };
+        let id = match pane {
+            Pane::Results => "results",
+            Pane::Messages => "messages",
+            Pane::Plan => "plan",
+        };
         let b = Button::new(id).label(label).small().on_click(cx.listener(move |t, _, _, cx| {
             t.show(pane);
             cx.notify();
@@ -1249,6 +1369,8 @@ impl QueryTab {
         let in_editor = self.editor.read(cx).focus_handle(cx).contains_focused(window, cx);
         if !in_editor || !self.show_results {
             self.focus_editor(window, cx);
+        } else if let (Pane::Plan, Some(v)) = (self.pane, &self.plan_view) {
+            v.update(cx, |v, cx| v.focus(window, cx));
         } else if let (Pane::Results, true, Some(t)) = (self.pane, self.as_text, &self.text_results) {
             t.editor.update(cx, |e, cx| e.focus(window, cx));
         } else if let (Pane::Results, Some(g)) = (self.pane, self.grids.get(self.active_grid)) {
@@ -1262,7 +1384,7 @@ impl QueryTab {
 /// A part of the editor's text, which knows its line.
 fn part(text: &str, range: std::ops::Range<usize>) -> Script {
     let first_line = text[..range.start].matches('\n').count() as u32;
-    Script { text: text[range].to_string(), first_line: Some(first_line), parse_only: false }
+    Script { text: text[range].to_string(), first_line: Some(first_line), mode: Mode::Run }
 }
 
 /// Waits for the work or the timer, whichever is first.
@@ -1371,10 +1493,20 @@ impl Render for QueryTab {
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .child(self.pane_button(Pane::Results, results, cx))
-                .child(self.pane_button(Pane::Messages, messages, cx));
-            let content = if self.pane == Pane::Results { self.results(cx) } else { self.messages(cx) };
+                .child(self.pane_button(Pane::Messages, messages, cx))
+                .children(self.plan_view.clone().map(|v| {
+                    let n = v.read(cx).len();
+                    self.pane_button(Pane::Plan, if n > 1 { format!("Plan ({n})") } else { "Plan".into() }, cx)
+                }));
+            let content = match (self.pane, &self.plan_view) {
+                (Pane::Results, _) => self.results(cx),
+                (Pane::Plan, Some(v)) => v.clone().into_any_element(),
+                _ => self.messages(cx),
+            };
             let pane = div().size_full().flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(content));
-            v_resizable("query").child(resizable_panel().child(editor)).child(resizable_panel().child(pane)).into_any_element()
+            // For a plan from a file, the plan is what counts.
+            let (id, top) = if self.plan_first { ("plan-file", resizable_panel().size(px(150.0))) } else { ("query", resizable_panel()) };
+            v_resizable(id).child(top.child(editor)).child(resizable_panel().child(pane)).into_any_element()
         } else {
             editor.into_any_element()
         };
@@ -1392,6 +1524,12 @@ impl Render for QueryTab {
             .on_action(cx.listener(|t, _: &Execute, window, cx| t.execute(window, cx)))
             .on_action(cx.listener(|t, _: &ExecuteStatement, window, cx| t.execute_statement(window, cx)))
             .on_action(cx.listener(|t, _: &Parse, window, cx| t.parse(window, cx)))
+            .on_action(cx.listener(|t, _: &EstimatedPlan, window, cx| t.estimate(window, cx)))
+            .on_action(cx.listener(|t, _: &ActualPlan, _, cx| {
+                t.actual_plan = !t.actual_plan;
+                cx.emit(TabEvent::Changed);
+            }))
+            .on_action(cx.listener(|t, _: &SavePlan, _, cx| t.save_plan(cx)))
             .on_action(cx.listener(|t, s: &RunShortcut, window, cx| t.run_shortcut(&s.sql, window, cx)))
             .on_action(cx.listener(|t, _: &LikeApplication, _, cx| t.toggle_like_application(cx)))
             .on_action(cx.listener(|t, _: &Comment, window, cx| t.with_selection(edit::comment, window, cx)))

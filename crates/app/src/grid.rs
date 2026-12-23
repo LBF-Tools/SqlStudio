@@ -943,11 +943,11 @@ fn shown_name(name: &str) -> &str {
     if name.is_empty() { "(No column name)" } else { name }
 }
 
-fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
     Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
 }
 
-fn clip<R>(b: Bounds<Pixels>, window: &mut Window, f: impl FnOnce(&mut Window) -> R) -> R {
+pub fn clip<R>(b: Bounds<Pixels>, window: &mut Window, f: impl FnOnce(&mut Window) -> R) -> R {
     window.with_content_mask(Some(ContentMask { bounds: b }), f)
 }
 

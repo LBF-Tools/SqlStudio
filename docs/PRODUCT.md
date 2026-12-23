@@ -93,7 +93,7 @@ SSAS, SSIS and SSRS; replication; Always On wizards; Maintenance Plans; Database
 | Alt+Break | Cancel |
 | Ctrl+N | New query on the current connection |
 | Ctrl+R / F6 | Show or hide results / switch between editor and results |
-| Ctrl+L / Ctrl+M | Estimated plan / toggle actual plan |
+| Ctrl+L / Ctrl+M | Estimated plan / include the actual plan in every run |
 | Ctrl+D, Ctrl+T, Ctrl+Shift+F | Results to grid, to text; export the results to a file |
 | Ctrl+Enter | Run the statement at the caret (not in SSMS) |
 | Ctrl+Shift+P, Ctrl+Shift+H | All commands; query history (not in SSMS) |

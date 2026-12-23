@@ -17,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use local::{Draft, Drafts, Entry, Script as File};
 use meta::Server;
+use plan::Plan;
 use profiles::Profile;
 use session::{Engine, Outcome};
 use std::path::{Path, PathBuf};
@@ -256,6 +257,10 @@ impl Workspace {
                 }
             }
             TabEvent::Notice { text, error } => notice(text.clone(), *error, window, cx),
+            TabEvent::OpenPlan { title, text } => self.open_plan(title.clone(), text.clone(), window, cx),
+            TabEvent::OpenScript(text) => {
+                self.add_tab(text.clone(), window, cx);
+            }
             TabEvent::OpenValue { title, text } => viewer::open(title.clone(), text.clone(), window, cx),
         }
         cx.notify();
@@ -508,7 +513,12 @@ impl Workspace {
             self.activate(i, window, cx);
             return;
         }
+        let is_plan = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sqlplan"));
         match File::open(&path) {
+            Ok((file, text)) if is_plan => {
+                Shared::remember_file(&path, cx);
+                self.open_plan(file.name(), text, window, cx);
+            }
             Ok((file, text)) => {
                 let tab = self.add_tab(text, window, cx);
                 tab.update(cx, |t, _| {
@@ -525,6 +535,30 @@ impl Workspace {
                 notice(format!("{} could not be opened: {e}", path.display()), true, window, cx);
             }
         }
+    }
+
+    /// Shows an execution plan in a new tab, below the SQL it is for.
+    fn open_plan(&mut self, title: String, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let work = cx.background_executor().spawn(async move { Plan::parse(&text) });
+        cx.spawn_in(window, async move |this, cx| {
+            let plan = work.await;
+            let _ = this.update_in(cx, |w, window, cx| {
+                let plan = match plan {
+                    Ok(p) if p.statements.iter().any(|s| !s.nodes.is_empty()) => p,
+                    Ok(_) => return notice(format!("{title} has no operators in it."), false, window, cx),
+                    Err(e) => return notice(format!("{title} could not be opened: {e}"), true, window, cx),
+                };
+                let sql: Vec<&str> = plan.statements.iter().map(|s| s.text.trim()).filter(|t| !t.is_empty()).collect();
+                let tab = w.add_tab(sql.join("\n\n"), window, cx);
+                tab.update(cx, |t, cx| {
+                    t.title = title.into();
+                    t.plan_first = true;
+                    t.show_plans(vec![Arc::new(plan)], true, cx);
+                });
+                w.activate(w.active, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn open_recent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -896,6 +930,7 @@ impl Workspace {
         bar.child(exporting.unwrap_or_else(|| state.into()))
             .when(t.in_transaction, |b| b.child(div().text_color(warning).child("Open transaction")))
             .when(t.like_application, |b| b.child(div().text_color(warning).child("Settings of an application")))
+            .when(t.actual_plan, |b| b.child("With actual plan"))
             .child(div().flex_1())
             .children(t.grid_status(cx))
             .children(t.row_count(cx).map(|n| format!("{} {}", crate::grid::grouped(n), if n == 1 { "row" } else { "rows" })))
@@ -1957,6 +1992,177 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         cx.run_until_parked();
         assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.underlined(cx)), Vec::<String>::new());
+    }
+
+    fn plan_view(w: &Entity<Workspace>, cx: &VisualTestContext) -> Entity<crate::plan_view::PlanView> {
+        tab(w, cx).read_with(cx, |t, _| t.plan_view().cloned().expect("no plan"))
+    }
+
+    #[gpui::test]
+    fn ctrl_l_shows_the_estimated_plan(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT s.name FROM sys.schemas s ORDER BY LEN(s.name)", false, cx);
+        press("ctrl-l", cx);
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).shows_plan());
+        let v = plan_view(&w, cx);
+        let operators = v.read_with(cx, |v, _| v.operators());
+        assert!(operators.contains(&"Sort".to_string()), "{operators:?}");
+        tab(&w, cx).read_with(cx, |t, cx| assert!(t.first_result(cx).is_none(), "nothing ran"));
+        // Running it for real takes the plan away.
+        press("f5", cx);
+        wait(&w, cx, idle);
+        assert!(tab(&w, cx).read_with(cx, |t, cx| t.plan_view().is_none() && t.first_result(cx).is_some()));
+    }
+
+    #[gpui::test]
+    fn the_actual_plan_comes_with_the_results(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT s.name FROM sys.schemas s ORDER BY LEN(s.name)\nSELECT COUNT(*) AS n FROM sys.schemas", false, cx);
+        press("ctrl-m f5", cx);
+        wait(&w, cx, |w, cx| idle(w, cx) && w.tabs[0].read(cx).plan_view().is_some());
+        // The results stay in front.
+        assert!(tab(&w, cx).read_with(cx, |t, cx| !t.shows_plan() && t.first_result(cx).is_some()));
+        assert_eq!(plan_view(&w, cx).read_with(cx, |v, _| v.len()), 2);
+        press("ctrl-m f5", cx);
+        wait(&w, cx, idle);
+        assert!(tab(&w, cx).read_with(cx, |t, _| t.plan_view().is_none()), "it is off again");
+    }
+
+    #[gpui::test]
+    fn commands_work_from_the_menu(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT COUNT(*) AS n FROM sys.schemas", false, cx);
+        let choose = |y: f32, cx: &mut VisualTestContext| {
+            cx.simulate_click(point(px(108.0), px(17.0)), Modifiers::none());
+            cx.run_until_parked();
+            cx.simulate_click(point(px(175.0), px(y)), Modifiers::none());
+            cx.run_until_parked();
+        };
+        choose(166.0, cx);
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).shows_plan());
+        choose(193.0, cx);
+        assert!(tab(&w, cx).read_with(cx, |t, _| t.actual_plan));
+        choose(50.0, cx);
+        wait(&w, cx, |w, cx| idle(w, cx) && w.tabs[0].read(cx).plan_view().is_some());
+    }
+
+    fn plan_file(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../plan/tests/plans").join(name)
+    }
+
+    #[gpui::test]
+    fn plan_files_open_and_can_be_moved_through(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        w.update_in(cx, |w, window, cx| w.open_file(&plan_file("spill_plan.sqlplan"), window, cx));
+        wait(&w, cx, |w, cx| w.tabs.len() == 2 && w.tabs[1].read(cx).shows_plan());
+        assert!(text(&w, cx).contains("LEFT JOIN"), "the SQL is there too");
+        let v = plan_view(&w, cx);
+        let selected = |cx: &VisualTestContext| v.read_with(cx, |v, _| v.selected());
+        // A click selects, and the arrows go along the lines.
+        let middle = v.read_with(cx, |v, _| v.middle(0));
+        cx.simulate_click(middle, Modifiers::none());
+        assert_eq!(selected(cx), Some(0));
+        press("right right right down", cx);
+        assert_eq!(selected(cx), Some(6));
+        press("left left left left", cx);
+        assert_eq!(selected(cx), Some(0));
+        press("escape", cx);
+        assert_eq!(selected(cx), None);
+        // Dragging moves the picture and selects nothing.
+        let ((x, y), zoom) = v.read_with(cx, |v, _| v.view());
+        let from = cx.debug_bounds("plan-picture").unwrap().center();
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(from - point(px(120.0), px(30.0)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(from - point(px(120.0), px(30.0)), MouseButton::Left, Modifiers::none());
+        assert_eq!((v.read_with(cx, |v, _| v.view()), selected(cx)), (((x - 120.0, y - 30.0), zoom), None));
+        // The wheel moves, and with Ctrl it zooms around the mouse.
+        let wheel = |by: f32, modifiers, cx: &mut VisualTestContext| {
+            cx.simulate_event(ScrollEvent {
+                position: from,
+                delta: ScrollDelta::Pixels(point(px(0.0), px(by))),
+                modifiers,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+        wheel(-20.0, Modifiers::none(), cx);
+        assert_eq!(v.read_with(cx, |v, _| v.view()).0.1, y - 50.0);
+        wheel(20.0, Modifiers::control(), cx);
+        assert!(v.read_with(cx, |v, _| v.view()).1 > zoom);
+        // Saved and opened again it is the same, in the encoding of SSMS.
+        let folder = Folder::new();
+        let copy = folder.0.join("copy.sqlplan");
+        cx.dispatch_action(SavePlan);
+        cx.simulate_new_path_selection(|_| Some(copy.clone()));
+        wait(&w, cx, |_, _| copy.exists());
+        cx.run_until_parked();
+        assert!(std::fs::read(&copy).unwrap().starts_with(&[0xFF, 0xFE]));
+        w.update_in(cx, |w, window, cx| w.open_file(&copy, window, cx));
+        wait(&w, cx, |w, cx| w.tabs.len() == 3 && w.tabs[2].read(cx).shows_plan());
+        assert_eq!(plan_view(&w, cx).read_with(cx, |v, _| v.operators()), v.read_with(cx, |v, _| v.operators()));
+        // Something else under that name is refused.
+        let bad = folder.file("bad.sqlplan", "SELECT 1");
+        w.update_in(cx, |w, window, cx| w.open_file(&bad, window, cx));
+        cx.run_until_parked();
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 3);
+    }
+
+    #[gpui::test]
+    fn a_plan_in_the_results_opens_as_a_plan(cx: &mut TestAppContext) {
+        let xml = std::fs::read_to_string(plan_file("tvf_plan.sqlplan")).unwrap();
+        let xml = &xml[xml.find("<ShowPlanXML").unwrap()..];
+        let (w, cx) = open(&format!("SELECT CAST(N'{}' AS nvarchar(max)) AS query_plan", xml.replace('\'', "''")), true, cx);
+        wait(&w, cx, idle);
+        press("f6 ctrl-home enter", cx);
+        wait(&w, cx, |w, cx| w.tabs.len() == 2 && w.tabs[1].read(cx).shows_plan());
+    }
+
+    #[gpui::test]
+    fn a_thousand_operators_move_smoothly(cx: &mut TestAppContext) {
+        let one = |i: usize| {
+            format!(
+                "<RelOp NodeId=\"{i}\" PhysicalOp=\"Hash Match\" LogicalOp=\"Inner Join\" EstimateRows=\"{i}\" EstimatedTotalSubtreeCost=\"{}\"><Hash>",
+                2000 - i
+            )
+        };
+        // Joins of joins: each has a table beside it.
+        let open_tags: String = (0..500).map(|i| format!("{}{}</Hash></RelOp>", one(i * 2), one(i * 2 + 1))).collect();
+        let xml = format!(
+            "<ShowPlanXML><StmtSimple StatementId=\"1\" StatementText=\"SELECT 1\"><QueryPlan>{open_tags}{}</QueryPlan></StmtSimple></ShowPlanXML>",
+            "</Hash></RelOp>".repeat(500)
+        );
+        let folder = Folder::new();
+        let file = folder.file("large.sqlplan", &xml);
+        let (w, cx) = open("", false, cx);
+        w.update_in(cx, |w, window, cx| w.open_file(&file, window, cx));
+        wait(&w, cx, |w, cx| w.tabs.len() == 2 && w.tabs[1].read(cx).shows_plan());
+        let v = plan_view(&w, cx);
+        assert_eq!(v.read_with(cx, |v, _| v.operators().len()), 1000);
+        let at = cx.debug_bounds("plan-picture").unwrap().center();
+        for (what, zoom_out) in [("at 100%", 0), ("all of it", 30)] {
+            for _ in 0..zoom_out {
+                cx.simulate_event(ScrollEvent {
+                    position: at,
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
+                    modifiers: Modifiers::control(),
+                    ..Default::default()
+                });
+            }
+            cx.run_until_parked();
+            let mut times: Vec<Duration> = (0..40)
+                .map(|i| {
+                    let step = if i % 2 == 0 { -15.0 } else { 14.0 };
+                    let start = Instant::now();
+                    cx.simulate_event(ScrollEvent {
+                        position: at,
+                        delta: ScrollDelta::Pixels(point(px(step), px(step))),
+                        ..Default::default()
+                    });
+                    cx.update(|window, cx| window.draw(cx).clear(cx));
+                    start.elapsed()
+                })
+                .collect();
+            times.sort_unstable();
+            println!("1,000 operators {what}: {:?} for a frame, worst {:?}", times[20], times[39]);
+            assert!(times[20] < Duration::from_millis(100), "{:?}", times[20]);
+        }
     }
 
     #[gpui::test]

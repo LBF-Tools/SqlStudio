@@ -12,6 +12,7 @@ local = { path = "../local" }
 # The editor takes its suggestions in these types.
 lsp-types = "0.97"
 meta = { path = "../meta" }
+plan = { path = "../plan" }
 profiles = { path = "../profiles" }
 results = { path = "../results" }
 serde_json = "1"

@@ -12,6 +12,7 @@ mod generate;
 mod grid;
 mod highlight;
 mod picker;
+mod plan_view;
 mod query;
 mod shared;
 mod viewer;

@@ -55,6 +55,9 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `run-statement` | Execute statement at the caret | `ctrl-enter` |
 | `parse` | Check syntax without running | `ctrl-f5` |
 | `stop` | Stop | `shift-escape` |
+| `estimated-plan` | Show the estimated plan | `ctrl-l` |
+| `actual-plan` | Include the actual plan | `ctrl-m` |
+| `save-plan` | Save the plan |  |
 | `choose-database` | Change database | `ctrl-u` |
 | `like-application` | Run like my application (ARITHABORT OFF) |  |
 | `history` | Query history | `ctrl-shift-h` |
