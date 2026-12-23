@@ -15,11 +15,12 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use meta::{Catalog, Database, Details, Hit, How, IndexKind, Kind, Object, Server, quote};
+use meta::{Catalog, Database, Details, Hit, How, IndexKind, Kind, Object, Server, World, quote};
 use session::Engine;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 const ROW: f32 = 22.0;
 /// More results than anyone reads.
@@ -28,7 +29,9 @@ const TOP: u32 = 1000;
 
 pub enum ExplorerEvent {
     /// A new tab with this text, in this database.
-    Open { login: Login, database: String, text: String, run: bool },
+    Open { login: Box<Login>, database: String, text: String, run: bool },
+    /// More is known about a server than before.
+    Names,
 }
 
 /// What a row stands for. Expanded rows are remembered by this, so it holds
@@ -118,6 +121,14 @@ struct Known {
     server: Arc<Server>,
     databases: Load<Vec<Database>>,
     open: HashMap<Rc<str>, Opened>,
+    /// SQL Server's own objects, for suggestions.
+    system: Option<Arc<Catalog>>,
+}
+
+impl Known {
+    fn is_recovering(&self) -> bool {
+        matches!(&self.databases, Load::Ready(all) if all.iter().any(|d| d.closed.as_deref() == Some("recovering")))
+    }
 }
 
 #[derive(Default)]
@@ -238,7 +249,7 @@ impl Explorer {
             let id = self.next;
             self.next += 1;
             let server = Server::new(login.options(""), Some(folder));
-            self.servers.push((id, Known { login: login.clone(), server, databases: Load::Waiting, open: HashMap::new() }));
+            self.servers.push((id, Known { login: login.clone(), server, databases: Load::Waiting, open: HashMap::new(), system: None }));
             self.expanded.insert(Node::Server(id));
             self.read_databases(id, cx);
             id
@@ -269,15 +280,79 @@ impl Explorer {
             let Ok(list) = answer.await else { return };
             let _ = this.update(cx, |e, cx| {
                 if let Some(k) = e.known_mut(id) {
-                    k.databases = match list {
-                        Ok(l) => Load::Ready(l),
-                        Err(e) => Load::Failed(e.to_string()),
-                    };
+                    match list {
+                        Ok(l) => k.databases = Load::Ready(l),
+                        // A list that is a little old is better than none.
+                        Err(_) if matches!(k.databases, Load::Ready(_)) => {}
+                        Err(e) => k.databases = Load::Failed(e.to_string()),
+                    }
+                    if k.is_recovering() {
+                        e.read_databases_again(id, cx);
+                    }
+                    cx.emit(ExplorerEvent::Names);
                     e.layout(cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// A server that has just started opens its databases one after another.
+    fn read_databases_again(&self, id: u32, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |e, cx| e.read_databases(id, cx));
+        })
+        .detach();
+    }
+
+    /// SQL Server's own views and procedures. The same for every database, so
+    /// they are read once, after the user's own.
+    fn read_system(&self, id: u32, cx: &mut Context<Self>) {
+        let Some(k) = self.known(id) else { return };
+        if k.system.is_some() {
+            return;
+        }
+        let server = k.server.clone();
+        let answer = self.engine.spawn(async move { server.system().await });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(c)) = answer.await else { return };
+            let _ = this.update(cx, |e, cx| {
+                if let Some(k) = e.known_mut(id) {
+                    k.system = Some(Arc::new(c));
+                    cx.emit(ExplorerEvent::Names);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Everything known that a script in this database could use.
+    pub fn world(&self, login: &Login, database: &str) -> (World, Option<Arc<Server>>) {
+        let Some(k) = self.server_of(login).and_then(|id| self.known(id)) else { return (World::default(), None) };
+        let known = |o: &Opened| o.catalog.clone();
+        let world = World {
+            current: k.open.iter().find(|o| o.0.eq_ignore_ascii_case(database)).and_then(|o| known(o.1)),
+            others: k.open.iter().filter_map(|(n, o)| Some((n.to_string(), known(o)?))).collect(),
+            databases: if let Load::Ready(d) = &k.databases { d.iter().map(|d| d.name.clone()).collect() } else { vec![] },
+            system: k.system.clone(),
+        };
+        (world, Some(k.server.clone()))
+    }
+
+    /// Reads another database, because a script names it.
+    pub fn need(&mut self, login: &Login, database: &str, cx: &mut Context<Self>) {
+        if let Some(id) = self.server_of(login) {
+            self.open_database(&(id, database.into()), cx);
+        }
+    }
+
+    /// Shows the text of an object in a new tab.
+    pub fn show_definition(&mut self, login: &Login, database: &str, o: Object, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.server_of(login) else { return };
+        // A module can be changed right there.
+        let what = if o.kind.is_module() { What::Alter } else { What::Create };
+        self.script_object((id, database.into()), o, what, window, cx);
     }
 
     fn open_database(&mut self, p: &Place, cx: &mut Context<Self>) {
@@ -347,6 +422,7 @@ impl Explorer {
             }
             Err(e) => o.error = Some(e),
         }
+        cx.emit(ExplorerEvent::Names);
         // Tables that are open in the tree may have changed as well.
         let stale: Vec<i32> = if last { o.details.drain().map(|d| d.0).collect() } else { vec![] };
         for id in stale {
@@ -354,6 +430,9 @@ impl Explorer {
             if self.expanded.iter().any(open) {
                 self.read_details(p, id, cx);
             }
+        }
+        if last {
+            self.read_system(p.0, cx);
         }
         if self.hits.is_some() {
             self.find(cx);
@@ -823,7 +902,7 @@ impl Explorer {
 
     fn open_text(&self, p: &Place, text: String, run: bool, cx: &mut Context<Self>) {
         if let Some(k) = self.known(p.0) {
-            cx.emit(ExplorerEvent::Open { login: k.login.clone(), database: p.1.to_string(), text, run });
+            cx.emit(ExplorerEvent::Open { login: Box::new(k.login.clone()), database: p.1.to_string(), text, run });
         }
     }
 
@@ -833,6 +912,10 @@ impl Explorer {
             nothing(window, cx);
             return;
         };
+        self.script_object(p, o, what, window, cx);
+    }
+
+    fn script_object(&mut self, p: Place, o: Object, what: What, window: &mut Window, cx: &mut Context<Self>) {
         let Some(k) = self.known(p.0) else { return };
         let fits = match what {
             What::Create | What::Drop => true,
@@ -918,6 +1001,7 @@ impl Explorer {
         self.searching.as_ref().is_some_and(|s| !s.is_ready())
             || self.servers.iter().any(|(_, k)| {
                 matches!(k.databases, Load::Waiting)
+                    || k.is_recovering()
                     || k.open.values().any(|o| o.reading || o.details.values().any(|d| matches!(d, Load::Waiting)))
             })
     }

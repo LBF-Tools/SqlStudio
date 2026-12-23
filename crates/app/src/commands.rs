@@ -23,6 +23,12 @@ actions!(
         UpperCase,
         LowerCase,
         ExpandSnippet,
+        Suggest,
+        ParameterInfo,
+        QuickInfo,
+        GoToDefinition,
+        FormatSql,
+        RefreshNames,
         Execute,
         ExecuteStatement,
         Parse,
@@ -138,6 +144,12 @@ pub const COMMANDS: &[Command] = commands! {
         "uncomment" "Uncomment lines" Uncomment ["ctrl-k ctrl-u"];
         "upper-case" "Upper case" UpperCase ["ctrl-shift-u"] separate;
         "lower-case" "Lower case" LowerCase ["ctrl-shift-l"];
+        "format" "Format" FormatSql ["ctrl-k ctrl-d"];
+        "suggest" "Suggest" Suggest ["ctrl-j" "ctrl-space"] separate;
+        "parameter-info" "Parameter help" ParameterInfo ["ctrl-shift-space"];
+        "quick-info" "Details of the name at the caret" QuickInfo ["ctrl-k ctrl-i"];
+        "go-to-definition" "Go to definition" GoToDefinition ["f12"];
+        "refresh-names" "Read names again" RefreshNames ["ctrl-shift-r"];
     }
     "" Query {
         "expand-snippet" "Expand snippet" ExpandSnippet ["tab"];

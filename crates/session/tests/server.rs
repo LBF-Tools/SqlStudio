@@ -178,13 +178,3 @@ fn our_own_requests_do_not_disturb_the_session() {
     talk(&s, &mut rx, "SET NOEXEC ON", 0);
     assert_eq!(s.has_transaction().blocking_recv(), Ok(true));
 }
-
-#[test]
-fn a_separate_query_answers_while_the_session_works() {
-    let e = Engine::new().unwrap();
-    let (s, _rx) = open(&e);
-    assert!(s.run(Script { text: "WAITFOR DELAY '00:00:20'".into(), ..Default::default() }));
-    let rows = e.query(options(), "SELECT name, NULL FROM sys.databases WHERE database_id = 1").blocking_recv().unwrap();
-    assert_eq!(rows, Ok(vec![vec![Some("master".into()), None]]));
-    assert!(e.query(options(), "SELECT 1/0").blocking_recv().unwrap().unwrap_err().contains("Divide by zero"));
-}

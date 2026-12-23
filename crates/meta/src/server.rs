@@ -1,6 +1,6 @@
 //! Background connections to one server, apart from those of the query tabs.
 
-use crate::catalog::{COMPUTED, Catalog, Column, IDENTITY, Kind, NULLABLE, Object, PRIMARY};
+use crate::catalog::{COMPUTED, Catalog, Column, IDENTITY, Kind, Link, Lists, NULLABLE, OUTPUT, Object, PRIMARY};
 use crate::rows::Table;
 use crate::snapshot;
 use crate::types::type_name;
@@ -16,6 +16,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 /// restoring, renaming and dropping it.
 const IDLE: Duration = Duration::from_secs(3);
 /// More than a slow server needs for the names of a large database.
+/// The error for waiting too long for a lock.
+const LOCKED: u32 = 1222;
 const PATIENCE: Duration = Duration::from_secs(120);
 /// Never wait long for someone's open transaction, and read past it: half a
 /// CREATE TABLE in the user's own tab must not block the whole tree.
@@ -71,7 +73,15 @@ impl Server {
 
     /// `database` may be empty for the login's own.
     pub(crate) async fn lease(&self, database: &str) -> Result<Lease, Error> {
-        let key = database.to_lowercase();
+        self.lease_as(database, database.to_lowercase()).await
+    }
+
+    /// A connection that only checks syntax, and so is no good for reading.
+    pub(crate) async fn lease_to_check(&self, database: &str) -> Result<Lease, Error> {
+        self.lease_as(database, format!("{} to check", database.to_lowercase())).await
+    }
+
+    async fn lease_as(&self, database: &str, key: String) -> Result<Lease, Error> {
         let shared = self.slots.lock().unwrap_or_else(PoisonError::into_inner).entry(key).or_default().clone();
         let mut slot = shared.clone().lock_owned().await;
         slot.uses += 1;
@@ -83,6 +93,7 @@ impl Server {
             c.run_quietly(SETTINGS, &Cancel::default()).await?;
             slot.connection = Some(c);
         }
+        // Read before anything else is set on the connection.
         let mut known = self.columns.lock().await;
         let columns = match &*known {
             Some(c) => c.clone(),
@@ -103,7 +114,18 @@ impl Server {
             CASE WHEN state <> 0 THEN 0 WHEN is_auto_close_on = 1 AND is_cleanly_shutdown = 1 THEN 1 ELSE HAS_DBACCESS(name) END AS access FROM sys.databases WHERE source_database_id IS NULL ORDER BY name";
         // Not `master`: a contained user may only enter their own database.
         let mut lease = self.lease(&self.options.database).await?;
-        let t = lease.query(SQL).await?;
+        // The question about access is refused nearly always while someone creates
+        // or changes a database. Then the list is worth more than the answer.
+        // The rest is only locked for a moment.
+        let locked = |t: &Result<Vec<Table>, Error>| matches!(t, Err(Error::Server(m)) if m.iter().any(|m| m.number == LOCKED));
+        let mut t = lease.query(&format!("SET LOCK_TIMEOUT 500; {SQL}; SET LOCK_TIMEOUT 5000;")).await;
+        for _ in 0..6 {
+            if !locked(&t) {
+                break;
+            }
+            t = lease.query(&format!("SET LOCK_TIMEOUT 5000; {};", SQL.replace("HAS_DBACCESS(name)", "1"))).await;
+        }
+        let t = t?;
         let rows = t.first().map(|t| t.rows().collect::<Vec<_>>()).unwrap_or_default();
         Ok(rows
             .into_iter()
@@ -135,7 +157,11 @@ impl Server {
     /// little has changed: then its columns are still good and stay.
     pub async fn names(&self, database: &str, old: Option<&Catalog>) -> Result<Catalog, Error> {
         let mut lease = self.lease(database).await?;
-        let mut t = lease.query(NAMES).await?.into_iter();
+        self.names_from(&mut lease, NAMES, old).await
+    }
+
+    async fn names_from(&self, lease: &mut Lease, sql: &str, old: Option<&Catalog>) -> Result<Catalog, Error> {
+        let mut t = lease.query(sql).await?.into_iter();
         let mut catalog = Catalog::default();
         if let Some(r) = t.next().as_ref().and_then(Table::first) {
             catalog.identity = r.text("identity");
@@ -161,7 +187,8 @@ impl Server {
             && changed(old, &catalog).is_empty()
         {
             (catalog.texts, catalog.has_columns) = (old.texts.clone(), true);
-            keep_columns(&mut catalog, old, &HashMap::new());
+            catalog.links.clone_from(&old.links);
+            keep(&mut catalog, old, &Fresh::default());
         }
         Ok(catalog)
     }
@@ -181,29 +208,81 @@ impl Server {
         let old = old.filter(|o| o.identity == catalog.identity && o.has_columns);
         let since = old.and_then(|o| changed(o, catalog).into_iter().min()).map(date).unwrap_or("19000101".into());
         let mut lease = self.lease(database).await?;
-        let tables = lease.query(&COLUMNS.replace("$since", &since)).await?;
-        let mut fresh: HashMap<i32, Vec<Column>> = HashMap::new();
-        catalog.texts = old.map(|o| o.texts.clone()).unwrap_or_default();
-        for r in tables.iter().flat_map(Table::rows) {
-            let number = |c| r.with_column(c, |t| t.parse::<i64>().ok()).flatten().unwrap_or(0);
-            let shown = r.with_column(2, |t| type_name(t, number(3), number(4), number(5))).unwrap_or_default();
-            let name = r.with_column(1, |t| catalog.texts.add(t)).unwrap_or_default();
-            let mut flags = 0;
-            for (column, flag) in [(6, NULLABLE), (7, IDENTITY), (8, COMPUTED), (9, PRIMARY)] {
-                flags |= if number(column) != 0 { flag } else { 0 };
-            }
-            let type_name = catalog.texts.add(&shown);
-            fresh.entry(number(0) as i32).or_default().push(Column { name, type_name, flags });
-        }
+        columns_from(&mut lease, &COLUMNS.replace("sys.all_", "sys.").replace("$since", &since).replace("$which", OURS), catalog, old)
+            .await?;
         drop(lease);
-        keep_columns(catalog, old.unwrap_or(&Catalog::default()), &fresh);
-        catalog.has_columns = true;
         if let Some(file) = self.snapshot(database) {
             // Only a convenience, so a full disk is no reason to fail.
             let _ = snapshot::write(&file, catalog);
         }
         Ok(())
     }
+
+    /// SQL Server's own views, procedures and functions. They only change with
+    /// the server's version, so they are read once and kept.
+    pub async fn system(&self) -> Result<Catalog, Error> {
+        const VERSION: &str = "SELECT CONVERT(nvarchar(50), SERVERPROPERTY('ProductVersion')) AS version";
+        let mut lease = self.lease("master").await?;
+        let version = lease.query(VERSION).await?.first().and_then(Table::first).map(|r| r.text("version")).unwrap_or_default();
+        // Not the name of any database.
+        let file = self.snapshot("\0system");
+        if let Some(kept) = file.as_ref().and_then(|f| snapshot::read(f)).filter(|c| c.identity == version) {
+            return Ok(kept);
+        }
+        let mut catalog = self.names_from(&mut lease, SYSTEM_NAMES, None).await?;
+        columns_from(&mut lease, &COLUMNS.replace("$since", "19000101").replace("$which", "o.schema_id IN (3, 4)"), &mut catalog, None)
+            .await?;
+        (catalog.identity, catalog.complete) = (version, true);
+        if let Some(f) = file {
+            let _ = snapshot::write(&f, &catalog);
+        }
+        Ok(catalog)
+    }
+}
+
+/// Lists that were read again, by object.
+#[derive(Default)]
+pub(crate) struct Fresh {
+    columns: HashMap<i32, Vec<Column>>,
+    parameters: HashMap<i32, Vec<Column>>,
+}
+
+/// Fills in columns, parameters and keys. What did not change is taken over
+/// from `old`.
+async fn columns_from(lease: &mut Lease, sql: &str, catalog: &mut Catalog, old: Option<&Catalog>) -> Result<(), Error> {
+    let tables = lease.query(sql).await?;
+    let mut fresh = Fresh::default();
+    catalog.texts = old.map(|o| o.texts.clone()).unwrap_or_default();
+    let [columns, parameters, keys] = tables.as_slice() else { return Err(lost()) };
+    for (table, to) in [(columns, &mut fresh.columns), (parameters, &mut fresh.parameters)] {
+        for r in table.rows() {
+            let number = |c| r.with_column(c, |t| t.parse::<i64>().ok()).flatten().unwrap_or(0);
+            let shown = r.with_column(2, |t| type_name(t, number(3), number(4), number(5))).unwrap_or_default();
+            let name = r.with_column(1, |t| catalog.texts.add(t)).unwrap_or_default();
+            let mut flags = 0;
+            for (column, flag) in [(6, NULLABLE), (7, IDENTITY), (8, COMPUTED), (9, PRIMARY), (10, OUTPUT)] {
+                flags |= if number(column) != 0 { flag } else { 0 };
+            }
+            let type_name = catalog.texts.add(&shown);
+            to.entry(number(0) as i32).or_default().push(Column { name, type_name, flags });
+        }
+    }
+    let mut last = None;
+    for r in keys.rows() {
+        let number = |c| r.with_column(c, |t| t.parse::<i64>().ok()).flatten().unwrap_or(0) as i32;
+        let mut text = |c| r.with_column(c, |t| catalog.texts.add(t)).unwrap_or_default();
+        let (key, pair) = (number(0), (text(3), text(4)));
+        if last != Some(key) {
+            catalog.links.push(Link { from: number(1), to: number(2), pairs: vec![] });
+        }
+        last = Some(key);
+        if let Some(l) = catalog.links.last_mut() {
+            l.pairs.push(pair);
+        }
+    }
+    keep(catalog, old.unwrap_or(&Catalog::default()), &fresh);
+    catalog.has_columns = true;
+    Ok(())
 }
 
 impl Lease {
@@ -273,24 +352,23 @@ fn date(n: u64) -> String {
 fn changed(old: &Catalog, new: &Catalog) -> Vec<u64> {
     let same = |o: &&Object| {
         let before = old.by_id.get(&(o.id, o.kind == Kind::Type)).map(|i| &old.objects[*i as usize]);
-        !o.kind.has_columns() || before.is_some_and(|b| b.modified == o.modified && b.kind == o.kind)
+        !(o.kind.has_columns() || o.kind.has_parameters()) || before.is_some_and(|b| b.modified == o.modified && b.kind == o.kind)
     };
     new.objects.iter().filter(|o| !same(o)).map(|o| o.modified).collect()
 }
 
-/// Lays out the columns again: fresh ones where there are any, else the old.
-pub(crate) fn keep_columns(catalog: &mut Catalog, old: &Catalog, fresh: &HashMap<i32, Vec<Column>>) {
-    let (mut all, mut ranges) = (vec![], HashMap::new());
-    for o in catalog.objects.iter().filter(|o| o.kind.has_columns()) {
-        let start = all.len() as u32;
-        if let Some(f) = fresh.get(&o.id) {
-            all.extend_from_slice(f);
-        } else if let Some(r) = old.ranges.get(&o.id) {
-            all.extend_from_slice(&old.columns[r.start as usize..r.end as usize]);
+/// Lays out the lists again: fresh ones where there are any, else the old.
+pub(crate) fn keep(catalog: &mut Catalog, old: &Catalog, fresh: &Fresh) {
+    let (mut columns, mut parameters) = (Lists::default(), Lists::default());
+    for o in &catalog.objects {
+        if o.kind.has_columns() {
+            columns.add(o.id, fresh.columns.get(&o.id).map_or_else(|| old.columns.of(o.id), Vec::as_slice));
         }
-        ranges.insert(o.id, start..all.len() as u32);
+        if o.kind.has_parameters() {
+            parameters.add(o.id, fresh.parameters.get(&o.id).map_or_else(|| old.parameters.of(o.id), Vec::as_slice));
+        }
     }
-    (catalog.columns, catalog.ranges) = (all, ranges);
+    (catalog.columns, catalog.parameters) = (columns, parameters);
 }
 
 /// The first result says which database this is, the others list its objects.
@@ -299,7 +377,7 @@ SELECT CONVERT(varchar(23), create_date, 121) + ' ' + CAST(database_id AS varcha
     ISNULL(HAS_PERMS_BY_NAME(NULL, 'DATABASE', 'VIEW DEFINITION'), 0) AS complete FROM sys.databases WHERE database_id = DB_ID();
 SELECT o.object_id, s.name, o.name, RTRIM(o.type), o.parent_object_id, CONVERT(char(23), o.modify_date, 121)
 FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id
-WHERE o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'PC', 'FS', 'FT', 'AF', 'TR', 'TA', 'SO', 'SN')
+WHERE (o.is_ms_shipped = 0 OR DB_ID() = 4) AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'PC', 'FS', 'FT', 'AF', 'TR', 'TA', 'SO', 'SN')
 UNION ALL
 SELECT object_id, '', name, 'DT', 0, CONVERT(char(23), modify_date, 121) FROM sys.triggers WHERE parent_class = 0 AND is_ms_shipped = 0
 UNION ALL
@@ -309,16 +387,35 @@ UNION ALL
 SELECT t.user_type_id, s.name, t.name, 'UT', 0, '' FROM sys.types t JOIN sys.schemas s ON s.schema_id = t.schema_id
 WHERE t.is_user_defined = 1 AND t.is_table_type = 0;";
 
+/// The same for what belongs to SQL Server itself.
+const SYSTEM_NAMES: &str = "\
+SELECT 'x' AS [identity], 1 AS complete;
+SELECT o.object_id, s.name, o.name, CASE o.type WHEN 'X' THEN 'P' ELSE RTRIM(o.type) END, 0, ''
+FROM sys.all_objects o JOIN sys.schemas s ON s.schema_id = o.schema_id
+WHERE o.schema_id IN (3, 4) AND o.type IN ('V', 'P', 'X', 'FN', 'IF', 'TF');";
+
+/// Everything in a database that people made, and the types of tables.
+const OURS: &str = "(o.is_ms_shipped = 0 OR DB_ID() = 4 OR o.type = 'TT')";
+
+/// Columns, parameters and foreign keys, for objects changed since `$since`.
+/// Foreign keys are few, so all of them are read.
 const COLUMNS: &str = "\
 SELECT c.object_id, c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, \
-    CASE WHEN k.object_id IS NULL THEN 0 ELSE 1 END
+    CASE WHEN k.object_id IS NULL THEN 0 ELSE 1 END, 0
 FROM sys.all_objects o JOIN sys.all_columns c ON c.object_id = o.object_id JOIN sys.types t ON t.user_type_id = c.user_type_id
 LEFT JOIN (SELECT ic.object_id, ic.column_id FROM sys.indexes i JOIN sys.index_columns ic \
     ON ic.object_id = i.object_id AND ic.index_id = i.index_id WHERE i.is_primary_key = 1) k \
     ON k.object_id = c.object_id AND k.column_id = c.column_id
-WHERE o.modify_date >= '$since' AND o.type IN ('U', 'V', 'IF', 'TF', 'TT') \
-    AND (o.is_ms_shipped = 0 OR o.object_id IN (SELECT type_table_object_id FROM sys.table_types))
-ORDER BY c.object_id, c.column_id;";
+WHERE o.modify_date >= '$since' AND o.type IN ('U', 'V', 'IF', 'TF', 'TT') AND $which
+ORDER BY c.object_id, c.column_id;
+SELECT p.object_id, p.name, t.name, p.max_length, p.precision, p.scale, 0, 0, 0, 0, p.is_output
+FROM sys.all_objects o JOIN sys.all_parameters p ON p.object_id = o.object_id JOIN sys.types t ON t.user_type_id = p.user_type_id
+WHERE o.modify_date >= '$since' AND o.type IN ('P', 'X', 'FN', 'IF', 'TF') AND p.parameter_id > 0 AND $which
+ORDER BY p.object_id, p.parameter_id;
+SELECT k.constraint_object_id, k.parent_object_id, k.referenced_object_id, a.name, b.name
+FROM sys.foreign_key_columns k JOIN sys.columns a ON a.object_id = k.parent_object_id AND a.column_id = k.parent_column_id
+JOIN sys.columns b ON b.object_id = k.referenced_object_id AND b.column_id = k.referenced_column_id
+ORDER BY k.constraint_object_id, k.constraint_column_id;";
 
 #[cfg(test)]
 mod tests {
@@ -340,8 +437,8 @@ mod tests {
         assert_eq!(changed(&old, &old), [0u64; 0]);
         let id = new.texts.add("New");
         let ty = new.texts.add("int");
-        let fresh = HashMap::from([(3, vec![Column { name: id, type_name: ty, flags: 0 }])]);
-        keep_columns(&mut new, &old, &fresh);
+        let fresh = Fresh { columns: HashMap::from([(3, vec![Column { name: id, type_name: ty, flags: 0 }])]), ..Default::default() };
+        keep(&mut new, &old, &fresh);
         assert_eq!(new.columns(3).map(|c| c.name.to_string()).collect::<Vec<_>>(), ["New"]);
         assert_eq!(new.columns(2).len(), 3);
     }

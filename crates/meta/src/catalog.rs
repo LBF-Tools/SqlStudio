@@ -83,6 +83,10 @@ impl Kind {
     pub fn has_columns(self) -> bool {
         matches!(self, Kind::Table | Kind::View | Kind::TableFunction | Kind::TableType)
     }
+
+    pub fn has_parameters(self) -> bool {
+        matches!(self, Kind::Procedure | Kind::ScalarFunction | Kind::TableFunction)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -125,6 +129,46 @@ pub(crate) const NULLABLE: u8 = 1;
 pub(crate) const IDENTITY: u8 = 2;
 pub(crate) const COMPUTED: u8 = 4;
 pub(crate) const PRIMARY: u8 = 8;
+/// Of a parameter: the procedure gives it back.
+pub(crate) const OUTPUT: u8 = 16;
+
+/// Columns or parameters of all objects, one object after the other.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Lists {
+    pub all: Vec<Column>,
+    /// Where those of an object are.
+    pub ranges: HashMap<i32, Range<u32>>,
+}
+
+impl Lists {
+    pub fn of(&self, id: i32) -> &[Column] {
+        self.ranges.get(&id).map_or(&[], |r| &self.all[r.start as usize..r.end as usize])
+    }
+
+    pub fn add(&mut self, id: i32, list: &[Column]) {
+        let start = self.all.len() as u32;
+        self.all.extend_from_slice(list);
+        self.ranges.insert(id, start..self.all.len() as u32);
+    }
+}
+
+/// A foreign key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Link {
+    pub from: i32,
+    pub to: i32,
+    /// Column of `from` and column of `to`, as numbers into the texts.
+    pub pairs: Vec<(u32, u32)>,
+}
+
+/// How two tables belong together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relation<'a> {
+    /// The other table.
+    pub other: i32,
+    /// This table's column and the other's.
+    pub pairs: Vec<(&'a str, &'a str)>,
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ColumnInfo<'a> {
@@ -134,6 +178,8 @@ pub struct ColumnInfo<'a> {
     pub identity: bool,
     pub computed: bool,
     pub primary_key: bool,
+    /// Only for parameters.
+    pub output: bool,
 }
 
 /// Each text once.
@@ -167,10 +213,11 @@ pub struct Catalog {
     pub(crate) objects: Vec<Object>,
     pub(crate) by_id: HashMap<(i32, bool), u32>,
     pub(crate) texts: Texts,
-    pub(crate) columns: Vec<Column>,
-    /// Where an object's columns are.
-    pub(crate) ranges: HashMap<i32, Range<u32>>,
-    /// Columns are read after the names, so they may still be missing.
+    pub(crate) columns: Lists,
+    pub(crate) parameters: Lists,
+    pub(crate) links: Vec<Link>,
+    /// Columns, parameters and keys are read after the names, so they may still
+    /// be missing.
     pub has_columns: bool,
 }
 
@@ -212,15 +259,56 @@ impl Catalog {
     }
 
     pub fn columns(&self, id: i32) -> impl ExactSizeIterator<Item = ColumnInfo<'_>> {
-        let range = self.ranges.get(&id).cloned().unwrap_or_default();
-        self.columns[range.start as usize..range.end as usize].iter().map(|c| ColumnInfo {
+        self.columns.of(id).iter().map(|c| self.info(c))
+    }
+
+    /// Parameters of a procedure or function, with their `@`.
+    pub fn parameters(&self, id: i32) -> impl ExactSizeIterator<Item = ColumnInfo<'_>> {
+        self.parameters.of(id).iter().map(|c| self.info(c))
+    }
+
+    fn info(&self, c: &Column) -> ColumnInfo<'_> {
+        ColumnInfo {
             name: &self.texts.list[c.name as usize],
             type_name: &self.texts.list[c.type_name as usize],
             nullable: c.flags & NULLABLE != 0,
             identity: c.flags & IDENTITY != 0,
             computed: c.flags & COMPUTED != 0,
             primary_key: c.flags & PRIMARY != 0,
-        })
+            output: c.flags & OUTPUT != 0,
+        }
+    }
+
+    /// Foreign keys from and to a table.
+    pub fn relations(&self, id: i32) -> Vec<Relation<'_>> {
+        let text = |n: u32| &*self.texts.list[n as usize];
+        let mut out = vec![];
+        for l in self.links.iter().filter(|l| l.from == id || l.to == id) {
+            if l.from == id {
+                out.push(Relation { other: l.to, pairs: l.pairs.iter().map(|p| (text(p.0), text(p.1))).collect() });
+            }
+            if l.to == id && l.from != id {
+                out.push(Relation { other: l.from, pairs: l.pairs.iter().map(|p| (text(p.1), text(p.0))).collect() });
+            }
+        }
+        out
+    }
+
+    /// Finds an object by name, ignoring case. Without a schema, `dbo` wins.
+    pub fn named(&self, schema: Option<&str>, name: &str, fits: impl Fn(Kind) -> bool) -> Option<&Object> {
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || !a.is_ascii() && a.to_lowercase() == b.to_lowercase();
+        let mut found = self.objects.iter().filter(|o| fits(o.kind) && same(&o.name, name));
+        match schema.filter(|s| !s.is_empty()) {
+            Some(s) => found.find(|o| same(&o.schema, s)),
+            None => {
+                let first = found.next()?;
+                if first.schema.eq_ignore_ascii_case("dbo") {
+                    Some(first)
+                } else {
+                    found.find(|o| o.schema.eq_ignore_ascii_case("dbo")).or(Some(first))
+                }
+            }
+        }
     }
 
     /// Objects and columns whose name contains the text, best first.
@@ -256,11 +344,10 @@ impl Catalog {
             // Decide once per text, not once per column.
             let matches: Vec<Option<u8>> = self.texts.list.iter().map(|t| needle.is_in(t).then(|| rank(t) + 3)).collect();
             for (i, o) in self.objects.iter().enumerate().filter(|(_, o)| o.kind.has_columns() && wanted(o)) {
-                let Some(range) = self.ranges.get(&o.id) else { continue };
                 if owner.as_ref().is_some_and(|n| !n.is_in(&o.name)) {
                     continue;
                 }
-                for (c, column) in self.columns[range.start as usize..range.end as usize].iter().enumerate() {
+                for (c, column) in self.columns.of(o.id).iter().enumerate() {
                     if let Some(rank) = matches[column.name as usize] {
                         found.push((rank, o.name.len(), Hit { object: i as u32, column: Some(c as u32) }));
                     }
@@ -281,13 +368,10 @@ pub(crate) mod tests {
     pub(crate) fn sample() -> Catalog {
         let mut c = Catalog { complete: true, has_columns: true, identity: "x".into(), ..Default::default() };
         let mut add = |id, kind, schema: &str, name: &str, columns: &[&str]| {
-            let start = c.columns.len() as u32;
-            for n in columns {
-                let (name, type_name) = (c.texts.add(n), c.texts.add("int"));
-                c.columns.push(Column { name, type_name, flags: NULLABLE });
-            }
-            if !columns.is_empty() {
-                c.ranges.insert(id, start..c.columns.len() as u32);
+            let list: Vec<Column> =
+                columns.iter().map(|n| Column { name: c.texts.add(n), type_name: c.texts.add("int"), flags: NULLABLE }).collect();
+            if !list.is_empty() {
+                c.columns.add(id, &list);
             }
             c.objects.push(Object { id, schema: schema.into(), name: name.into(), kind, parent: 0, modified: 1 });
         };
@@ -296,8 +380,23 @@ pub(crate) mod tests {
         add(3, Kind::Table, "dbo", "OrderLines", &["OrderId", "Qty"]);
         add(4, Kind::View, "dbo", "order", &["Id"]);
         add(1, Kind::Type, "dbo", "Phone", &[]);
+        c.parameters.add(1, &[Column { name: c.texts.add("@Id"), type_name: c.texts.add("int"), flags: OUTPUT }]);
+        c.links.push(Link { from: 3, to: 2, pairs: vec![(c.texts.add("OrderId"), c.texts.add("Id"))] });
         c.index();
         c
+    }
+
+    #[test]
+    fn keys_work_in_both_directions_and_names_prefer_dbo() {
+        let mut c = sample();
+        assert_eq!(c.relations(3), [Relation { other: 2, pairs: vec![("OrderId", "Id")] }]);
+        assert_eq!(c.relations(2), [Relation { other: 3, pairs: vec![("Id", "OrderId")] }]);
+        assert_eq!(c.parameters(1).next().map(|p| (p.name, p.output)), Some(("@Id", true)));
+        assert_eq!(c.named(None, "ORDERS", |k| k == Kind::Table).unwrap().id, 2);
+        c.objects.push(Object { id: 9, schema: "DBO".into(), name: "Orders".into(), kind: Kind::Table, parent: 0, modified: 0 });
+        assert_eq!(c.named(None, "orders", |k| k == Kind::Table).unwrap().id, 9);
+        assert_eq!(c.named(Some("Sales"), "orders", |_| true).unwrap().id, 2);
+        assert_eq!(c.named(Some("x"), "orders", |_| true), None);
     }
 
     fn names(c: &Catalog, text: &str) -> Vec<String> {

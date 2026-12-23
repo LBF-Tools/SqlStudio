@@ -1,6 +1,6 @@
 //! Times the catalog of a database. The seed example makes a large one.
-//! usage: cargo run --release -p meta --example measure -- <server> <database>
-use meta::{Generate, Kind, Progress, Server};
+//! usage: cargo run --release -p meta --example measure -- <server> <database> [a long script]
+use meta::{Generate, Kind, Progress, Server, World, suggest};
 use std::time::Instant;
 use tds::{Encryption, Options};
 
@@ -29,6 +29,46 @@ async fn main() {
     for text in ["o", "custom", "dbo.order", "code4", "nothing at all"] {
         let n = c.search(text, None, true, 500).len();
         lap(&format!("search \"{text}\": {n} shown"));
+    }
+    // Suggestions, in a short script and at the end of a long one.
+    let world = World {
+        current: Some(std::sync::Arc::new(c.clone())),
+        system: Some(std::sync::Arc::new(s.system().await.unwrap())),
+        ..Default::default()
+    };
+    lap("SQL Server's own objects");
+    let long = std::env::args().nth(3).map(|f| std::fs::read_to_string(f).unwrap()).unwrap_or_default();
+    for (what, before) in [("", String::new()), (" after a long script", format!("{long}\nGO\n"))] {
+        for text in [
+            "SELECT * FROM ",
+            "SELECT * FROM Ord",
+            "SELECT o. FROM dbo.OrderCustomer10 o",
+            "SELECT cust",
+            "SELECT * FROM dbo.OrderCustomer10 o WHERE am",
+        ] {
+            let at = before.len() + text.find("o. ").map_or(text.len(), |i| i + 2);
+            let script = format!("{before}{text}");
+            let mut times: Vec<f64> = (0..15)
+                .map(|_| {
+                    let t = Instant::now();
+                    std::hint::black_box(suggest(&script, at, &world, false));
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!("suggest \"{text}|\"{what}: {:.1} ms, worst {:.1} ms", times[7], times[14]);
+        }
+    }
+    lap("all suggestions");
+    for (what, sql) in [("short", "SELECT * FROM dbo.OrderCustomer10 WHERE Id = 1"), ("long", long.as_str())] {
+        let mut times = vec![];
+        for _ in 0..8 {
+            let t = Instant::now();
+            let n = s.check(db, sql).await.unwrap().len();
+            times.push(format!("{:.1}", t.elapsed().as_secs_f64() * 1e3));
+            assert_eq!(n, 0);
+        }
+        println!("syntax check of a {what} script: {} ms", times.join(" "));
     }
     let tables: Vec<_> = c.objects()[c.of_kind(Kind::Table)].iter().take(500).cloned().collect();
     let mut out = vec![];

@@ -16,6 +16,10 @@ pub struct Settings {
     pub editor_font: String,
     /// Show the panel with the objects of the connected servers.
     pub object_explorer: bool,
+    /// Suggest names and keywords while typing. Ctrl+J asks for them anyway.
+    pub suggest: bool,
+    /// Underline what the server does not understand while typing.
+    pub check_syntax: bool,
     /// Ask before UPDATE or DELETE without WHERE.
     pub warn_unsafe: bool,
     pub history: HistoryLimits,
@@ -59,6 +63,8 @@ impl Default for Settings {
             editor_font_size: 10.5,
             editor_font: "Consolas".into(),
             object_explorer: true,
+            suggest: true,
+            check_syntax: true,
             warn_unsafe: true,
             history: HistoryLimits::default(),
             keys: BTreeMap::new(),

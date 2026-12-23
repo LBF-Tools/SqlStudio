@@ -5,6 +5,7 @@
 //! one statement never affects another.
 
 pub mod classify;
+pub mod format;
 pub mod lexer;
 pub mod scope;
 pub mod script;
@@ -12,7 +13,8 @@ pub mod split;
 mod words;
 
 pub use classify::{Class, classify};
+pub use format::{Refused, format};
 pub use lexer::{Kind, Token, lex};
-pub use scope::{Completion, Context, Source, SourceKind, complete};
+pub use scope::{Call, Completion, Context, Source, SourceKind, Star, call_at, complete, declared_at, star_at, written};
 pub use script::{Risk, RiskKind, changes_objects, name_at, redact, risks, statement_at, whole_statements};
 pub use split::{Batch, batches, statements};

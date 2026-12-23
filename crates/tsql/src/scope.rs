@@ -28,6 +28,14 @@ pub enum Context {
     Variable,
     /// After a finished table name: an alias, or the next clause.
     AfterTable,
+    /// A name that does not exist yet: an alias after `AS`, a new table.
+    NewName,
+    /// A data type.
+    Type,
+    /// After `EXEC procedure`: its parameters, without those already `given`.
+    Arguments { procedure: Vec<String>, given: Vec<String> },
+    /// After `INSERT INTO table`, before its column list.
+    AfterInsert { table: Vec<String> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,6 +59,8 @@ pub struct Source {
     /// Known columns. `None` means look them up. A `*` entry stands for every
     /// column of the query's own sources.
     pub columns: Option<Vec<String>>,
+    /// What the query behind this name reads, when it has a `*` in it.
+    pub stars: Vec<Source>,
     /// Comes from an enclosing query, so it ranks lower.
     pub outer: bool,
 }
@@ -74,14 +84,35 @@ pub struct Completion {
     pub locals: Vec<Source>,
     /// Variables declared earlier in the batch.
     pub variables: Vec<String>,
+    /// `SELECT`, `FROM`, `WHERE`, `SET` and so on, or empty.
+    pub clause: &'static str,
+    /// The last finished word or sign before the caret, in upper case.
+    pub previous: String,
+    /// The one before that.
+    pub before_previous: String,
+    /// A finished value or name is right before the caret, so an operator or
+    /// the next clause belongs here rather than another value.
+    pub after_value: bool,
 }
 
 /// Analyses the script at `caret`, a byte offset.
 pub fn complete(src: &str, caret: usize) -> Completion {
     let all = lex(src);
-    let nothing =
-        |context| Completion { context, prefix: String::new(), replace: caret..caret, sources: vec![], locals: vec![], variables: vec![] };
-    if all.iter().any(|t| inside_text(src, t, caret)) {
+    let nothing = |context| Completion {
+        context,
+        prefix: String::new(),
+        replace: caret..caret,
+        sources: vec![],
+        locals: vec![],
+        variables: vec![],
+        clause: "",
+        previous: String::new(),
+        before_previous: String::new(),
+        after_value: false,
+    };
+    // A number that is being typed is no place for names either.
+    let in_number = |t: &Token| t.kind == Kind::Number && (t.start as usize) < caret && caret <= t.end as usize;
+    if all.iter().any(|t| inside_text(src, t, caret) || in_number(t)) {
         return nothing(Context::None);
     }
     let t: Vec<Token> = all.into_iter().filter(|t| t.kind != Kind::Comment).collect();
@@ -108,8 +139,182 @@ pub fn complete(src: &str, caret: usize) -> Completion {
     let mut sources = q.sources_at_caret(&stmt);
     for s in &mut sources {
         q.resolve(s, &locals);
+        s.stars.iter_mut().for_each(|s| q.resolve(s, &locals));
     }
-    Completion { context: q.context(&stmt), prefix, replace, sources, locals, variables: q.variables(batch.start) }
+    let before = q.at.checked_sub(1).filter(|b| *b >= stmt.start && q.at > stmt.start);
+    let context = q.context(&stmt);
+    if context == Context::NewName {
+        sources.clear(); // a new name has nothing to do with them
+    }
+    Completion {
+        context,
+        prefix,
+        replace,
+        sources,
+        locals,
+        variables: q.variables(batch.start),
+        clause: q.clause(&stmt, q.at),
+        previous: before.map(|b| t[b].text(src).to_uppercase()).unwrap_or_default(),
+        before_previous: before
+            .and_then(|b| b.checked_sub(1))
+            .filter(|b| *b >= stmt.start)
+            .map(|b| t[b].text(src).to_uppercase())
+            .unwrap_or_default(),
+        after_value: before.is_some_and(|b| q.ends_value(b)),
+    }
+}
+
+/// A `*` right before the caret that stands for columns.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Star {
+    /// The star, with the alias before it if there is one.
+    pub range: Range<usize>,
+    pub qualifier: Option<String>,
+    pub sources: Vec<Source>,
+}
+
+/// Finds a star to expand: `SELECT *` or `o.*`, but not `2 *` or `COUNT(*`.
+pub fn star_at(src: &str, caret: usize) -> Option<Star> {
+    let t: Vec<Token> = lex(src).into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    let i = t.iter().position(|k| k.end as usize == caret && k.kind == Kind::Operator && k.text(src) == "*")?;
+    let is = |k: usize, words: &[&str]| words.iter().any(|w| t[k].text(src).eq_ignore_ascii_case(w));
+    let before = i.checked_sub(1)?;
+    let c = complete(src, caret);
+    if t[before].kind == Kind::Dot {
+        let q = Query { src, t: &t, typed: None, at: i };
+        let name = q.name(before.checked_sub(1)?)?;
+        return Some(Star { range: t[before - 1].start as usize..caret, qualifier: Some(name), sources: c.sources });
+    }
+    let top = t[before].kind == Kind::Close || t[before].kind == Kind::Number;
+    let top = top && t[..before].iter().enumerate().rev().take(6).any(|(k, _)| is(k, &["TOP"]));
+    let starts =
+        is(before, &["SELECT", "DISTINCT", "ALL", "PERCENT", "TIES"]) || (t[before].kind == Kind::Comma && c.clause == "SELECT") || top;
+    starts.then(|| Star { range: t[i].start as usize..caret, qualifier: None, sources: c.sources })
+}
+
+/// A call that the caret is inside of.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Call {
+    pub name: Vec<String>,
+    /// `EXEC name ...` rather than `name(...)`.
+    pub exec: bool,
+    /// Which argument the caret is in, from 0.
+    pub argument: usize,
+    /// The parameter, when it is given by name.
+    pub named: Option<String>,
+}
+
+pub fn call_at(src: &str, caret: usize) -> Option<Call> {
+    let all = lex(src);
+    if all.iter().any(|t| t.kind == Kind::Comment && inside_text(src, t, caret)) {
+        return None;
+    }
+    let t: Vec<Token> = all.into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    let at = t.partition_point(|k| {
+        (k.end as usize) < caret || k.end as usize == caret && matches!(k.kind, Kind::Open | Kind::Comma | Kind::Close)
+    });
+    let q = Query { src, t: &t, typed: None, at };
+    let stmt = q.current(&statements(src, &t));
+    let end = at.min(t.len());
+    // Behind the `;` a call is over.
+    if stmt.start >= end
+        || t[end - 1].kind == Kind::Semicolon
+        || t.get(end).is_some_and(|k| k.kind == Kind::Semicolon && k.end as usize == caret)
+    {
+        return None;
+    }
+    // The innermost open parenthesis with a name before it.
+    let commas = |from: usize| {
+        let mut depth = 0;
+        let mut n = 0;
+        for k in &t[from..end] {
+            match k.kind {
+                Kind::Open => depth += 1,
+                Kind::Close => depth -= 1,
+                Kind::Comma if depth == 0 => n += 1,
+                _ => {}
+            }
+        }
+        n
+    };
+    let mut i = end;
+    while let Some(open) = q.opened_by(&stmt, i) {
+        let mut first = open;
+        while first > stmt.start
+            && (matches!(t[first - 1].kind, Kind::Dot)
+                || q.name(first - 1).is_some() && (first == open || t[first].kind == Kind::Dot)
+                || first == open && q.any(first - 1, &["CONVERT", "COALESCE", "NULLIF", "LEFT", "RIGHT", "TRY_CONVERT"]))
+        {
+            first -= 1;
+        }
+        let is_list = first > stmt.start
+            && q.any(first - 1, &["INTO", "TABLE", "INSERT", "REFERENCES", "INDEX", "KEY", "AS", "JOIN"])
+            && !q.is(first - 1, "JOIN");
+        if first < open && !is_list {
+            let name = t[first..open]
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| k.kind != Kind::Dot)
+                .map(|(k, x)| q.name(first + k).unwrap_or_else(|| x.text(src).into()));
+            return Some(Call { name: name.collect(), exec: false, argument: commas(open + 1), named: None });
+        }
+        i = open;
+    }
+    if !q.any(stmt.start, &["EXEC", "EXECUTE"]) {
+        return None;
+    }
+    let assigned = t.get(stmt.start + 2).is_some_and(|k| k.text(src) == "=");
+    let (name, next) = q.dotted(stmt.start + if assigned { 3 } else { 1 });
+    if name.is_empty() || caret <= t[next - 1].end as usize {
+        return None;
+    }
+    let from = t[next..end.max(next)].iter().rposition(|k| k.kind == Kind::Comma).map_or(next, |c| next + c + 1);
+    let named = t
+        .get(from)
+        .filter(|k| k.kind == Kind::Variable && t.get(from + 1).is_some_and(|e| e.text(src) == "="))
+        .map(|k| k.text(src).to_string());
+    Some(Call { name, exec: true, argument: commas(next), named })
+}
+
+/// Where a variable, a temp table or a CTE of the script is made: the range of
+/// its name, and the text that says what it is, such as `@a int`.
+pub fn declared_at(src: &str, offset: usize, name: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let t: Vec<Token> = lex(src).into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    let at = t.partition_point(|k| (k.end as usize) <= offset);
+    let q = Query { src, t: &t, typed: None, at };
+    let same = |i: usize| q.name(i).is_some_and(|n| n.eq_ignore_ascii_case(name));
+    let batch = q.batch();
+    let span = |a: usize, b: usize| t[a].start as usize..t[b].end as usize;
+    if name.starts_with('@') {
+        // It has to be declared before it is used, so the first one is it.
+        let i = batch.clone().find(|i| same(*i))?;
+        let mut last = i + 1 + usize::from(q.is(i + 1, "AS"));
+        q.name(last).filter(|n| !n.starts_with('@')).or_else(|| q.is(last, "TABLE").then(String::new))?;
+        while q.kind(last + 1) == Some(Kind::Dot) && q.name(last + 2).is_some() {
+            last += 2;
+        }
+        if q.kind(last + 1) == Some(Kind::Open) {
+            last = q.close_of(last + 1, batch.end).min(batch.end - 1);
+        }
+        return Some((span(i, i), span(i, last)));
+    }
+    let made = |i: usize| {
+        let temp = name.starts_with('#') && i > 0 && q.any(i - 1, &["TABLE", "INTO"]);
+        let cte = (q.is(i + 1, "AS") && q.kind(i + 2) == Some(Kind::Open))
+            || (q.kind(i + 1) == Some(Kind::Open) && q.is(q.close_of(i + 1, t.len()) + 1, "AS"));
+        let cte = cte && i > 0 && (q.is(i - 1, "WITH") || q.kind(i - 1) == Some(Kind::Comma));
+        temp || cte
+    };
+    let i = (0..t.len()).filter(|i| same(*i) && made(*i)).rfind(|i| t[*i].start as usize <= offset)?;
+    Some((span(i, i), span(i, i)))
+}
+
+/// A name as it has to be written: in brackets only when it needs them.
+pub fn written(name: &str) -> String {
+    let regular = name.chars().next().is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '#' | '@'))
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$'))
+        && !is_reserved(name);
+    if regular { name.into() } else { format!("[{}]", name.replace(']', "]]")) }
 }
 
 /// True inside a comment or string. At the very end of a finished one the
@@ -209,11 +414,31 @@ impl Query<'_> {
         }
     }
 
+    /// Whether a value or name is finished at `b`.
+    fn ends_value(&self, b: usize) -> bool {
+        match self.kind(b) {
+            Some(Kind::Quoted | Kind::Variable | Kind::String | Kind::Number | Kind::Close) => true,
+            Some(Kind::Word) => {
+                let w = self.t[b].text(self.src);
+                !is_reserved(w) || self.any(b, &["END", "NULL", "CURRENT_TIMESTAMP", "CURRENT_USER", "SYSTEM_USER", "SESSION_USER"])
+            }
+            Some(Kind::Operator) => self.t[b].text(self.src) == "*" && b > 0 && self.any(b - 1, &["SELECT", "DISTINCT", "ALL"]),
+            _ => false,
+        }
+    }
+
     // ---- What is at the caret ------------------------------------------------
 
     fn context(&self, stmt: &Range<usize>) -> Context {
         if self.typed.is_some_and(|i| self.kind(i) == Some(Kind::Variable)) {
-            return Context::Variable;
+            // Declaring one, or naming a parameter in a call.
+            let before = self.at.checked_sub(1).filter(|b| *b >= stmt.start);
+            if before.is_some_and(|b| {
+                self.is(b, "DECLARE") || (self.is(stmt.start, "DECLARE") && self.kind(b) == Some(Kind::Comma) && self.depth(stmt, b) == 0)
+            }) {
+                return Context::NewName;
+            }
+            return self.arguments(stmt).unwrap_or(Context::Variable);
         }
         if self.at <= stmt.start {
             return Context::Statement;
@@ -246,6 +471,12 @@ impl Query<'_> {
         }
         let dotted = !qualifier.is_empty();
         let b = before;
+        if self.new_name(stmt, b) {
+            return Context::NewName;
+        }
+        if !dotted && self.wants_type(stmt, b) {
+            return Context::Type;
+        }
         if self.any(b, &["FROM", "JOIN", "APPLY", "INTO", "USING", "UPDATE", "TABLE", "VIEW", "REFERENCES", "MERGE"])
             || (self.any(b, &["INSERT", "DELETE"]) && b == stmt.start)
         {
@@ -259,6 +490,15 @@ impl Query<'_> {
         }
         if dotted {
             return Context::Member { qualifier };
+        }
+        if let Some(a) = self.arguments(stmt) {
+            return a;
+        }
+        if self.is(stmt.start, "INSERT") {
+            let (table, next) = self.dotted(stmt.start + 1 + usize::from(self.is(stmt.start + 1, "INTO")));
+            if !table.is_empty() && next == self.at {
+                return Context::AfterInsert { table };
+            }
         }
         if self.is(b, "ON") && self.clause(stmt, b) == "FROM" {
             return Context::JoinCondition;
@@ -299,6 +539,127 @@ impl Query<'_> {
             }
         }
         ""
+    }
+
+    /// How many parentheses are open at `i`.
+    fn depth(&self, stmt: &Range<usize>, i: usize) -> i32 {
+        self.t[stmt.start..i].iter().fold(0, |d, k| match k.kind {
+            Kind::Open => d + 1,
+            Kind::Close => d - 1,
+            _ => d,
+        })
+    }
+
+    /// Whether what follows token `b` is a name that someone makes up.
+    fn new_name(&self, stmt: &Range<usize>, b: usize) -> bool {
+        const THINGS: &[&str] = &[
+            "TABLE",
+            "VIEW",
+            "PROC",
+            "PROCEDURE",
+            "FUNCTION",
+            "TRIGGER",
+            "INDEX",
+            "TYPE",
+            "SCHEMA",
+            "SEQUENCE",
+            "SYNONYM",
+            "LOGIN",
+            "USER",
+            "ROLE",
+            "DATABASE",
+            "STATISTICS",
+        ];
+        if self.any(b, THINGS) && self.is(stmt.start, "CREATE") && b < stmt.start + 6 && self.depth(stmt, b) == 0 {
+            return true;
+        }
+        if self.is(b, "CONSTRAINT") && !self.any(b.wrapping_sub(1), &["DROP", "CHECK", "NOCHECK"]) {
+            return true;
+        }
+        // On a line of its own it starts a CTE, even when the SQL above is not
+        // finished. A hint follows its table.
+        if self.is(b, "WITH") && b > 0 && self.src[self.t[b - 1].end as usize..self.t[b].start as usize].contains('\n') {
+            return true;
+        }
+        // A CTE, but not a hint or option.
+        if (self.is(b, "WITH") && b == stmt.start)
+            || (self.is(stmt.start, "WITH")
+                && self.kind(b) == Some(Kind::Comma)
+                && self.kind(b.wrapping_sub(1)) == Some(Kind::Close)
+                && self.depth(stmt, b) == 0
+                && !self.t[stmt.start..b]
+                    .iter()
+                    .enumerate()
+                    .any(|(i, _)| self.any(stmt.start + i, &["SELECT"]) && self.depth(stmt, stmt.start + i) == 0))
+        {
+            return true;
+        }
+        // An alias. `CREATE VIEW v AS` and `CAST(x AS` go on with something else.
+        self.is(b, "AS") && matches!(self.clause(stmt, b), "SELECT" | "FROM" | "OUTPUT") && !self.in_cast(stmt, b)
+    }
+
+    /// Whether `b` is directly inside `CAST(` or `TRY_CAST(`.
+    fn in_cast(&self, stmt: &Range<usize>, b: usize) -> bool {
+        self.opened_by(stmt, b).is_some_and(|o| o > 0 && self.any(o - 1, &["CAST", "TRY_CAST"]))
+    }
+
+    /// The parenthesis that is open at `b`.
+    fn opened_by(&self, stmt: &Range<usize>, b: usize) -> Option<usize> {
+        let mut depth = 0;
+        (stmt.start..b).rev().find(|i| {
+            match self.t[*i].kind {
+                Kind::Close => depth += 1,
+                Kind::Open if depth == 0 => return true,
+                Kind::Open => depth -= 1,
+                _ => {}
+            }
+            false
+        })
+    }
+
+    fn wants_type(&self, stmt: &Range<usize>, b: usize) -> bool {
+        if self.is(b, "AS") {
+            return self.in_cast(stmt, b) || (self.is(stmt.start, "DECLARE") && self.kind(b - 1) == Some(Kind::Variable));
+        }
+        if self.kind(b) == Some(Kind::Open) {
+            return self.any(b.wrapping_sub(1), &["CONVERT", "TRY_CONVERT"]);
+        }
+        // `DECLARE @a`, or a parameter of a procedure before its body.
+        if self.kind(b) == Some(Kind::Variable) && b > stmt.start {
+            let declares = self.any(b - 1, &["DECLARE"])
+                || self.kind(b - 1) == Some(Kind::Comma) && self.is(stmt.start, "DECLARE") && self.depth(stmt, b) == 0;
+            let header = self.any(stmt.start, &["CREATE", "ALTER"])
+                && !self.t[stmt.start..b].iter().enumerate().any(|(i, _)| self.is(stmt.start + i, "AS"));
+            return declares || (header && (self.depth(stmt, b) == 1 || self.kind(b - 1) != Some(Kind::Open)));
+        }
+        // A column of a new table: `(name` or `, name`.
+        let table = (self.is(stmt.start, "CREATE") && self.is(stmt.start + 1, "TABLE")) || self.is(stmt.start, "DECLARE");
+        table
+            && self.name(b).is_some()
+            && self.depth(stmt, b) == 1
+            && matches!(self.kind(b - 1), Some(Kind::Open | Kind::Comma))
+            && self.opened_by(stmt, b).is_some_and(|o| o > stmt.start && (self.name(o - 1).is_some() || self.is(o - 1, "TABLE")))
+    }
+
+    /// The call that the caret is in, when it is `EXEC procedure ...`.
+    fn arguments(&self, stmt: &Range<usize>) -> Option<Context> {
+        if !self.any(stmt.start, &["EXEC", "EXECUTE"]) {
+            return None;
+        }
+        // `EXEC @result = procedure`
+        let assigned =
+            self.kind(stmt.start + 1) == Some(Kind::Variable) && self.t.get(stmt.start + 2).is_some_and(|k| k.text(self.src) == "=");
+        let (procedure, next) = self.dotted(stmt.start + if assigned { 3 } else { 1 });
+        if procedure.is_empty() || next > self.at || self.typed.is_some_and(|t| t < next) {
+            return None;
+        }
+        // Only where an argument starts, not in the middle of one.
+        if self.at > next && self.kind(self.at - 1) != Some(Kind::Comma) {
+            return None;
+        }
+        let named = |i: usize| self.kind(i) == Some(Kind::Variable) && self.t.get(i + 1).is_some_and(|k| k.text(self.src) == "=");
+        let given = (next..stmt.end).filter(|i| named(*i) && Some(*i) != self.typed).map(|i| self.t[i].text(self.src).to_string());
+        Some(Context::Arguments { procedure, given: given.collect() })
     }
 
     fn in_case(&self, stmt: &Range<usize>) -> bool {
@@ -432,6 +793,7 @@ impl Query<'_> {
                         name: vec![],
                         alias: Some(a),
                         columns: Some(vec!["*".into()]),
+                        stars: vec![],
                         outer: false,
                     });
                 }
@@ -489,7 +851,7 @@ impl Query<'_> {
         if i >= end {
             return None;
         }
-        let mut s = Source { kind: SourceKind::Object, name: vec![], alias: None, columns: None, outer: false };
+        let mut s = Source { kind: SourceKind::Object, name: vec![], alias: None, columns: None, stars: vec![], outer: false };
         let mut next;
         if self.kind(i) == Some(Kind::Open) {
             let close = self.close_of(i, end);
@@ -499,6 +861,7 @@ impl Query<'_> {
             }
             s.kind = SourceKind::Derived;
             s.columns = Some(self.projection(i + 1..close));
+            s.stars = self.stars(&s.columns, i + 1..close);
             next = close + 1;
         } else {
             (s.name, next) = self.dotted(i);
@@ -553,6 +916,11 @@ impl Query<'_> {
             () => k,
         };
         next.min(end)
+    }
+
+    /// The sources of a query that selects `*`.
+    fn stars(&self, columns: &Option<Vec<String>>, r: Range<usize>) -> Vec<Source> {
+        if columns.iter().flatten().any(|c| c == "*") { self.sources(&r) } else { vec![] }
     }
 
     fn name_list(&self, r: Range<usize>) -> Vec<String> {
@@ -631,7 +999,9 @@ impl Query<'_> {
             // A CTE can name itself, so it counts from its own body onwards.
             if i + 1 < self.at {
                 let columns = columns.or_else(|| Some(self.projection(i + 2..close)));
-                out.push(Source { kind: SourceKind::Cte, name: vec![name], alias: None, columns, outer: false });
+                let mut stars = self.stars(&columns, i + 2..close);
+                stars.iter_mut().for_each(|s| self.resolve(s, &out));
+                out.push(Source { kind: SourceKind::Cte, name: vec![name], alias: None, columns, stars, outer: false });
             }
             i = close + 1;
             if self.kind(i) != Some(Kind::Comma) {
@@ -648,6 +1018,7 @@ impl Query<'_> {
         let mut out: Vec<Source> = vec![];
         let end = end.min(self.t.len());
         for i in 0..end {
+            let mut from = None;
             let found = if self.is(i, "TABLE") && self.is(i.wrapping_sub(1), "CREATE") && self.kind(i + 2) == Some(Kind::Open) {
                 self.name(i + 1).filter(|n| n.starts_with('#')).map(|n| (n, self.definitions(i + 2, end)))
             } else if self.is(i, "TABLE") && i > batch && self.kind(i + 1) == Some(Kind::Open) {
@@ -656,13 +1027,18 @@ impl Query<'_> {
             } else if self.is(i, "INTO") && self.name(i + 1).is_some_and(|n| n.starts_with('#')) {
                 let select = (0..i).rev().find(|s| self.is(*s, "SELECT"));
                 let inserts = i > 0 && self.is(i - 1, "INSERT");
+                from = select
+                    .map(|s| s..self.t[i..end].iter().position(|k| k.kind == Kind::Semicolon || k.kind == Kind::Go).map_or(end, |e| i + e));
                 select.filter(|_| !inserts).and_then(|s| Some((self.name(i + 1)?, self.projection(s..i))))
             } else {
                 None
             };
             if let Some((name, columns)) = found {
                 out.retain(|s| !s.label().eq_ignore_ascii_case(&name)); // dropped and created again
-                out.push(Source { kind: SourceKind::Local, name: vec![name], alias: None, columns: Some(columns), outer: false });
+                let columns = Some(columns);
+                let mut stars = from.map(|r| self.stars(&columns, r)).unwrap_or_default();
+                stars.iter_mut().for_each(|s| self.resolve(s, &out));
+                out.push(Source { kind: SourceKind::Local, name: vec![name], alias: None, columns, stars, outer: false });
             }
         }
         out
@@ -706,6 +1082,7 @@ impl Query<'_> {
         {
             s.kind = l.kind;
             s.columns = s.columns.take().or_else(|| l.columns.clone());
+            s.stars.clone_from(&l.stars);
         }
     }
 }

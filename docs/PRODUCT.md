@@ -32,7 +32,7 @@ These are targets. "Today" is the M3 app on the development machine, measured wi
 | Installer download | 20 MB or less | not built (exe is 34.1 MB) |
 | Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | not measured |
 | Key press to painted character, p99 | 16 ms or less | not measured |
-| Completion popup with 50,000 objects cached | 16 ms or less | not measured |
+| Completion popup with 50,000 objects cached | 16 ms or less | suggestions ready in 0.1 to 2 ms, 10 ms at worst in a 400 kB script; drawing not measured apart |
 | First rows on screen after they reach the client | 50 ms or less | not measured |
 | Cancel click to cancelled query, local server | 250 ms or less | not measured |
 | Longest UI-thread task in normal use | 8 ms or less | not measured |
@@ -102,9 +102,13 @@ SSAS, SSIS and SSRS; replication; Always On wizards; Maintenance Plans; Database
 | Ctrl+U | Change database |
 | Ctrl+K,Ctrl+C / Ctrl+K,Ctrl+U | Comment / uncomment |
 | Ctrl+Shift+U / Ctrl+Shift+L | Upper case / lower case |
-| Ctrl+Shift+R | Refresh the completion cache |
+| Ctrl+Shift+R | Read the names for suggestions again |
 | Ctrl+Shift+C | Copy with headers |
-| Ctrl+J | Open completion |
+| Ctrl+J, Ctrl+Space | Show suggestions |
+| Ctrl+Shift+Space | Parameter help |
+| Ctrl+K, Ctrl+I | Details of the name at the caret |
+| Ctrl+K, Ctrl+D | Format the text or the selected lines |
+| F12, Ctrl+click | Go to definition |
 | F8 | Object Explorer |
 | Shift+Alt+arrows | Block selection |
 

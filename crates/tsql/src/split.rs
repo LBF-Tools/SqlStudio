@@ -226,7 +226,8 @@ fn begins_new(src: &str, t: &[Token], i: usize, w: &str, s: &State) -> bool {
                 after.as_str(),
                 "COLUMN" | "CONSTRAINT" | "PERIOD" | "INDEX" | "MEMBER" | "PARTITION" | "FILE" | "ENCRYPTION" | "CONTRACT"
             );
-            verb != "ALTER" || !(part || prev.kind == Kind::Comma)
+            let or_alter = w == "ALTER" && before == "OR" && verb == "CREATE";
+            !or_alter && (verb != "ALTER" || !(part || prev.kind == Kind::Comma))
         }
         "ROLLBACK" => !(verb == "ALTER" && before == "WITH"),
         "EXEC" | "EXECUTE" => !(feeds || before == "WITH" || (ddl && prev.kind == Kind::Comma)),
@@ -270,6 +271,7 @@ mod tests {
             "CREATE TRIGGER t ON dbo.T AFTER INSERT, UPDATE, DELETE AS",
             "ALTER DATABASE d SET SINGLE_USER WITH ROLLBACK IMMEDIATE",
             "ALTER DATABASE d SET SINGLE_USER WITH ROLLBACK AFTER 10 SECONDS",
+            "CREATE OR ALTER VIEW v AS SELECT 1",
             "DECLARE c CURSOR FOR WITH a (x) AS (SELECT 1) SELECT x FROM a",
             "ALTER PARTITION FUNCTION f () MERGE RANGE (10)",
             "ALTER MASTER KEY DROP ENCRYPTION BY PASSWORD = 'x'",

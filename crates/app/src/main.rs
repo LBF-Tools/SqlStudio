@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod ask;
+mod assist;
 mod bench;
 mod commands;
 mod connect;

@@ -2,12 +2,12 @@
 //!
 //! The file is a cache. Anything odd about it means reading the server again.
 
-use crate::catalog::{Catalog, Column, Kind, Object};
+use crate::catalog::{Catalog, Column, Kind, Link, Object};
 use std::io;
 use std::path::Path;
 
 /// Changes with the format.
-const MAGIC: &[u8; 8] = b"catalog1";
+const MAGIC: &[u8; 8] = b"catalog2";
 
 /// Names of servers and databases are not valid file names, so use a hash.
 pub(crate) fn file_name(parts: &[&str]) -> String {
@@ -36,13 +36,22 @@ pub(crate) fn write(path: &Path, c: &Catalog) -> io::Result<()> {
         o.extend(x.modified.to_le_bytes());
         text(&mut o, &x.schema);
         text(&mut o, &x.name);
-        let columns = c.ranges.get(&x.id).filter(|_| x.kind.has_columns()).cloned().unwrap_or_default();
-        number(&mut o, columns.len() as u32);
-        for column in &c.columns[columns.start as usize..columns.end as usize] {
-            number(&mut o, column.name);
-            number(&mut o, column.type_name);
-            o.push(column.flags);
+        // Types have numbers of their own, which are not those of objects.
+        let columns = if x.kind.has_columns() { c.columns.of(x.id) } else { &[] };
+        let parameters = if x.kind.has_parameters() { c.parameters.of(x.id) } else { &[] };
+        for list in [columns, parameters] {
+            number(&mut o, list.len() as u32);
+            for column in list {
+                number(&mut o, column.name);
+                number(&mut o, column.type_name);
+                o.push(column.flags);
+            }
         }
+    }
+    number(&mut o, c.links.len() as u32);
+    for l in &c.links {
+        [l.from as u32, l.to as u32, l.pairs.len() as u32].into_iter().for_each(|n| number(&mut o, n));
+        l.pairs.iter().flat_map(|p| [p.0, p.1]).for_each(|n| number(&mut o, n));
     }
     number(&mut o, c.texts.list.len() as u32);
     c.texts.list.iter().for_each(|t| text(&mut o, t));
@@ -59,20 +68,28 @@ pub(crate) fn read(path: &Path) -> Option<Catalog> {
         let kind = *Kind::ALL.get(usize::from(r.byte()?))?;
         let modified = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
         let (schema, name) = (r.text()?.into(), r.text()?.into());
-        let start = c.columns.len() as u32;
-        for _ in 0..r.number()? {
-            c.columns.push(Column { name: r.number()?, type_name: r.number()?, flags: r.byte()? });
-        }
+        let mut list = || (0..r.number()?).map(|_| Some(Column { name: r.number()?, type_name: r.number()?, flags: r.byte()? })).collect();
+        let (columns, parameters): (Option<Vec<Column>>, Option<Vec<Column>>) = (list(), list());
         if kind.has_columns() {
-            c.ranges.insert(id, start..c.columns.len() as u32);
+            c.columns.add(id, &columns?);
+        }
+        if kind.has_parameters() {
+            c.parameters.add(id, &parameters?);
         }
         c.objects.push(Object { id, schema, name, kind, parent, modified });
+    }
+    for _ in 0..r.number()? {
+        let (from, to) = (r.number()? as i32, r.number()? as i32);
+        let pairs = (0..r.number()?).map(|_| Some((r.number()?, r.number()?))).collect::<Option<_>>()?;
+        c.links.push(Link { from, to, pairs });
     }
     for _ in 0..r.number()? {
         c.texts.add(r.text()?);
     }
     let texts = c.texts.list.len() as u32;
-    let sound = r.0 == MAGIC && c.columns.iter().all(|x| x.name < texts && x.type_name < texts);
+    let sound = r.0 == MAGIC
+        && c.columns.all.iter().chain(&c.parameters.all).all(|x| x.name < texts && x.type_name < texts)
+        && c.links.iter().flat_map(|l| &l.pairs).all(|p| p.0 < texts && p.1 < texts);
     c.index();
     sound.then_some(c)
 }
@@ -106,7 +123,7 @@ mod tests {
         let mut c = crate::catalog::tests::sample();
         // Reading gives the columns in the order of the objects.
         let old = c.clone();
-        crate::server::keep_columns(&mut c, &old, &Default::default());
+        crate::server::keep(&mut c, &old, &Default::default());
         let path = std::env::temp_dir().join(format!("snapshot-test-{}.names", std::process::id()));
         write(&path, &c).unwrap();
         assert_eq!(read(&path).unwrap(), c);

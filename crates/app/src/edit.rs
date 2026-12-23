@@ -14,7 +14,7 @@ pub struct Edit {
 
 /// The whole lines a selection touches. A selection that ends at the start of a
 /// line does not touch that line.
-fn lines(text: &str, s: &Range<usize>) -> Range<usize> {
+pub fn lines(text: &str, s: &Range<usize>) -> Range<usize> {
     let start = text[..s.start].rfind('\n').map_or(0, |i| i + 1);
     let last = if s.end > s.start && text[..s.end].ends_with('\n') { s.end - 1 } else { s.end };
     let end = text[last..].find('\n').map_or(text.len(), |i| last + i);
@@ -38,6 +38,40 @@ fn each_line(text: &str, s: &Range<usize>, change: impl Fn(&str) -> String) -> O
         range.start..range.start + new.len()
     };
     Some(Edit { range, text: new, select })
+}
+
+/// Lays out the whole text, or the lines of a selection.
+///
+/// # Errors
+/// With a reason for the user when it has to stay as it is.
+pub fn format(text: &str, s: &Range<usize>) -> Result<Option<Edit>, &'static str> {
+    let range = if s.is_empty() { 0..text.len() } else { lines(text, s) };
+    let old = &text[range.clone()];
+    let first = old.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let indent =
+        if s.is_empty() { 0 } else { first.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum() };
+    let new = match tsql::format(old, indent) {
+        Ok(new) => new,
+        Err(tsql::Refused::Sqlcmd) => return Err("Text with sqlcmd commands such as :setvar cannot be formatted."),
+        Err(tsql::Refused::Changed(_)) => return Err("This text was left as it is, because formatting would have changed what it does."),
+    };
+    if new == old {
+        return Ok(None);
+    }
+    let select = if s.is_empty() {
+        // The caret stays behind the same letter.
+        let mut letters = old[..s.start].bytes().filter(|b| !b.is_ascii_whitespace()).count();
+        let at = new.bytes().position(|b| {
+            letters = letters.saturating_sub(usize::from(!b.is_ascii_whitespace()));
+            letters == 0
+        });
+        let at = if s.start == 0 { 0 } else { at.map_or(new.len(), |i| i + 1) };
+        let at = (at..=new.len()).find(|i| new.is_char_boundary(*i)).unwrap_or(new.len());
+        at..at
+    } else {
+        range.start..range.start + new.len()
+    };
+    Ok(Some(Edit { range, text: new, select }))
 }
 
 /// Puts `--` before every line, as SSMS does.
@@ -139,6 +173,20 @@ mod tests {
         // Selecting a line with its line break is that line alone.
         assert_eq!(apply("a\nb", comment("a\nb", &(0..2))).0, "--a\nb");
         assert_eq!(comment("a", &(1..1)).unwrap().select, 3..3);
+    }
+
+    #[test]
+    fn formats_and_keeps_the_caret() {
+        // Behind the `d` of Id, before and after.
+        let text = "select   Id,Name from   dbo.T";
+        let e = format(text, &(11..11)).unwrap().unwrap();
+        assert_eq!((e.text.as_str(), e.select.clone()), ("SELECT Id, Name FROM dbo.T", 9..9));
+        // Only the lines that are selected, which keep their indent.
+        let text = "x\n    select  1\n    select  2\ny";
+        assert_eq!(apply(text, format(text, &(4..20)).unwrap()).0, "x\n    SELECT 1\n    SELECT 2\ny");
+        assert_eq!(format("SELECT 1", &(0..0)), Ok(None));
+        assert!(format(":r file.sql", &(0..0)).is_err());
+        assert_eq!(format("select é", &(9..9)).unwrap().unwrap().select, 9..9);
     }
 
     #[test]

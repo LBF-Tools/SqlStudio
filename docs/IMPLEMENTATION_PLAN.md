@@ -252,7 +252,7 @@ Measured with `cargo run --release -p meta --example seed` and `--example measur
 | | |
 |---|---|
 | Names, first time | 0.8 s |
-| Columns, first time, in the background | 2.2 s |
+| Columns, parameters and foreign keys, first time, in the background | 1.9 s |
 | Names on the next start, from disk | 20 ms |
 | Refresh with nothing changed | 0.26 s |
 | Search | 1 to 10 ms, off the UI thread |
@@ -268,14 +268,26 @@ Not checked yet:
 
 ### M4: completion and formatting
 
-- [ ] Completion through gpui-kit's `CompletionProvider`, with the ranking from section 2
-- [ ] Whole `JOIN` clauses from foreign keys; `*` and INSERT column-list expansion
-- [ ] Temp tables, table variables, CTEs, procedure parameters, cross-database names
-- [ ] Columns offered before FROM is written
-- [ ] Never replace text that already matches an alias in scope
-- [ ] Parameter help, hover details, go to definition
-- [ ] Formatter with the token check
-- [ ] Test syntax checking with `SET PARSEONLY` on a second connection; keep it only if it is fast
+- [x] Completion through gpui-kit's `CompletionProvider`, ranked by how well the name fits and how likely its kind is. Ranking by what was used recently is left out until someone misses it
+- [x] Whole `JOIN` clauses and `ON` conditions from foreign keys, also with several columns; `*` with Tab; the column list of an `INSERT` with `VALUES`
+- [x] Temp tables, table variables, CTEs, subqueries (also through `*`), procedure parameters, names in other databases (read when a script mentions them), SQL Server's own views and procedures
+- [x] Columns offered before FROM is written, from every table
+- [x] No menu where Enter or Tab would do harm: on a finished word, while an alias or a new name is made up, in text, comments and numbers
+- [x] Parameter help, hover details, go to definition (F12, Ctrl+click)
+- [x] Formatter with the token check, for the whole text or the selected lines
+- [x] Syntax checking with `SET PARSEONLY` on a connection of its own. Kept: 0.3 ms for a query, 25 ms for a 400 kB script, 400 ms after the last key
+
+| Measured | |
+|---|---|
+| Suggestions with 50,000 objects | 0.1 to 2 ms, worst 2.7 ms |
+| The same at the end of a 400 kB script | 3 to 7 ms, worst 10.3 ms. Texts over 100 kB are looked at in the background |
+| Formatting | 1 MB in 20 to 30 ms |
+| Caret cases | 116 for the context and about 230 for the suggestions, and 3,510 combinations with broken SQL around them |
+| Formatted scripts | 1,086 real and test scripts: none changed, all stable the second time. SQL Server reads each of them as it did before |
+
+Not checked yet:
+
+- [ ] Hovering and Ctrl+click with a real mouse. Tests use the keyboard for both
 
 **Exit:** 300 caret cases pass. Completion meets its budget with 50,000 objects. The formatter changes no tokens in any test script.
 
@@ -346,6 +358,14 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-23 | Suggestions never take a key they were not asked for: a finished word, a new name and a pasted text close the menu, and a space opens it only after words such as FROM and JOIN |
+| 2026-12-23 | Table names are inserted with their schema, columns with their alias when more than one table is in reach, and brackets only where they are needed |
+| 2026-12-23 | A formatted text whose tokens differ is thrown away. Comparing tokens was not enough: `||=` and `<<` are two tokens to us and one to the server, so operators that touch must keep touching |
+| 2026-12-23 | An error at the caret is not underlined, because it is only unfinished |
+| 2026-12-23 | A script that names `PARSEONLY` or `NOEXEC` is not checked while typing. Turning the setting off would run the rest |
+| 2026-12-23 | `msdb` shows its own tables although Microsoft ships them: people query `msdb.dbo.sysjobs` |
+| 2026-12-23 | The list of databases does not wait for one that is being changed. After half a second it comes without the question whether each may be opened. Databases that are still recovering are asked about again |
+| 2026-12-23 | `lsp-types` is a direct dependency of `app`, because the editor takes suggestions in its types. It was in the build already |
 | 2026-12-23 | Metadata connections close after 3 idle seconds, because one that stays in a database blocks restoring, renaming and dropping it. They read uncommitted, so an open transaction never blocks the tree |
 | 2026-12-23 | Never call `HAS_DBACCESS` for a sleeping database. LocalDB and Express close idle databases, and asking opens each one: 3.5 s for 20 |
 | 2026-12-23 | Queries about one object use a parameter for its number, so the server reuses the plan. Without that, each table took over ten times longer |

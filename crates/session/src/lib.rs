@@ -36,8 +36,8 @@ enum Request {
     Transaction(oneshot::Sender<bool>),
 }
 
-/// Rows of text from [`Engine::query`]. NULL is `None`.
-pub type Table = Vec<Vec<Option<String>>>;
+/// Rows of text. NULL is `None`.
+type Table = Vec<Vec<Option<String>>>;
 
 /// What the server told us when we connected.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -148,27 +148,6 @@ impl Engine {
         let (reply, receiver) = oneshot::channel();
         self.runtime.spawn(async move {
             let _ = reply.send(work.await);
-        });
-        receiver
-    }
-
-    /// Runs one query on a connection of its own and returns the first result.
-    /// The user's session is not touched, whatever state it is in.
-    pub fn query(&self, options: Options, sql: &'static str) -> oneshot::Receiver<Result<Table, String>> {
-        let (reply, receiver) = oneshot::channel();
-        self.runtime.spawn(async move {
-            let cancel = Cancel::default();
-            let work = async {
-                let mut c = Connection::connect(&options, &cancel, |_| {}).await?;
-                let events = c.run_quietly(sql, &cancel).await?;
-                c.close().await;
-                Ok(events)
-            };
-            let events: Result<_, Error> = match tokio::time::timeout(QUIET_TIMEOUT * 2, work).await {
-                Ok(r) => r,
-                Err(_) => Err(Error::Connection("The server did not answer in time.".into())),
-            };
-            let _ = reply.send(events.map(|e| first_table(&e)).map_err(|e| e.to_string()));
         });
         receiver
     }

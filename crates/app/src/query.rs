@@ -1,6 +1,7 @@
 //! One query tab: editor, connection, results and messages.
 
 use crate::ask::ask;
+use crate::assist::Assist;
 use crate::commands::*;
 use crate::connect::Login;
 use crate::edit::{self, Edit, Stops};
@@ -9,10 +10,12 @@ use crate::grid::{Grid, GridEvent, grouped};
 use crate::highlight;
 use crate::shared::Shared;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position};
+use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
+use gpui_kit::component::input::{Editor, EditorState, Enter, InputEvent, Position, Rope, RopeExt as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
 use gpui_kit::*;
 use local::{Entry, Script as File};
+use meta::{Definition, Mistake, Object, Server, Signature, World, definition, expand_star, signature};
 use results::{Area, Format, Job, ResultSet, View, write_excel};
 use session::{Engine, Info, Outcome, Script, Session, Update};
 use std::cell::RefCell;
@@ -32,6 +35,8 @@ const RESULT_MEMORY: usize = 256 << 20;
 const REFRESH: Duration = Duration::from_millis(50);
 /// How long the server may take to stop before we offer to disconnect.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// How long nobody types before the syntax is checked.
+const PAUSE: Duration = Duration::from_millis(400);
 /// Results shown as text stop here; an export has no limit.
 const TEXT_ROWS: u64 = 100_000;
 const TEXT_BYTES: usize = 5 << 20;
@@ -61,6 +66,15 @@ pub enum TabEvent {
     ObjectsChanged,
     /// The text changed, so it should be kept safe.
     Edited,
+    /// The script names a database whose objects are not known yet.
+    NeedsDatabase(String),
+    /// The names of this database should be read again.
+    ReadNames,
+    /// The user wants to see how an object is made.
+    ShowObject {
+        database: String,
+        object: Object,
+    },
     /// The user wants to see a whole value.
     OpenValue {
         title: String,
@@ -91,6 +105,15 @@ struct Candidate {
     number: u64,
     session: Session,
     login: Login,
+}
+
+/// Shows the arguments of the call at the caret.
+#[derive(Default)]
+struct Help {
+    /// From the first `(` until the caret leaves the call or Escape.
+    wanted: bool,
+    shown: Option<Signature>,
+    work: Option<Task<()>>,
 }
 
 /// The script that is running, for the history.
@@ -155,8 +178,20 @@ pub struct QueryTab {
     export: Option<(Arc<Job>, u64)>,
     /// Places left to fill in after a snippet.
     stops: Stops,
+    assist: Rc<Assist>,
+    /// Knows the server that the script is for.
+    server: Option<Arc<Server>>,
+    help: Help,
+    /// The revision and the caret that were last looked at.
+    seen: (u64, usize),
+    /// Suggestions wait for this database. With the revision that needs it.
+    waiting: Option<(String, u64)>,
+    checking: Option<Task<()>>,
+    mistakes: Vec<Mistake>,
+    /// The text that has these mistakes.
+    checked: Rope,
     messages_focus: FocusHandle,
-    _changes: Subscription,
+    _changes: [Subscription; 2],
     grid_events: Vec<Subscription>,
 }
 
@@ -165,9 +200,11 @@ impl EventEmitter<TabEvent> for QueryTab {}
 impl QueryTab {
     /// Makes a tab without a connection.
     pub fn new(title: SharedString, text: String, engine: Rc<Engine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let assist = Assist::new(cx.weak_entity());
         let editor = cx.new(|cx| {
             let mut e = EditorState::new(window, cx).language("sql").line_number(true).default_value(text);
             e.set_highlighter_factory(highlight::factory(), cx);
+            assist.attach(&mut e);
             e
         });
         let changes = cx.subscribe(&editor, |t: &mut Self, _, e: &InputEvent, cx| {
@@ -175,6 +212,7 @@ impl QueryTab {
                 t.changed(cx);
             }
         });
+        let moves = cx.observe(&editor, |t: &mut Self, _, cx| t.caret_moved(cx));
         Self {
             title,
             file: None,
@@ -210,8 +248,16 @@ impl QueryTab {
             changes_objects: false,
             export: None,
             stops: Stops::default(),
+            assist,
+            server: None,
+            help: Help::default(),
+            seen: (0, 0),
+            waiting: None,
+            checking: None,
+            mistakes: vec![],
+            checked: Rope::new(),
             messages_focus: cx.focus_handle(),
-            _changes: changes,
+            _changes: [changes, moves],
             grid_events: vec![],
         }
     }
@@ -219,6 +265,8 @@ impl QueryTab {
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.revision += 1;
         self.edited = true;
+        self.mistakes.clear();
+        self.check_soon(cx);
         cx.emit(TabEvent::Edited);
         cx.notify();
     }
@@ -717,8 +765,18 @@ impl QueryTab {
             let plain = e.focus_handle(cx).is_focused(window) && e.selected_range().is_empty() && e.selections().len() == 1;
             (e.text().to_string(), e.cursor(), plain)
         };
+        if self.editor.read(cx).completion_menu_state().open {
+            window.dispatch_action(Box::new(Enter { secondary: false, shift: false }), cx);
+            return;
+        }
         if let Some(places) = self.stops.next(text.len(), caret) {
             self.go_to_places(places, cx);
+            return;
+        }
+        // Tab behind a `*` writes out the columns.
+        if plain && let Some((range, text)) = expand_star(&text, caret, &self.assist.world()) {
+            let end = range.start + text.len();
+            self.edit(Some(Edit { range, text, select: end..end }), window, cx);
             return;
         }
         let found = if plain { edit::expand(&text, caret, &Shared::settings(cx).snippets()) } else { None };
@@ -737,6 +795,207 @@ impl QueryTab {
 
     fn go_to_places(&self, places: Vec<usize>, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, cx| e.set_selections(places.into_iter().map(|p| (p..p, false)).collect(), cx));
+    }
+
+    /// Lays out the selected lines, or everything.
+    fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let e = self.editor.read(cx);
+        match edit::format(&e.text().to_string(), &e.selected_range()) {
+            Ok(e) => self.edit(e, window, cx),
+            Err(why) => cx.emit(TabEvent::Notice { text: why.into(), error: false }),
+        }
+    }
+
+    // ---- What is known about the script -----------------------------------------
+
+    /// Takes over what is known about the server now.
+    pub fn set_world(&mut self, (world, server): (World, Option<Arc<Server>>), cx: &mut Context<Self>) {
+        let ready =
+            |(name, revision): &(String, u64)| *revision == self.revision && world.others.iter().any(|o| o.0.eq_ignore_ascii_case(name));
+        let ready = self.waiting.as_ref().is_some_and(ready);
+        let old = self.assist.set_world(world);
+        // Freeing many thousands of names takes a while, so not here.
+        cx.background_executor().spawn(async move { drop(old) }).detach();
+        let first = self.server.is_none() && server.is_some();
+        self.server = server;
+        if first {
+            self.check_soon(cx);
+        }
+        if ready {
+            self.waiting = None;
+            let (editor, window) = (self.editor.clone(), self.window);
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    if editor.read(cx).focus_handle(cx).is_focused(window) {
+                        editor.update(cx, |e, cx| e.show_completions(window, cx));
+                    }
+                });
+            });
+        }
+    }
+
+    pub fn need_database(&mut self, name: String, asked: bool, cx: &mut Context<Self>) {
+        let new = self.waiting.as_ref().is_none_or(|w| w.0 != name);
+        self.waiting = Some((name.clone(), self.revision));
+        if new || asked {
+            cx.emit(TabEvent::NeedsDatabase(name));
+        }
+    }
+
+    /// Goes to where the name at a place is made.
+    pub fn follow(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let world = self.assist.world();
+        match definition(&self.text(cx), at, &world) {
+            Some(Definition::Here(r)) => self.editor.update(cx, |e, cx| {
+                let start = e.text().offset_to_position(r.start);
+                e.set_cursor_position(start, window, cx); // scrolls there
+                e.set_selected_range(r, cx);
+            }),
+            Some(Definition::Object(_, o)) if ["sys", "INFORMATION_SCHEMA"].iter().any(|s| o.schema.eq_ignore_ascii_case(s)) => {
+                cx.emit(TabEvent::Notice { text: format!("{} is part of SQL Server.", o.title()), error: false });
+            }
+            Some(Definition::Object(database, object)) => {
+                cx.emit(TabEvent::ShowObject { database: database.unwrap_or_else(|| self.database.clone()), object });
+            }
+            None => cx.emit(TabEvent::Notice { text: "Nothing is known about this name.".into(), error: false }),
+        }
+    }
+
+    fn caret_moved(&mut self, cx: &mut Context<Self>) {
+        let e = self.editor.read(cx);
+        let now = (self.revision, e.cursor());
+        if now == self.seen {
+            return;
+        }
+        let typed = now.0 != self.seen.0 && now.1 > 0;
+        self.seen = now;
+        let before = e.text().chars_at(now.1).reversed().next();
+        if !typed && !self.mistakes.is_empty() {
+            self.underline(cx);
+        }
+        if typed && self.assist.automatic.get() && matches!(before, Some('(' | ',' | ' ')) {
+            self.look_for_call(before == Some(' '), cx);
+        } else if self.help.wanted {
+            self.look_for_call(false, cx);
+        }
+    }
+
+    /// Finds the call at the caret. A space only counts for a procedure.
+    fn look_for_call(&mut self, only_exec: bool, cx: &mut Context<Self>) {
+        let (world, text, caret) = (self.assist.world(), self.editor.read(cx).text().clone(), self.seen.1);
+        let was_wanted = self.help.wanted;
+        self.help.work = Some(cx.spawn(async move |this, cx| {
+            let find = async move { signature(&text.to_string(), caret, &world) };
+            let found = cx.background_executor().spawn(find).await;
+            let _ = this.update(cx, |t, cx| {
+                let shown = found.filter(|s| was_wanted || !only_exec || s.exec);
+                t.help.wanted = shown.is_some();
+                if t.help.shown != shown {
+                    t.help.shown = shown;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn show_help(&mut self, cx: &mut Context<Self>) {
+        self.seen = (self.revision, self.editor.read(cx).cursor());
+        self.help.wanted = true;
+        self.look_for_call(false, cx);
+    }
+
+    /// Asks the server about the syntax once nobody has typed for a moment.
+    fn check_soon(&mut self, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone().filter(|_| Shared::settings(cx).check_syntax) else { return };
+        let (engine, revision) = (self.engine.clone(), self.revision);
+        self.checking = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            let Ok((text, database)) = this.update(cx, |t, cx| (t.editor.read(cx).text().clone(), t.database.clone())) else { return };
+            let checked = text.clone();
+            let found = engine.spawn(async move { server.check(&database, &text.to_string()).await }).await;
+            // Without an answer nothing is known, and that is no reason to complain.
+            let Ok(Ok(mistakes)) = found else { return };
+            let _ = this.update(cx, |t, cx| {
+                if t.revision == revision {
+                    (t.mistakes, t.checked) = (mistakes, checked);
+                    t.underline(cx);
+                }
+            });
+        }));
+    }
+
+    /// Underlines the mistakes, except where the caret is: that is not a
+    /// mistake but something unfinished.
+    fn underline(&self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| {
+            let (text, caret) = (e.text().clone(), e.cursor());
+            if text != self.checked {
+                return;
+            }
+            let here = |m: &Mistake| {
+                m.range.start <= caret && (caret <= m.range.end || text.slice(m.range.end..caret).chars().all(char::is_whitespace))
+            };
+            let shown: Vec<&Mistake> = self.mistakes.iter().filter(|m| !here(m)).collect();
+            let Some(all) = e.diagnostics_mut() else { return };
+            if all.iter().map(|d| d.range.start).eq(shown.iter().map(|m| m.range.start)) {
+                return;
+            }
+            all.reset(&text);
+            for m in shown {
+                let range = text.offset_to_position(m.range.start)..text.offset_to_position(m.range.end);
+                all.push(Diagnostic::new(range, m.text.clone()).with_severity(DiagnosticSeverity::Error));
+            }
+            cx.notify();
+        });
+    }
+
+    /// Texts that are underlined, for tests.
+    #[cfg(test)]
+    pub fn underlined(&self, cx: &App) -> Vec<String> {
+        let e = self.editor.read(cx);
+        let text = e.text();
+        let all = e.diagnostics().into_iter().flat_map(|d| d.iter());
+        all.map(|d| text.slice(d.range.clone()).to_string()).collect()
+    }
+
+    #[cfg(test)]
+    pub fn help(&self) -> Option<&Signature> {
+        self.help.shown.as_ref()
+    }
+
+    /// The arguments of a call, right above the line that is being written.
+    fn help_element(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        let s = self.help.shown.as_ref()?;
+        let e = self.editor.read(cx);
+        if !e.focus_handle(cx).is_focused(window) {
+            return None;
+        }
+        let caret = e.range_to_bounds(&(e.cursor()..e.cursor()))?;
+        let theme = cx.theme();
+        let quiet = |t: String| div().text_color(theme.muted_foreground).child(t);
+        let mut line =
+            div().flex().flex_wrap().child(div().child(s.name.clone())).child(quiet(if s.exec { "\u{a0}".into() } else { "(".into() }));
+        for (i, p) in s.parameters.iter().enumerate() {
+            let last = i + 1 == s.parameters.len();
+            let text = format!("{p}{}", if last { "" } else { ",\u{a0}" });
+            line = line.child(if i == s.active {
+                div().text_color(theme.blue).font_weight(FontWeight::BOLD).child(text)
+            } else {
+                quiet(text)
+            });
+        }
+        if s.parameters.is_empty() {
+            line = line.child(quiet("no arguments".into()));
+        }
+        if !s.exec {
+            line = line.child(quiet(")".into()));
+        }
+        let look = div().debug_selector(|| "parameter-help".into()).max_w(px(640.0)).px_2().py_1().text_sm().rounded(theme.radius);
+        let look =
+            look.border_1().border_color(theme.border).bg(theme.popover).text_color(theme.popover_foreground).shadow_md().child(line);
+        // The suggestions open below the line.
+        let at = anchored().anchor(Anchor::BottomLeft).position(caret.origin - point(px(0.0), px(4.0))).snap_to_window();
+        Some(deferred(at.child(look)).into_any_element())
     }
 
     // ---- Results as text and files --------------------------------------------
@@ -964,6 +1223,7 @@ impl QueryTab {
 
     fn editor_element(&self, cx: &App) -> Editor {
         let s = Shared::settings(cx);
+        self.assist.automatic.set(s.suggest);
         // Points to pixels, as everywhere in Windows.
         let size = px((s.editor_font_size * 4.0 / 3.0).clamp(8.0, 60.0));
         Editor::new(&self.editor).h(relative(1.0)).bordered(false).font_family(s.editor_font.clone()).text_size(size)
@@ -1081,9 +1341,16 @@ fn break_pressed() -> bool {
 }
 
 impl Render for QueryTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = div()
             .size_full()
+            .capture_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" && t.help.wanted {
+                    t.help = Help::default();
+                    cx.notify();
+                }
+            }))
+            .children(self.help_element(window, cx))
             .debug_selector(|| "editor".into())
             .on_drop(cx.listener(|t, d: &Dragged, window, cx| t.drop_text(d.0.to_string(), window, cx)))
             .child(self.editor_element(cx));
@@ -1132,6 +1399,12 @@ impl Render for QueryTab {
             .on_action(cx.listener(|t, _: &UpperCase, window, cx| t.with_selection(|s, r| edit::change_case(s, r, true), window, cx)))
             .on_action(cx.listener(|t, _: &LowerCase, window, cx| t.with_selection(|s, r| edit::change_case(s, r, false), window, cx)))
             .on_action(cx.listener(|t, _: &ExpandSnippet, window, cx| t.tab_key(window, cx)))
+            .on_action(cx.listener(|t, _: &FormatSql, window, cx| t.format(window, cx)))
+            .on_action(cx.listener(|t, _: &Suggest, window, cx| t.editor.update(cx, |e, cx| e.show_completions(window, cx))))
+            .on_action(cx.listener(|t, _: &ParameterInfo, _, cx| t.show_help(cx)))
+            .on_action(cx.listener(|t, _: &QuickInfo, window, cx| t.editor.update(cx, |e, cx| e.show_hover(window, cx))))
+            .on_action(cx.listener(|t, _: &GoToDefinition, window, cx| t.follow(t.editor.read(cx).cursor(), window, cx)))
+            .on_action(cx.listener(|_, _: &RefreshNames, _, cx| cx.emit(TabEvent::ReadNames)))
             .on_action(cx.listener(|t, _: &ResultsToGrid, window, cx| t.show_as(false, window, cx)))
             .on_action(cx.listener(|t, _: &ResultsToText, window, cx| t.show_as(true, window, cx)))
             .on_action(cx.listener(|t, _: &ExportCsv, _, cx| t.save_results("csv", cx)))

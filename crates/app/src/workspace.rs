@@ -16,6 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Them
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use local::{Draft, Drafts, Entry, Script as File};
+use meta::Server;
 use profiles::Profile;
 use session::{Engine, Outcome};
 use std::path::{Path, PathBuf};
@@ -199,6 +200,7 @@ impl Workspace {
                 if let Some(login) = t.login.clone() {
                     let database = t.database.clone();
                     self.explorer.update(cx, |e, cx| e.connected(&login, &database, cx));
+                    self.tell(tab, cx);
                 }
                 if trying {
                     self.trying = None;
@@ -233,9 +235,20 @@ impl Workspace {
                 if let Some(login) = t.login.clone() {
                     let database = t.database.clone();
                     self.explorer.update(cx, |e, cx| e.connected(&login, &database, cx));
+                    self.tell(tab, cx);
                 }
             }
-            TabEvent::ObjectsChanged => {
+            TabEvent::NeedsDatabase(name) => {
+                if let Some(login) = tab.read(cx).login.clone() {
+                    self.explorer.update(cx, |e, cx| e.need(&login, name, cx));
+                }
+            }
+            TabEvent::ShowObject { database, object } => {
+                if let Some(login) = tab.read(cx).login.clone() {
+                    self.explorer.update(cx, |e, cx| e.show_definition(&login, database, object.clone(), window, cx));
+                }
+            }
+            TabEvent::ObjectsChanged | TabEvent::ReadNames => {
                 let t = tab.read(cx);
                 if let Some(login) = t.login.clone() {
                     let database = t.database.clone();
@@ -249,10 +262,6 @@ impl Workspace {
     }
 
     fn choose_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Asking about access would open every database that LocalDB or Express
-        // has put to sleep, which takes seconds.
-        const NAMES: &str = "SELECT name FROM sys.databases WHERE state = 0 AND CASE WHEN is_auto_close_on = 1 AND is_cleanly_shutdown = 1 \
-            THEN 1 ELSE HAS_DBACCESS(name) END = 1 ORDER BY name";
         let Some(tab) = self.current().cloned() else { return };
         let Some(login) = tab.read(cx).login.clone().filter(|l| !l.lacks_password()) else {
             self.show_form(Some(tab), window, cx);
@@ -262,13 +271,14 @@ impl Workspace {
             notice("Wait until the query has finished to change the database.".into(), false, window, cx);
             return;
         }
-        let names = self.engine.query(login.options(""), NAMES);
+        let server = Server::new(login.options(""), None);
+        let names = self.engine.spawn(async move { server.databases().await });
         cx.spawn_in(window, async move |_, cx| {
-            let names = names.await.unwrap_or_else(|_| Err("the app is closing".into()));
+            let Ok(names) = names.await else { return };
             let _ = cx.update(|window, cx| match names {
                 Ok(rows) => {
                     let now = tab.read(cx).database.clone();
-                    let names = rows.into_iter().filter_map(|mut r| r.pop().flatten());
+                    let names = rows.into_iter().filter(|d| d.closed.is_none()).map(|d| d.name);
                     let items = names.map(|n| Item {
                         detail: if n == now { "current".into() } else { "".into() },
                         label: n.clone().into(),
@@ -283,10 +293,22 @@ impl Workspace {
         .detach();
     }
 
+    /// Tells a tab what is known about its server.
+    fn tell(&self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
+        let t = tab.read(cx);
+        if let Some(login) = &t.login {
+            let known = self.explorer.read(cx).world(login, &t.database);
+            tab.update(cx, |t, cx| t.set_world(known, cx));
+        }
+    }
+
     fn explorer_event(&mut self, _: &Entity<Explorer>, e: &ExplorerEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let ExplorerEvent::Open { login, database, text, run } = e;
+        let ExplorerEvent::Open { login, database, text, run } = e else {
+            self.tabs.iter().for_each(|t| self.tell(t, cx));
+            return;
+        };
         let tab = self.make_tab(text.clone(), window, cx);
-        let mut login = login.clone();
+        let mut login = Login::clone(login);
         login.profile.database.clone_from(database);
         tab.update(cx, |t, cx| {
             // Only what has more than a SELECT in it is worth a question.
@@ -1111,7 +1133,7 @@ mod tests {
     fn wait_for_dialog(cx: &mut VisualTestContext) {
         let start = Instant::now();
         while !dialog(cx) {
-            assert!(start.elapsed() < Duration::from_secs(20), "no dialog came");
+            assert!(start.elapsed() < Duration::from_secs(60), "no dialog came");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1139,7 +1161,14 @@ mod tests {
     }
 
     /// Lets the network threads work until something is true.
+    #[track_caller]
     fn wait(w: &Entity<Workspace>, cx: &mut VisualTestContext, done: impl Fn(&Workspace, &App) -> bool) {
+        // Far more than anything needs. Making a database can wait long for its
+        // turn when all test suites run at once.
+        wait_for(60, w, cx, done);
+    }
+    #[track_caller]
+    fn wait_for(seconds: u64, w: &Entity<Workspace>, cx: &mut VisualTestContext, done: impl Fn(&Workspace, &App) -> bool) {
         let start = Instant::now();
         loop {
             cx.executor().advance_clock(Duration::from_millis(50));
@@ -1147,7 +1176,7 @@ mod tests {
             if w.read_with(cx, |w, cx| done(w, cx)) {
                 return;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+            assert!(start.elapsed() < Duration::from_secs(seconds), "timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1617,6 +1646,7 @@ mod tests {
         assert!(dialog(cx));
     }
 
+    #[track_caller]
     fn quiet(w: &Entity<Workspace>, cx: &mut VisualTestContext) {
         cx.run_until_parked();
         wait(w, cx, |w, cx| !w.explorer.read(cx).is_reading());
@@ -1632,7 +1662,10 @@ mod tests {
     /// A database with a few objects. Returns its name.
     fn shop(cx: &mut TestAppContext) -> (String, Entity<Workspace>, &mut VisualTestContext) {
         let (w, cx) = open("", false, cx);
-        let name = format!("app_test_{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let (now, n) =
+            (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let name = format!("app_test_{now}_{n}");
         let script = format!(
             "CREATE DATABASE {name};\nGO\nUSE {name};\nGO\nCREATE TABLE dbo.Orders (Id int IDENTITY PRIMARY KEY, Customer nvarchar(50) NULL);\n\
              INSERT dbo.Orders VALUES (N'One'), (N'Two');\nGO\nCREATE PROC dbo.GetOrders @Id int AS SELECT * FROM dbo.Orders WHERE Id = @Id;\nGO\n\
@@ -1741,11 +1774,213 @@ mod tests {
         drop_shop(&name, &w, cx);
     }
 
+    /// Types like a person: every key on its own.
+    fn type_text(text: &str, cx: &mut VisualTestContext) {
+        for c in text.chars() {
+            cx.simulate_input(&c.to_string());
+            cx.run_until_parked();
+        }
+    }
+    fn menu(w: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<String> {
+        tab(w, cx).read_with(cx, |t, cx| {
+            let m = t.editor.read(cx).completion_menu_state();
+            if m.open { m.items.iter().map(|i| i.label.clone()).collect() } else { vec![] }
+        })
+    }
+    /// Columns are there, and the server's own names.
+    #[track_caller]
+    fn known(w: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        wait(w, cx, |w, cx| {
+            let t = w.tabs[w.active].read(cx);
+            let (known, _) = w.explorer.read(cx).world(t.login.as_ref().unwrap(), &t.database);
+            known.current.is_some_and(|c| c.has_columns) && known.system.is_some()
+        });
+        quiet(w, cx);
+    }
+
+    #[gpui::test]
+    fn names_are_suggested_while_typing(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        known(&w, cx);
+        set_text(&w, "", cx);
+        type_text("sel", cx);
+        assert_eq!(menu(&w, cx), ["SELECT"]);
+        press("tab", cx);
+        assert_eq!(text(&w, cx), "SELECT");
+        // A star, a table with Enter, and an alias that nothing gets in the way of.
+        type_text(" * from ord", cx);
+        assert_eq!(menu(&w, cx)[0], "Orders");
+        press("enter", cx);
+        type_text(" o", cx);
+        assert_eq!(menu(&w, cx), Vec::<String>::new());
+        press("enter", cx);
+        type_text("where o.", cx);
+        assert_eq!(menu(&w, cx), ["Id", "Customer"]);
+        press("down enter", cx);
+        type_text(" = 'x'", cx);
+        assert_eq!(text(&w, cx), "SELECT * from dbo.Orders o\nwhere o.Customer = 'x'");
+        // Escape closes the menu and Enter is a new line again.
+        type_text(" an", cx);
+        assert_eq!(menu(&w, cx)[0], "AND");
+        press("escape enter", cx);
+        assert!(text(&w, cx).ends_with("an\n"), "{:?}", text(&w, cx));
+        // Going back into a word helps with it, and leaving it closes the menu.
+        set_text(&w, "", cx);
+        type_text("exec geto", cx);
+        press("backspace", cx);
+        assert_eq!(menu(&w, cx), ["GetOrders"]);
+        type_text(" ", cx);
+        assert_eq!(menu(&w, cx), Vec::<String>::new());
+        // All columns of an INSERT, between the brackets that the editor makes.
+        set_text(&w, "", cx);
+        type_text("INSERT INTO dbo.Orders (", cx);
+        assert_eq!(menu(&w, cx)[0], "All 1 column with VALUES");
+        press("enter", cx);
+        assert_eq!(text(&w, cx), "INSERT INTO dbo.Orders (Customer)\nVALUES (/* nvarchar(50) */)");
+        // SQL Server's own, and another database.
+        set_text(&w, "", cx);
+        type_text("SELECT * FROM sys.dm_exec_ses", cx);
+        assert_eq!(menu(&w, cx)[0], "dm_exec_sessions");
+        set_text(&w, "", cx);
+        type_text("SELECT * FROM msdb.dbo.backupse", cx);
+        wait(&w, cx, |w, cx| {
+            w.tabs[w.active].read(cx).editor.read(cx).completion_menu_state().items.iter().any(|i| i.label == "backupset")
+        });
+        // Pasting asks for nothing.
+        set_text(&w, "", cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("SELECT * FROM dbo.O".into()));
+        press("ctrl-v", cx);
+        assert_eq!((text(&w, cx).as_str(), menu(&w, cx).len()), ("SELECT * FROM dbo.O", 0));
+        // Asking for it does, also after something finished.
+        press("ctrl-j", cx);
+        assert_eq!(menu(&w, cx), ["Orders"]);
+        press("escape", cx);
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn suggestions_can_be_turned_off(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        folder.file("settings.json", r#"{ "suggest": false, "check_syntax": false }"#);
+        let (w, cx) = open_in(&folder, "", false, cx);
+        type_text("sel", cx);
+        assert_eq!(menu(&w, cx), Vec::<String>::new());
+        press("ctrl-j", cx);
+        assert_eq!(menu(&w, cx), ["SELECT"]);
+        press("enter", cx);
+        type_text(" FORM", cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.underlined(cx)), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn tab_writes_out_a_star(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        known(&w, cx);
+        set_text(&w, " FROM dbo.Orders", cx);
+        press("ctrl-home", cx);
+        type_text("SELECT *", cx);
+        press("tab", cx);
+        assert_eq!(text(&w, cx), "SELECT Id, Customer FROM dbo.Orders");
+        press("ctrl-z", cx);
+        assert_eq!(text(&w, cx), "SELECT * FROM dbo.Orders");
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn arguments_are_shown_while_they_are_written(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        known(&w, cx);
+        set_text(&w, "", cx);
+        let help = |cx: &VisualTestContext| tab(&w, cx).read_with(cx, |t, _| t.help().map(|h| format!("{} {}", h.name, h.active)));
+        type_text("SELECT DATEADD(", cx);
+        assert_eq!(help(cx).as_deref(), Some("DATEADD 0"));
+        assert!(cx.debug_bounds("parameter-help").is_some());
+        press("escape escape", cx);
+        assert_eq!(help(cx), None);
+        type_text("day, 1", cx);
+        assert_eq!(help(cx).as_deref(), Some("DATEADD 1"));
+        type_text(", 2)", cx);
+        assert_eq!(help(cx), None);
+        set_text(&w, "", cx);
+        type_text("EXEC dbo.GetOrders ", cx);
+        assert_eq!(help(cx).as_deref(), Some("dbo.GetOrders 0"));
+        type_text("1;", cx);
+        assert_eq!(help(cx), None);
+        // Details of a name, without the mouse.
+        set_text(&w, "SELECT * FROM dbo.Orders", cx);
+        press("ctrl-end ctrl-k ctrl-i", cx);
+        assert!(tab(&w, cx).read_with(cx, |t, cx| t.editor.read(cx).hover_popover().is_some()));
+        // In finished SQL it waits until it is asked for.
+        set_text(&w, "SELECT ISNULL(1, 2)", cx);
+        press("ctrl-home end left left", cx);
+        assert_eq!(help(cx), None);
+        press("ctrl-shift-space", cx);
+        assert_eq!(help(cx).as_deref(), Some("ISNULL 1"));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn f12_goes_to_the_definition(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        known(&w, cx);
+        set_text(&w, "DECLARE @Number int = 1;\nEXEC dbo.GetOrders @Number", cx);
+        press("ctrl-end f12", cx);
+        let chosen = tab(&w, cx).read_with(cx, |t, cx| t.editor.read(cx).selected_text().to_string());
+        assert_eq!((chosen.as_str(), tab(&w, cx).read_with(cx, |t, cx| t.editor.read(cx).selected_range())), ("@Number", 8..15));
+        press("down home right right right right right right right right right right f12", cx);
+        wait(&w, cx, |w, _| w.tabs.len() == 2);
+        assert!(text(&w, cx).contains("ALTER PROC dbo.GetOrders @Id int"), "{}", text(&w, cx));
+        wait(&w, cx, |w, cx| w.tabs[1].read(cx).status == Status::Ready);
+        press("ctrl-f4", cx);
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn mistakes_are_underlined(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        quiet(&w, cx);
+        type_text("SELECT * FORM x", cx);
+        press("escape", cx);
+        wait(&w, cx, |w, cx| w.tabs[w.active].read(cx).underlined(cx) == ["FORM"]);
+        // Not while the caret is there: then it is only unfinished.
+        press("left left", cx);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.underlined(cx)), Vec::<String>::new());
+        press("end", cx);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.underlined(cx)), ["FORM"]);
+        press("left", cx); // only a space behind it
+        assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.underlined(cx)), Vec::<String>::new());
+        set_text(&w, "SELECT 1", cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.underlined(cx)), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn sql_is_formatted(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        set_text(&w, "select  a,b from   t -- all\nselect   2", cx);
+        press("ctrl-k ctrl-d", cx);
+        assert_eq!(text(&w, cx), "SELECT a, b FROM t -- all\nSELECT 2");
+        press("ctrl-z", cx);
+        assert_eq!(text(&w, cx), "select  a,b from   t -- all\nselect   2");
+        // Only the selected line.
+        press("ctrl-home shift-end ctrl-k ctrl-d", cx);
+        assert_eq!(text(&w, cx), "SELECT a, b FROM t -- all\nselect   2");
+        set_text(&w, ":setvar x 1\nselect   2", cx);
+        press("ctrl-k ctrl-d", cx);
+        assert_eq!(text(&w, cx), ":setvar x 1\nselect   2");
+    }
+
     #[gpui::test]
     fn a_name_can_be_dragged_into_the_editor(cx: &mut TestAppContext) {
         let (name, w, cx) = shop(cx);
         set_text(&w, "SELECT * FROM ", cx);
-        let at = tree(&w, cx).iter().position(|r| *r == format!("  {name}")).unwrap();
+        let rows = tree(&w, cx);
+        let at = rows.iter().position(|r| *r == format!("  {name}")).unwrap_or_else(|| panic!("no {name} in {rows:#?}"));
         let list = cx.debug_bounds("explorer-list").unwrap();
         let from = point(list.origin.x + px(80.0), list.origin.y + px((at as f32 + 0.5) * 22.0));
         let to = cx.debug_bounds("editor").unwrap().center();
@@ -1796,7 +2031,12 @@ mod tests {
             return;
         }
         run(&w, "USE SqlStudioMany", cx);
-        quiet(&w, cx);
+        // Reading all of it is slow without optimization, and other tests want
+        // the server at the same time. How long it really takes is measured in
+        // `meta`; here only the window counts.
+        let start = Instant::now();
+        wait_for(90, &w, cx, |w, cx| !w.explorer.read(cx).is_reading());
+        println!("read in {:?}", start.elapsed());
         click(&w, "SqlStudioMany", true, cx);
         let explorer = w.read_with(cx, |w, _| w.explorer.clone());
         let start = Instant::now();

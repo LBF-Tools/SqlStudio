@@ -8,6 +8,8 @@
   "editor_font": "Consolas",
   "editor_font_size": 10.5,
   "object_explorer": true,
+  "suggest": true,
+  "check_syntax": true,
   "warn_unsafe": true,
   "history": { "enabled": true, "entries": 10000, "megabytes": 50 },
   "keys": { "f9": "execute", "ctrl-e": null },
@@ -19,6 +21,8 @@
 - **`keys`**: a shortcut and the command it runs. `null` turns a shortcut off. Two steps are written with a space: `ctrl-k ctrl-c`.
 - **`query_shortcuts`**: a shortcut and the SQL it runs. `{name}` becomes the name at the caret as quoted text, and `{selection}` the selected text as it is. Built in: `alt-f1` (sp_help), `ctrl-1` (sp_who), `ctrl-2` (sp_lock).
 - **`snippets`**: type the word and press Tab. `$1`, `$2` and so on are the places Tab goes to next, in the order they appear. Built in: ssf, st1, scf, ii, upd, dlf, ij, lj, cte, btr, trc, tmp.
+- **`suggest`**: suggest names and keywords while typing. When this is off, `ctrl-j` still shows them.
+- **`check_syntax`**: underline what the server does not understand, a moment after you stop typing. The server only reads the text for this and runs nothing.
 - **`warn_unsafe`**: ask before UPDATE or DELETE without WHERE. Production servers always ask.
 
 The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved connections, query history, unsaved tabs, and the names of tables, columns and other objects in databases you have opened, so that search works at once. Saved passwords are in Windows Credential Manager, not in these files, and the history replaces passwords inside queries with `***`. An unsaved tab is kept exactly as typed, so a password written in it is on disk until you save or close the tab.
@@ -40,6 +44,12 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `uncomment` | Uncomment lines | `ctrl-k ctrl-u` |
 | `upper-case` | Upper case | `ctrl-shift-u` |
 | `lower-case` | Lower case | `ctrl-shift-l` |
+| `format` | Format | `ctrl-k ctrl-d` |
+| `suggest` | Suggest | `ctrl-j`, `ctrl-space` |
+| `parameter-info` | Parameter help | `ctrl-shift-space` |
+| `quick-info` | Details of the name at the caret | `ctrl-k ctrl-i` |
+| `go-to-definition` | Go to definition | `f12` |
+| `refresh-names` | Read names again | `ctrl-shift-r` |
 | `expand-snippet` | Expand snippet | `tab` |
 | `execute` | Execute | `f5`, `ctrl-e`, `alt-x` |
 | `run-statement` | Execute statement at the caret | `ctrl-enter` |

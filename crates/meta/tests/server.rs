@@ -282,6 +282,16 @@ async fn names_are_kept_and_only_changes_are_read_again() {
     };
     assert_eq!(columns(&first, "sales.OrderLines"), ["OrderDate date key", "OrderId int key", "Line int key", "CustomerId int"]);
     assert_eq!(columns(&first, "dbo.IdList"), ["Id int key", "Name nvarchar(20)"]);
+    // Parameters and foreign keys, for completion.
+    let find = |name: &str| first.objects().iter().find(|o| o.title() == name).unwrap().id;
+    let parameters: Vec<_> =
+        first.parameters(find("sales.GetOrders")).map(|p| format!("{} {} {}", p.name, p.type_name, p.output)).collect();
+    assert_eq!(parameters, ["@Id int false", "@Name nvarchar(50) false", "@Ids IdList false", "@Total money true"]);
+    let relations = first.relations(find("sales.OrderLines"));
+    assert!(
+        relations.iter().any(|r| r.other == find("sales.Orders") && r.pairs == [("OrderDate", "OrderDate"), ("OrderId", "Id")]),
+        "{relations:?}"
+    );
     // Another start of the app has them at once.
     let later = Server::new(options("master"), Some(folder.clone()));
     let kept = later.remembered(&a.name).unwrap();
@@ -325,9 +335,9 @@ async fn nobody_waits_for_anybody() {
     let mut a = Db::new().await;
     a.run("BEGIN TRAN; CREATE TABLE dbo.Half (Id int PRIMARY KEY)").await;
     let s = Server::new(options("master"), None);
-    let start = std::time::Instant::now();
+    // The transaction stays open, so whatever waited for it would fail with a
+    // lock timeout. How long this takes only says how busy the computer is.
     let c = s.catalog(&a.name, None).await.unwrap();
-    assert!(start.elapsed() < std::time::Duration::from_secs(4), "{:?}", start.elapsed());
     assert_eq!(c.objects().len(), 1);
     a.run("ROLLBACK").await;
     let _ = s.databases().await.unwrap();
@@ -358,16 +368,27 @@ async fn listing_wakes_no_sleeping_database() {
     let name = a.name.clone();
     a.run(&format!("USE master;\nGO\nALTER DATABASE {name} SET AUTO_CLOSE ON")).await;
     let asleep = format!("SELECT CAST(is_cleanly_shutdown AS int) AS n FROM sys.databases WHERE name = '{name}'");
-    for _ in 0..100 {
-        if a.rows(&asleep).await[0][0].1.as_deref() == Some("1") {
+    // Other tests on this server may wake it by chance or keep it awake. If
+    // listing did, it would be awake every time.
+    let s = Server::new(options(""), None);
+    let (mut slept, mut tries) = (false, 0);
+    for _ in 0..400 {
+        if a.rows(&asleep).await[0][0].1.as_deref() != Some("1") {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        }
+        let list = s.databases().await.unwrap();
+        let closed = list.iter().find(|d| d.name == name).unwrap().closed.clone();
+        slept = closed.is_none() && a.rows(&asleep).await[0][0].1.as_deref() == Some("1");
+        tries += 1;
+        if slept || tries == 10 {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let s = Server::new(options(""), None);
-    let list = s.databases().await.unwrap();
-    assert_eq!(list.iter().find(|d| d.name == name).unwrap().closed, None);
-    assert_eq!(a.rows(&asleep).await[0][0].1.as_deref(), Some("1"), "it is still asleep");
+    assert!(slept || tries < 10, "listing wakes it");
+    if !slept {
+        println!("no answer: it was never left alone");
+    }
     a.drop().await;
 }
 
@@ -390,4 +411,64 @@ async fn missing_permissions_are_noticed() {
 #[allow(dead_code)]
 fn is_shared(s: Arc<Server>, o: Object) -> impl Send {
     async move { s.script("x", &o, How::Create).await }
+}
+
+#[tokio::test]
+async fn the_servers_own_objects_are_known_and_kept() {
+    let folder = std::env::temp_dir().join(format!("meta_system_{}", std::process::id()));
+    for round in 0..2 {
+        let s = Server::new(options("master"), Some(folder.clone()));
+        let c = s.system().await.unwrap();
+        let view = c.named(Some("sys"), "dm_exec_requests", |k| k == Kind::View).unwrap();
+        assert!(c.columns(view.id).any(|c| c.name == "blocking_session_id"), "{round}");
+        let help = c.named(Some("sys"), "sp_help", |k| k == Kind::Procedure).unwrap();
+        assert_eq!(c.parameters(help.id).map(|p| p.name.to_string()).collect::<Vec<_>>(), ["@objname"]);
+        assert!(c.named(Some("INFORMATION_SCHEMA"), "TABLES", |_| true).is_some());
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
+async fn syntax_errors_are_found_and_nothing_runs() {
+    let mut db = Db::new().await;
+    let server = Server::new(options(""), None);
+    let check = async |sql: &str| {
+        let found = server.check(&db.name, sql).await.unwrap();
+        found.into_iter().map(|m| format!("{} {} | {}", m.range.start, &sql[m.range.clone()], m.text)).collect::<Vec<_>>()
+    };
+    assert_eq!(check("CREATE TABLE dbo.Made (Id int)\nGO\nSELECT * FROM dbo.Missing WHERE NoColumn = 1").await, Vec::<String>::new());
+    assert_eq!(check("SELECT 1 WHERE 1 = @no").await, ["19 @no | Must declare the scalar variable \"@no\"."]);
+    assert_eq!(check("SELECT 1\nSELECT * FORM x").await, ["18 FORM | Incorrect syntax near 'FORM'."]);
+    assert_eq!(check("SELECT 1\nGO\n\nSELECT 2,\nFROM x\nGO\nSELECT 3").await, ["23 FROM | Incorrect syntax near the keyword 'FROM'."]);
+    assert_eq!(check("SELECT * FROM").await, ["9 FROM | Incorrect syntax near 'FROM'."]);
+    let open = check("SELECT 'abc").await;
+    assert!(open[0].starts_with("7 'abc") || open[0].starts_with("0 SELECT 'abc"), "{open:?}");
+    // It would run everything after it, so it is not even sent.
+    assert_eq!(check("SET PARSEONLY OFF\nCREATE TABLE dbo.Made (Id int").await, Vec::<String>::new());
+    let made = db.rows("SELECT COUNT(*) AS n FROM sys.objects WHERE name = 'Made'").await;
+    assert_eq!(made[0][0].1.as_deref(), Some("0"));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_database_being_changed_does_not_hide_the_others() {
+    let mut db = Db::new().await;
+    let mut user = Connection::connect(&options(&db.name), &Cancel::default(), |_| {}).await.unwrap();
+    user.run_quietly("SELECT 1", &Cancel::default()).await.unwrap();
+    // Waits for that user, and everybody who asks about the database waits too.
+    db.run("USE master").await;
+    let (name, stop) = (db.name.clone(), Cancel::default());
+    let change = async { db.c.run_quietly(&format!("ALTER DATABASE {name} SET SINGLE_USER"), &stop).await };
+    let look = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let start = std::time::Instant::now();
+        let all = Server::new(options(""), None).databases().await;
+        stop.cancel();
+        (all, start.elapsed())
+    };
+    let (_, (all, took)) = tokio::join!(change, look);
+    assert!(all.unwrap().iter().any(|d| d.name == name), "the list is there");
+    println!("listed in {took:?}");
+    user.close().await;
+    db.drop().await;
 }
