@@ -21,7 +21,15 @@ session = { path = "../session" }
 tds = { path = "../tds" }
 tokio = { version = "1", features = ["sync"] }
 tsql = { path = "../tsql" }
-windows = { version = "0.101", features = ["Win32_Networking_WinHttp", "Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "0.101", features = [
+    "Win32_Networking_WinHttp",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
 velopack = { version = "=1.2.161", features = ["public-utils"] }
 
 [dev-dependencies]

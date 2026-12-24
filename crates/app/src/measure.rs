@@ -15,6 +15,16 @@ const OBJECTS: &str = "SqlStudioMany";
 const ROWS: u64 = 1_000_000;
 const COLUMNS: usize = 200;
 
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(milliseconds: u32) -> u32;
+}
+
+/// Waits longer than this are looked into.
+const STALL: Duration = Duration::from_millis(9);
+/// A question that took longer to ask says nothing about the window.
+const LATE: Duration = Duration::from_millis(1);
+
 /// Milliseconds, and what they are allowed to be.
 struct Times {
     what: &'static str,
@@ -54,26 +64,43 @@ async fn others() {
     .await;
 }
 
-type Stage = Arc<std::sync::Mutex<&'static str>>;
+/// What was going on since when.
+type Stage = Arc<std::sync::Mutex<Vec<(Instant, &'static str)>>>;
+/// Here the measurement draws as well, so everything is drawn twice.
+const TIMING: &str = "timing single frames";
+const OPENING: &str = "putting in a script";
 type Work = (Entity<Workspace>, AsyncWindowContext, Stage);
 
 /// What is going on, for the waits of the UI thread.
 fn stage(w: &Work, name: &'static str) {
-    *w.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = name;
+    w.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((Instant::now(), name));
 }
 
-/// Presses a key and draws what comes of it.
+/// What to blame for a wait that began at this time and is over now. One that
+/// began just before a script was put in waited for that.
+fn stage_since(all: &Stage, asked: Instant) -> &'static str {
+    let all = all.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = all.iter().rposition(|s| s.0 <= asked).unwrap_or(0);
+    let during = &all[first..];
+    during.iter().find(|s| s.1 == OPENING).or(during.first()).map_or("", |s| s.1)
+}
+
+/// Presses a key and draws what comes of it. The window draws it once more by
+/// itself, so this is not for looking at waits.
 fn press(w: &mut Work, key: &'static str, letter: Option<char>) -> Duration {
+    let start = Instant::now();
+    send(w, key, letter);
+    let _ = w.1.update(|window, cx| window.draw(cx).clear(cx));
+    start.elapsed()
+}
+
+/// Presses a key, as somebody at the keyboard does.
+fn send(w: &mut Work, key: &'static str, letter: Option<char>) {
     let mut k = Keystroke::parse(key).unwrap_or_default();
     if let Some(c) = letter {
         (k.key, k.key_char) = (c.to_lowercase().to_string(), Some(c.to_string()));
     }
-    let start = Instant::now();
-    let _ = w.1.update(|window, cx| {
-        window.dispatch_keystroke(k, cx);
-        window.draw(cx).clear(cx);
-    });
-    start.elapsed()
+    let _ = w.1.update(|window, cx| window.dispatch_keystroke(k, cx));
 }
 
 fn read<R>(w: &mut Work, f: impl FnOnce(&Workspace, &App) -> R) -> R {
@@ -100,8 +127,8 @@ fn idle(w: &Workspace, cx: &App) -> bool {
 
 /// Puts a script into the editor, with the caret at its end.
 fn write(w: &mut Work, text: String) {
-    let before = *w.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    stage(w, "putting in a script");
+    let before = w.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last().map_or("", |s| s.1);
+    stage(w, OPENING);
     let me = w.0.clone();
     let _ = w.1.update(|window, cx| {
         let editor = tab(me.read(cx)).read(cx).editor.clone();
@@ -120,18 +147,43 @@ async fn all(w: &mut Work, out: &mut String) -> Result<(), String> {
     let pause = Duration::from_millis(15);
     let timer = |w: &Work, t: Duration| w.1.background_executor().timer(t);
 
-    // Typing at the end of a script of 2,000 lines, about 100 kB.
+    // Opening a script of 2,000 lines, about 50 kB. The first time also loads
+    // fonts and what Windows needs for writing.
+    let mut open = Times::new("Opening a script of 50 kB", f64::NAN);
     let mut typing = Times::new("Key press to drawn character", 16.0);
-    stage(w, "typing");
+    stage(w, TIMING);
     let script: String = (0..500)
         .map(|i| format!("SELECT o.id, o.name AS name_{i}\nFROM dbo.orders AS o -- {i}\nWHERE o.id = {i} AND o.name LIKE N'%a%'\nGO\n"))
         .collect();
-    write(w, script);
+    for i in 0..11 {
+        // Another text each time, or nothing would be read again.
+        let text = format!("-- {i}\n{script}");
+        let start = Instant::now();
+        write(w, text);
+        if i == 0 {
+            let _ = writeln!(out, "The same, first time|1|{:.2}||||", start.elapsed().as_secs_f64() * 1000.0);
+        } else {
+            open.add(start.elapsed());
+        }
+        timer(w, pause).await;
+    }
+    open.write(out);
     for c in "select a.name, count(*) as n from sys.objects a group by a.name order by n desc ".repeat(4).chars() {
         typing.add(if c == ' ' { press(w, "space", Some(c)) } else { press(w, "a", Some(c)) });
         timer(w, pause).await;
     }
     typing.write(out);
+    // The same, faster than anybody types, and the window draws by itself.
+    stage(w, "typing");
+    for c in "select b.name, max(b.object_id) as m from sys.objects b group by b.name ".repeat(3).chars() {
+        send(w, if c == ' ' { "space" } else { "a" }, Some(c));
+        timer(w, Duration::from_millis(30)).await;
+    }
+    stage(w, TIMING);
+    // To look for something rare, many short runs are better than a long one.
+    if std::env::var_os("APP_MEASURE_TYPING").is_some() {
+        return Ok(());
+    }
 
     // Suggestions while 50,000 objects are known.
     stage(w, "suggesting");
@@ -245,7 +297,7 @@ async fn all(w: &mut Work, out: &mut String) -> Result<(), String> {
         return Err(format!("{rows} rows came"));
     }
     press(w, "f6", None);
-    stage(w, "scrolling");
+    stage(w, TIMING);
     let mut scroll = Times::new("Grid scroll frame", 7.0);
     let middle = w.1.update(|window, _| {
         let s = window.viewport_size();
@@ -271,6 +323,17 @@ async fn all(w: &mut Work, out: &mut String) -> Result<(), String> {
         return Err("the grid did not move".into());
     }
     scroll.write(out);
+    stage(w, "scrolling");
+    for i in 0..250 {
+        let e = ScrollEvent {
+            position: middle,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(if i % 50 < 40 { -140.0 } else { 75.0 }))),
+            ..Default::default()
+        };
+        let _ = w.1.update(|window, cx| window.dispatch_event(PlatformInput::Scroll(e), cx));
+        timer(w, pause).await;
+    }
+    stage(w, TIMING);
     let mut jumps = Times::new("Grid jump frame", 16.0);
     for i in 0..200 {
         jumps.add(press(w, ["ctrl-end", "pageup", "pageup", "ctrl-home", "pagedown", "end", "home"][i % 7], None));
@@ -288,20 +351,62 @@ pub fn start(file: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
     let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<(Instant, std::sync::mpsc::Sender<Duration>)>();
     let running = Arc::new(AtomicBool::new(true));
     let still = running.clone();
-    let name = Stage::new(std::sync::Mutex::new("starting"));
+    let name = Stage::new(std::sync::Mutex::new(vec![(Instant::now(), "starting")]));
     let named = name.clone();
+    let ui = crate::stall::Watched::this_thread();
+    let begun = Instant::now();
+    // Otherwise a wait of 3 ms takes 15.
+    // SAFETY: takes no pointers. Ends with the program.
+    unsafe { timeBeginPeriod(1) };
     let waits = std::thread::spawn(move || {
-        let mut all = vec![];
+        // With a build beside it, this thread once stood still for 100 ms between
+        // reading the clock and asking, and the window got the blame.
+        crate::stall::go_first();
+        let speed = crate::stall::cycles_per_millisecond();
+        let (mut all, mut stalls, mut late) = (vec![], String::new(), Times::new("Questions asked too late", f64::NAN));
         while still.load(Relaxed) {
             let (answer, answered) = std::sync::mpsc::channel();
-            let during = *named.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if ask.send((Instant::now(), answer)).is_err() {
+            let cycles = ui.as_ref().map_or(0, crate::stall::Watched::cycles);
+            let load = crate::stall::processors();
+            let at = Instant::now();
+            if ask.send((at, answer)).is_err() {
                 break;
             }
-            all.extend(answered.recv().map(|t| (during, t)));
+            if at.elapsed() > LATE {
+                late.add(at.elapsed());
+                let _ = answered.recv();
+                continue;
+            }
+            // Too long: note what is going on, again and again until it is over.
+            let mut seen = vec![];
+            let answer = loop {
+                match answered.recv_timeout(if seen.is_empty() { STALL } else { STALL / 3 }) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        seen.extend(ui.as_ref().filter(|_| seen.len() < 40).map(|u| u.stack()))
+                    }
+                    r => break r,
+                }
+            };
+            let own = ui.as_ref().map_or(0, crate::stall::Watched::cycles).saturating_sub(cycles) as f64 / speed;
+            let own = Duration::from_secs_f64(own / 1000.0);
+            let during = stage_since(&named, at);
+            if let (Ok(t), false) = (&answer, seen.is_empty()) {
+                let now = crate::stall::processors();
+                let busy = 100 - 100 * (now.0 - load.0) / (now.1 - load.1).max(1);
+                let (t, at) = (t.as_secs_f64() * 1000.0, begun.elapsed().as_secs_f64());
+                let _ = writeln!(
+                    stalls,
+                    "{t:.1} ms at {at:.2} s while {during}, {:.1} ms of it own work, processors {busy}% busy",
+                    own.as_secs_f64() * 1000.0
+                );
+                for (stack, n) in seen {
+                    let _ = writeln!(stalls, "  {}", stack[..n].iter().map(|a| crate::stall::place(*a)).collect::<Vec<_>>().join(" "));
+                }
+            }
+            all.extend(answer.map(|t| (during, t, own)));
             std::thread::sleep(Duration::from_millis(1));
         }
-        all
+        (all, stalls, late)
     });
     cx.spawn_in(window, async move |_, _| {
         while let Some((at, answer)) = asked.recv().await {
@@ -315,22 +420,50 @@ pub fn start(file: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
             let mut w = (me, cx.clone(), name);
             let result = all(&mut w, &mut out).await;
             running.store(false, Relaxed);
-            let waits = cx.background_executor().spawn(async move { waits.join().unwrap_or_default() }).await;
-            let mut stages: Vec<Times> = vec![];
-            for (during, t) in waits {
-                if stages.last().is_none_or(|s| s.what != during) && !stages.iter().any(|s| s.what == during) {
-                    // Starting and opening a script are not what the budget is about.
-                    stages.push(Times::new(during, if ["starting", "putting in a script"].contains(&during) { f64::NAN } else { 8.0 }));
+            let Ok((waits, stalls, late)) = cx.background_executor().spawn(async move { waits.join() }).await else {
+                std::process::exit(1)
+            };
+            // A wait can also come from outside: a build that takes the processors,
+            // or a lock in the window system, which all programs share. What the
+            // thread worked itself is what we can do something about.
+            for (title, own) in [("Waits for the UI thread while...", false), ("The part it worked itself while...", true)] {
+                let mut stages: Vec<Times> = vec![];
+                for (during, waited, worked) in &waits {
+                    let i = stages.iter().position(|s| s.what == *during).unwrap_or_else(|| {
+                        // Starting and opening a script are not what the budget is about.
+                        stages.push(Times::new(during, if ["starting", OPENING, TIMING].contains(during) { f64::NAN } else { 8.0 }));
+                        stages.len() - 1
+                    });
+                    stages[i].add(if own { *worked } else { *waited });
                 }
-                stages.iter_mut().filter(|s| s.what == during).for_each(|s| s.add(t));
+                let _ = writeln!(out, "{title}||||||");
+                stages.into_iter().for_each(|s| s.write(&mut out));
             }
-            let _ = writeln!(out, "Waits for the UI thread while...||||||");
-            stages.into_iter().for_each(|s| s.write(&mut out));
+            late.write(&mut out);
             if let Err(e) = result {
                 let _ = writeln!(out, "FAILED|{e}");
             }
+            let _ = std::fs::write(file.with_extension("stalls"), stalls);
             let _ = std::fs::write(&file, out);
             std::process::exit(0);
         })
         .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn a_wait_is_blamed_on_what_it_waited_for() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let all = |s: &[(u64, &'static str)]| Stage::new(std::sync::Mutex::new(s.iter().map(|(t, n)| (at(*t), *n)).collect()));
+        // Asked right before a script was put in: it was not the typing.
+        assert_eq!(stage_since(&all(&[(0, "typing"), (10, OPENING), (30, "typing")]), at(9)), OPENING);
+        assert_eq!(stage_since(&all(&[(0, OPENING), (10, "typing")]), at(5)), OPENING);
+        assert_eq!(stage_since(&all(&[(0, OPENING), (10, "typing")]), at(11)), "typing");
+        assert_eq!(stage_since(&all(&[(5, "starting")]), at(1)), "starting");
+    }
 }

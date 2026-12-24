@@ -375,7 +375,11 @@ fn measure() -> Res {
         .status()
         .map_err(|e| e.to_string())?;
     let text = fs::read_to_string(&out).map_err(|e| format!("no result from the app ({s}): {e}"))?;
-    let _ = (fs::remove_file(&out), fs::remove_dir_all(&data));
+    // What the window was doing in every long wait. `cargo xtask where` reads the
+    // addresses.
+    let (stalls, kept) = (out.with_extension("stalls"), root().join("target/measure.stalls"));
+    let long = fs::read_to_string(&stalls).unwrap_or_default();
+    let _ = (fs::copy(&stalls, &kept), fs::remove_file(&stalls), fs::remove_file(&out), fs::remove_dir_all(&data));
     println!("{:<32}{:>8}{:>10}{:>10}{:>10}{:>10}{:>10}", "milliseconds", "times", "median", "p95", "p99", "worst", "budget");
     let mut over = vec![];
     for l in text.lines() {
@@ -390,6 +394,11 @@ fn measure() -> Res {
             over.push(p[0]);
         }
     }
+    let mut long: Vec<&str> = long.lines().filter(|l| !l.starts_with(' ')).collect();
+    let milliseconds = |l: &str| l.split(' ').next().and_then(|n| n.parse::<f64>().ok()).unwrap_or(0.0);
+    long.sort_by(|a, b| milliseconds(b).total_cmp(&milliseconds(a)));
+    println!("Longest waits; the code behind them is in {}:", kept.display());
+    long.iter().take(8).for_each(|l| println!("  {l}"));
     println!("Other programs were using {load}% of the CPU.");
     if over.is_empty() { Ok(()) } else { Err(format!("OVER BUDGET: {}", over.join(", "))) }
 }

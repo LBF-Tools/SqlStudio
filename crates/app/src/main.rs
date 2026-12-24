@@ -18,6 +18,7 @@ mod plan_view;
 mod query;
 mod row_editor;
 mod shared;
+mod stall;
 mod update;
 mod viewer;
 mod workspace;
