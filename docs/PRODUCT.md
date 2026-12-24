@@ -30,14 +30,16 @@ These are targets. "Today" is the M7 app on the development machine.
 | Launch to first usable frame (warm, median) | 250 ms or less | 173 ms |
 | Private memory, one connection, idle | 100 MB or less | 63 MB; 77 MB with 50,000 objects known (M4) |
 | Installer download | 20 MB or less | **21.0 MB, over.** 7.2 MB of that is the installer framework |
-| Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | 3.3 ms |
-| Key press to painted character, p99 | 16 ms or less | 9.3 ms |
+| Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | 5.1 ms |
+| Key press to painted character, p99 | 16 ms or less | 12.9 ms |
 | Completion popup with 50,000 objects cached | 16 ms or less | 11.3 ms at worst |
-| First rows on screen after they reach the client | 50 ms or less | 13 ms in the middle, 37 ms at worst |
+| First rows on screen after they reach the client | 50 ms or less | 11 ms in the middle, 20 ms at worst |
 | Cancel click to cancelled query, local server | 250 ms or less | 5 ms at worst |
-| Longest UI-thread task in normal use | 8 ms or less | **Not always.** 99% of waits are below 7.5 ms, the longest one in a run was 89 ms while typing |
+| Longest UI-thread task in normal use | 8 ms or less | **10 ms, narrowly over.** Typing; everything else stays below 8 ms. Opening the first script of 50 kB takes 25 ms once |
 
-Measured on 2026-12-24 at `3fd710a` with `cargo xtask bench` and `cargo xtask measure`, with other programs using about 10% of the CPU. Drawing times are those of the UI thread, without the graphics card.
+Launch, memory and installer were measured on 2026-12-24 at `3fd710a`, the rest at `e35e28a` as the worse of two runs, with other programs using 16% and 39% of the CPU. Drawing times are those of the UI thread, without the graphics card.
+
+With a large build beside it, the window can still stand still for 100 ms and more. That comes from a lock in Windows' window system that all programs share: a program that only posts messages to itself sees such pauses too. `cargo xtask measure` shows for every long wait how much of it the app worked itself.
 
 ## Scope
 

@@ -363,7 +363,7 @@ Left out on purpose:
 
 **Exit:** every budget in PRODUCT.md passes on a clean Windows install. No known data-loss bug.
 
-**State on 2026-12-24:** not released. No data-loss bug is known. Two budgets are missed: the installer by 1 MB, and single waits of the UI thread. Nothing was tried on a clean Windows yet.
+**State on 2026-12-24:** not released. No data-loss bug is known. Two budgets are missed: the installer by 1 MB, and the longest UI-thread task by 2 ms. Nothing was tried on a clean Windows yet.
 
 After 1.0, follow the list in PRODUCT.md.
 
@@ -397,6 +397,7 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-24 | The pause of 89 ms while typing was not typing. The measurement blamed it on the wrong step and could not tell our work from waits inside Windows. It now counts the processor cycles of the UI thread and notes the stack of every long wait. No single task of ours came near 89 ms in over 60 runs |
 | 2026-12-23 | Administrators are not asked with `HAS_DBACCESS` whether they may enter each database. Asking goes into the database, and the server's log showed it deadlocking with people's own `ALTER DATABASE` and `DROP DATABASE`. Listing also takes half the time on a busy server |
 | 2026-12-23 | If the list of databases stays locked, the names alone are read. They were never refused, even with four connections creating databases all the time |
 | 2026-12-23 | A busy named pipe is waited for as long as the connect timeout says, not for the driver's 5 seconds |
