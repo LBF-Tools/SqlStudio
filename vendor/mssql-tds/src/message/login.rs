@@ -488,7 +488,9 @@ impl LoginRequestModel<'_> {
             user_input: context,
             transport_context,
             client_prog_ver: context.encode_driver_version(),
-            client_process_id: 0,
+            // LOCAL PATCH (process number): was 0, so that nobody could tell which
+            // program a session belongs to. Windows numbers fit into 31 bits.
+            client_process_id: std::process::id() as i32,
             connection_id_deprecated: 0,
             client_time_zone_deprecated: 0,
             client_lcid_deprecated: 0,

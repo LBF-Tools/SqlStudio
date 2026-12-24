@@ -383,3 +383,11 @@ impl Later for Cancel {
         });
     }
 }
+
+/// So that an administrator can find out what a session belongs to.
+#[tokio::test]
+async fn the_server_knows_which_process_a_session_belongs_to() {
+    let mut a = Db::open().await;
+    let rows = a.rows("SELECT host_process_id FROM sys.dm_exec_sessions WHERE session_id = @@SPID").await;
+    assert_eq!(rows, [[std::process::id().to_string()]]);
+}

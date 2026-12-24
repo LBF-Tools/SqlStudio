@@ -357,7 +357,8 @@ Left out on purpose:
 - [x] Soak test: 50 tabs, server killed and started again
 - [ ] Sleep and resume, and network loss on a real network (LocalDB has none)
 - [x] Third-party notices and user guide
-- [ ] A measured comparison with a current SSMS 22 on the same machine (**user decision**: it has to be installed)
+- [x] A measured comparison with a current SSMS 22 on the same machine (docs/COMPARISON.md)
+- [x] Report the real process number to the server
 - [x] What the 1.0 scope still lacked: names, groups and colours of connections, folding
 - [x] All budgets measured (`cargo xtask bench` and `measure`)
 
@@ -397,6 +398,7 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-24 | Fourth driver patch: the login names the real process. The driver sent 0, so `sys.dm_exec_sessions` could not say which program a session belongs to. The comparison with SSMS brought it up |
 | 2026-12-24 | The pause of 89 ms while typing was not typing. The measurement blamed it on the wrong step and could not tell our work from waits inside Windows. It now counts the processor cycles of the UI thread and notes the stack of every long wait. No single task of ours came near 89 ms in over 60 runs |
 | 2026-12-23 | Administrators are not asked with `HAS_DBACCESS` whether they may enter each database. Asking goes into the database, and the server's log showed it deadlocking with people's own `ALTER DATABASE` and `DROP DATABASE`. Listing also takes half the time on a busy server |
 | 2026-12-23 | If the list of databases stays locked, the names alone are read. They were never refused, even with four connections creating databases all the time |
