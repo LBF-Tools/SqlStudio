@@ -23,19 +23,21 @@ About 14% of SSMS's core install (259 MB of roughly 1.8 GB) is SQL Server code. 
 
 ## Performance budgets
 
-These are targets. "Today" is the M3 app on the development machine, measured with `cargo xtask bench` unless noted.
+These are targets. "Today" is the M7 app on the development machine.
 
 | Budget | Target | Today |
 |---|---|---|
-| Launch to first usable frame (warm, median) | 250 ms or less | 203 ms, with other programs using 32% of the CPU |
-| Private memory, one connection, idle | 100 MB or less | 63 MB; 77 MB with 50,000 objects known |
-| Installer download | 20 MB or less | not built (exe is 35.4 MB) |
-| Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | not measured |
-| Key press to painted character, p99 | 16 ms or less | not measured |
-| Completion popup with 50,000 objects cached | 16 ms or less | suggestions ready in 0.1 to 2 ms, 10 ms at worst in a 400 kB script; drawing not measured apart |
-| First rows on screen after they reach the client | 50 ms or less | not measured |
-| Cancel click to cancelled query, local server | 250 ms or less | not measured |
-| Longest UI-thread task in normal use | 8 ms or less | not measured |
+| Launch to first usable frame (warm, median) | 250 ms or less | 173 ms |
+| Private memory, one connection, idle | 100 MB or less | 63 MB; 77 MB with 50,000 objects known (M4) |
+| Installer download | 20 MB or less | **21.0 MB, over.** 7.2 MB of that is the installer framework |
+| Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | 3.3 ms |
+| Key press to painted character, p99 | 16 ms or less | 9.3 ms |
+| Completion popup with 50,000 objects cached | 16 ms or less | 11.3 ms at worst |
+| First rows on screen after they reach the client | 50 ms or less | 13 ms in the middle, 37 ms at worst |
+| Cancel click to cancelled query, local server | 250 ms or less | 5 ms at worst |
+| Longest UI-thread task in normal use | 8 ms or less | **Not always.** 99% of waits are below 7.5 ms, the longest one in a run was 89 ms while typing |
+
+Measured on 2026-12-24 at `3fd710a` with `cargo xtask bench` and `cargo xtask measure`, with other programs using about 10% of the CPU. Drawing times are those of the UI thread, without the graphics card.
 
 ## Scope
 

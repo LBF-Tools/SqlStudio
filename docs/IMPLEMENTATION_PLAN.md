@@ -363,6 +363,8 @@ Left out on purpose:
 
 **Exit:** every budget in PRODUCT.md passes on a clean Windows install. No known data-loss bug.
 
+**State on 2026-12-24:** not released. No data-loss bug is known. Two budgets are missed: the installer by 1 MB, and single waits of the UI thread. Nothing was tried on a clean Windows yet.
+
 After 1.0, follow the list in PRODUCT.md.
 
 ---
