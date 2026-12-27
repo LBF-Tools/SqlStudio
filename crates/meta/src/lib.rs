@@ -17,6 +17,7 @@ mod rows;
 mod script;
 mod server;
 mod snapshot;
+mod store;
 mod types;
 mod version;
 
@@ -32,4 +33,5 @@ pub use generate::{Generate, Progress};
 pub use rows::{quote, text_literal};
 pub use script::How;
 pub use server::{Database, Server};
+pub use store::{StoreState, StoredPlan, TopQuery, query_rows};
 pub use version::Columns;

@@ -171,6 +171,36 @@ fn estimates_are_compared_with_what_really_ran() {
 }
 
 #[test]
+fn two_plans_are_compared_by_what_they_do() {
+    let scan = "<Object Schema=\"[dbo]\" Table=\"[T]\"/>";
+    let seek = "<Object Schema=\"[dbo]\" Table=\"[T]\" Index=\"[IX]\"/>";
+    let plan = |physical: &str, object: &str, sorts: usize| {
+        let sort = counted(2, "Sort", 1, &[], "", "").repeat(sorts);
+        Plan::parse(&plan_of(&counted(0, "Stream Aggregate", 1, &[], "", &format!("{}{sort}", counted(1, physical, 1, &[], "", object)))))
+            .unwrap()
+    };
+    let (a, b) = (plan("Table Scan", scan, 2), plan("Index Seek", seek, 1));
+    let d = plan::Difference::of(&a.statements[0], &b.statements[0]);
+    assert_eq!(d.only_first, ["Table Scan on dbo.T", "Sort"], "one of the two sorts is in both");
+    assert_eq!(d.only_second, ["Index Seek on dbo.T.IX"]);
+    assert_eq!(plan::Difference::of(&a.statements[0], &a.statements[0]), plan::Difference::default());
+}
+
+#[test]
+fn a_running_query_is_not_judged() {
+    let scan = counted(0, "Table Scan", 1_000_000, &[(250_000, 1), (0, 1)], "", "");
+    let p = Plan::parse(&plan_of(&scan.replace("250000", "2500"))).unwrap();
+    assert!(!p.statements[0].nodes[0].findings.is_empty(), "afterwards that would be far too few");
+    let p = Plan::parse(&plan_of(&scan)).unwrap().while_running();
+    assert!(p.statements[0].all_findings().is_empty());
+    assert_eq!(p.statements[0].nodes[0].progress(), Some(0.25));
+    let more = Plan::parse(&plan_of(&counted(0, "Table Scan", 10, &[(50, 1)], "", ""))).unwrap();
+    assert_eq!(more.statements[0].nodes[0].progress(), Some(1.0));
+    let none = Plan::parse(&plan_of("<RelOp NodeId=\"0\" PhysicalOp=\"Top\" EstimateRows=\"5\"><Top/></RelOp>")).unwrap();
+    assert_eq!(none.statements[0].nodes[0].progress(), None);
+}
+
+#[test]
 fn what_is_not_known_is_kept() {
     let p = Plan::parse(&plan_of("<Marvel Size=\"3\"/><RelOp NodeId=\"0\" NewThing=\"yes\" EstimateRows=\"many\"><Warnings><BrandNewWarning HowBad=\"very\"/></Warnings><QuantumJoin Speed=\"9\"><Deep><Deeper A=\"1\"/></Deep></QuantumJoin></RelOp>")).unwrap();
     let n = &p.statements[0].nodes[0];

@@ -1,7 +1,7 @@
 //! Runs against a real server: `TEST_SQL_SERVER`, or the project's LocalDB.
 use meta::{
     Activity, Backup, BackupKind, Catalog, CheckPart, Design, Field, ForeignPart, Generate, How, IndexPart, Kind, Object, Progress,
-    Restore, Server, Session, SessionText, Work, chain,
+    Restore, Server, Session, SessionText, StoreState, Work, chain,
 };
 use results::ResultSet;
 use std::sync::Arc;
@@ -968,5 +968,98 @@ async fn indexes_foreign_keys_and_checks_are_designed() {
     let id = s.object_id(&db.name, "dbo.Lines").await.unwrap().unwrap();
     let made = s.details(&db.name, id).await.unwrap();
     assert_eq!((made.indexes.len(), made.foreign_keys.len(), made.checks.len()), (2, 1, 1));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn the_plan_of_a_running_query_counts_up() {
+    let db = Db::new().await;
+    let s = Server::new(options("master"), None);
+    let mut c = Connection::connect(&options(&db.name), &Cancel::default(), |_| {}).await.unwrap();
+    let number = c.number();
+    assert_eq!(self::number(&mut c).await, number, "it is known without asking");
+    assert_eq!(s.live_plan_of(number).await.unwrap(), None, "it runs nothing");
+    let stop = Cancel::default();
+    let cancel = stop.clone();
+    let running = tokio::spawn(async move {
+        let sql = "SELECT COUNT_BIG(*) FROM sys.all_columns a CROSS JOIN sys.all_columns b CROSS JOIN sys.all_columns c";
+        let r = c.run_quietly(sql, &cancel).await;
+        (c, r)
+    });
+    let rows = |text: &str| -> u64 {
+        let counts = text.split("ActualRows=\"").skip(1).filter_map(|t| t.split('"').next()?.parse::<u64>().ok());
+        counts.max().unwrap_or(0)
+    };
+    let mut seen = vec![];
+    for _ in 0..200 {
+        if let Some(p) = s.live_plan_of(number).await.unwrap() {
+            assert!(p.starts_with("<ShowPlanXML"), "{}", &p[..80]);
+            seen.push(rows(&p));
+            if seen.last() > seen.first() {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(seen.last() > seen.first(), "{seen:?}");
+    // The same through what the activity shows, but not for somebody who had the number before.
+    let me = s.activity().await.unwrap().sessions.into_iter().find(|x| x.id == number).unwrap();
+    assert!(s.live_plan(&me).await.unwrap().is_some());
+    assert_eq!(s.live_plan(&Session { since: "2020-01-01 00:00:00.000".into(), ..me }).await.unwrap(), None);
+    // Older servers have no such thing, and that is no error.
+    let old = Server::new(options("master"), None);
+    old.pretend(12).await.unwrap();
+    assert_eq!(old.live_plan_of(number).await.unwrap(), None);
+    stop.cancel();
+    let (c, r) = running.await.unwrap();
+    assert!(matches!(r, Err(tds::Error::Cancelled)));
+    c.close().await;
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn query_store_says_what_took_long() {
+    let mut db = Db::new().await;
+    let s = Server::new(options("master"), None);
+    db.run("ALTER DATABASE CURRENT SET QUERY_STORE = OFF").await;
+    assert_eq!(s.top_queries(&db.name, 24).await.unwrap(), (StoreState::Off, vec![]));
+    db.run("ALTER DATABASE CURRENT SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL)").await;
+    db.run(
+        "CREATE TABLE dbo.T (Id int NOT NULL, n int NOT NULL); INSERT dbo.T SELECT TOP 20000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 FROM sys.all_columns a CROSS JOIN sys.all_columns b;
+         GO
+         CREATE PROCEDURE dbo.Slow AS SELECT COUNT(*) AS n FROM dbo.T a JOIN dbo.T b ON b.Id = a.Id % 50;",
+    )
+    .await;
+    let find = "SELECT n AS found FROM dbo.T WHERE Id = 77";
+    for _ in 0..3 {
+        db.run("EXEC dbo.Slow").await;
+        db.run(find).await;
+    }
+    // The same query with another plan.
+    db.run("CREATE UNIQUE CLUSTERED INDEX IX ON dbo.T (Id)").await;
+    db.run(find).await;
+    db.run("EXEC sys.sp_query_store_flush_db").await;
+    let (state, top) = s.top_queries(&db.name, 1).await.unwrap();
+    assert_eq!(state, StoreState::On);
+    assert!(top.windows(2).all(|w| w[0].total >= w[1].total), "the longest first");
+    let slow = top.iter().find(|q| q.module == "dbo.Slow").unwrap_or_else(|| panic!("{top:#?}"));
+    assert!(
+        slow.runs == 3 && slow.average > 0.0 && slow.longest >= slow.average && (slow.total - slow.average * 3.0).abs() < 0.01,
+        "{slow:?}"
+    );
+    assert_eq!((slow.rows, slow.last_run.len()), (1.0, 19));
+    let found = top.iter().find(|q| q.text.contains("AS found") || q.text.contains("[found]")).unwrap_or_else(|| panic!("{top:#?}"));
+    assert_eq!((found.runs, found.plans), (4, 2), "{found:?}");
+    assert!(!found.text.starts_with('('), "without its parameters");
+    let whole = s.stored_text(&db.name, found.id).await.unwrap().unwrap();
+    assert!(whole.contains("77") || whole.starts_with("(@1"), "{whole}");
+    assert_eq!(s.stored_text(&db.name, 999_999).await.unwrap(), None);
+    let plans = s.stored_plans(&db.name, found.id, 1).await.unwrap();
+    assert_eq!((plans.len(), plans.iter().map(|p| p.runs).sum::<i64>()), (2, 4));
+    assert!(plans.iter().all(|p| p.text.starts_with("<ShowPlanXML") && !p.forced) && plans[0].average >= plans[1].average);
+    // A server from before it.
+    let old = Server::new(options("master"), None);
+    old.pretend(12).await.unwrap();
+    assert_eq!(old.top_queries(&db.name, 1).await.unwrap(), (StoreState::Unknown, vec![]));
     db.drop().await;
 }

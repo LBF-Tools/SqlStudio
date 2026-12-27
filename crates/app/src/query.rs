@@ -10,9 +10,10 @@ use crate::edit::{self, Edit, Stops};
 use crate::explorer::Dragged;
 use crate::grid::{Grid, GridEvent, grouped};
 use crate::highlight;
-use crate::plan_view::{PlanEvent, PlanView};
+use crate::plan_view::{Moment, PlanEvent, PlanView};
 use crate::row_editor::{RowEditor, RowsEvent};
 use crate::shared::{Shared, kept};
+use crate::store_view::{StoreEvent, StoreView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{Editor, EditorState, Enter, InputEvent, Position, Rope, RopeExt as _};
@@ -91,6 +92,13 @@ pub enum TabEvent {
     OpenPlan {
         title: String,
         text: String,
+        /// It is of a query that runs now, so nothing can be said about it yet.
+        running: bool,
+    },
+    /// Plans of the same query for a new tab, each with what to call it.
+    ComparePlans {
+        title: String,
+        plans: Vec<(String, String)>,
     },
     /// A script for a new tab beside this one.
     OpenScript(String),
@@ -171,6 +179,10 @@ pub struct QueryTab {
     pub like_application: bool,
     /// Every run also asks for its plan.
     pub actual_plan: bool,
+    /// Shows the plan of whatever runs, and how far it is.
+    pub live_plan: bool,
+    /// Ends when another one takes over.
+    plan_watch: Option<Task<()>>,
     /// Plans of the last run as they came, until they are read.
     plan_texts: Vec<String>,
     plan_view: Option<Entity<PlanView>>,
@@ -224,6 +236,8 @@ pub struct QueryTab {
     activity: Option<(Entity<ActivityView>, Subscription)>,
     /// Designs a table instead.
     design: Option<(Entity<Designer>, Subscription)>,
+    /// Shows which queries took the most time instead.
+    store: Option<(Entity<StoreView>, Subscription)>,
     _changes: [Subscription; 2],
     grid_events: Vec<Subscription>,
 }
@@ -264,6 +278,8 @@ impl QueryTab {
             revision: 0,
             like_application: false,
             actual_plan: false,
+            live_plan: false,
+            plan_watch: None,
             plan_texts: vec![],
             plan_view: None,
             plan_events: None,
@@ -300,6 +316,7 @@ impl QueryTab {
             rows: None,
             activity: None,
             design: None,
+            store: None,
             _changes: [changes, moves],
             grid_events: vec![],
         }
@@ -343,6 +360,7 @@ impl QueryTab {
             cx.emit(match e {
                 ActivityEvent::Changed => TabEvent::Changed,
                 ActivityEvent::Open(text) => TabEvent::OpenScript(text.clone()),
+                ActivityEvent::Plan { title, text } => TabEvent::OpenPlan { title: title.clone(), text: text.clone(), running: true },
                 ActivityEvent::Value { title, text } => TabEvent::OpenValue { title: title.clone(), text: text.clone() },
                 ActivityEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
             });
@@ -373,6 +391,27 @@ impl QueryTab {
         self.design.as_ref().map(|d| &d.0)
     }
 
+    /// Makes this a tab for the queries that Query Store remembers.
+    pub fn show_top_queries(&mut self, server: Arc<Server>, database: String, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        self.database.clone_from(&database);
+        let view = cx.new(|cx| StoreView::new(engine, server, database, window, cx));
+        let events = cx.subscribe(&view, |_, _, e: &StoreEvent, cx| {
+            cx.emit(match e {
+                StoreEvent::Changed => TabEvent::Changed,
+                StoreEvent::Open(text) => TabEvent::OpenScript(text.clone()),
+                StoreEvent::Plans { title, plans } => TabEvent::ComparePlans { title: title.clone(), plans: plans.clone() },
+                StoreEvent::Value { title, text } => TabEvent::OpenValue { title: title.clone(), text: text.clone() },
+                StoreEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
+            });
+        });
+        self.store = Some((view, events));
+    }
+
+    pub fn store(&self) -> Option<&Entity<StoreView>> {
+        self.store.as_ref().map(|s| &s.0)
+    }
+
     /// What was changed here and not sent to the server.
     pub fn not_applied(&self, cx: &App) -> Option<&'static str> {
         if self.rows().is_some_and(|r| r.read(cx).pending(cx) > 0) {
@@ -391,10 +430,14 @@ impl QueryTab {
 
     /// Whether this is an ordinary tab, with SQL in it.
     pub fn has_text(&self) -> bool {
-        self.rows.is_none() && self.activity.is_none() && self.design.is_none()
+        self.rows.is_none() && self.activity.is_none() && self.design.is_none() && self.store.is_none()
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
+        if let Some(s) = self.store().cloned() {
+            s.update(cx, |s, cx| s.focus(window, cx));
+            return;
+        }
         if let Some(d) = self.design().cloned() {
             d.update(cx, |d, cx| d.focus(window, cx));
             return;
@@ -614,6 +657,9 @@ impl QueryTab {
         if self.as_text {
             self.write_text(cx);
         }
+        if let Some(v) = &self.plan_view {
+            v.update(cx, |v, cx| v.ended(cx));
+        }
         self.read_plans(cx);
     }
 
@@ -642,6 +688,50 @@ impl QueryTab {
     /// Shows plans, and brings them to the front if `now`.
     pub fn show_plans(&mut self, plans: Vec<Arc<Plan>>, now: bool, cx: &mut Context<Self>) {
         let view = cx.new(|cx| PlanView::new(plans, cx));
+        self.use_plan_view(view, now, cx);
+    }
+
+    /// Shows several plans side by side, each with what to call it.
+    pub fn compare_plans(&mut self, plans: Vec<(String, Arc<Plan>)>, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| PlanView::compare(plans, cx));
+        self.use_plan_view(view, true, cx);
+    }
+
+    /// Asks for a plan file and shows it beside the plan here.
+    fn compare_with_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plan_view.is_none() {
+            cx.emit(TabEvent::Notice { text: "There is no plan here yet. Ctrl+L shows the estimated one.".into(), error: false });
+            return;
+        }
+        let asked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = asked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |t, cx| t.compare_with(&path, cx));
+        })
+        .detach();
+    }
+
+    pub fn compare_with(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let path = path.to_path_buf();
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let work =
+            cx.background_executor().spawn(async move { File::open(&path).map_err(|e| e.to_string()).and_then(|(_, t)| Plan::parse(&t)) });
+        cx.spawn(async move |this, cx| {
+            let plan = work.await;
+            let _ = this.update(cx, |t, cx| match (plan, &t.plan_view) {
+                (Ok(p), Some(v)) if p.statements.iter().any(|s| !s.nodes.is_empty()) => {
+                    v.update(cx, |v, cx| v.compare_with(name, Arc::new(p), cx));
+                    cx.notify();
+                }
+                (Ok(_), _) => cx.emit(TabEvent::Notice { text: format!("{name} has no operators in it."), error: false }),
+                (Err(e), _) => cx.emit(TabEvent::Notice { text: format!("{name} could not be opened: {e}"), error: true }),
+            });
+        })
+        .detach();
+    }
+
+    fn use_plan_view(&mut self, view: Entity<PlanView>, now: bool, cx: &mut Context<Self>) {
         if view.read(cx).is_empty() {
             return;
         }
@@ -695,7 +785,7 @@ impl QueryTab {
             GridEvent::Note(text) => cx.emit(TabEvent::Notice { text: text.clone(), error: false }),
             GridEvent::Edited | GridEvent::Moved => {}
             GridEvent::Open { title, text } if text.trim_start_matches('\u{feff}').trim_start().starts_with("<ShowPlanXML") => {
-                cx.emit(TabEvent::OpenPlan { title: title.clone(), text: text.clone() });
+                cx.emit(TabEvent::OpenPlan { title: title.clone(), text: text.clone(), running: false });
             }
             GridEvent::Open { title, text } => cx.emit(TabEvent::OpenValue { title: title.clone(), text: text.clone() }),
         }
@@ -758,6 +848,9 @@ impl QueryTab {
         }
         if let Some(a) = self.activity().cloned() {
             return a.update(cx, |a, cx| a.read(window, cx));
+        }
+        if let Some(s) = self.store().cloned() {
+            return s.update(cx, |s, cx| s.read(window, cx));
         }
         if self.design.is_some() {
             return;
@@ -858,7 +951,7 @@ impl QueryTab {
         if script.mode == Mode::Run && self.actual_plan {
             script.mode = Mode::RunWithPlan;
         }
-        let estimated = script.mode == Mode::Estimate;
+        let (estimated, runs) = (script.mode == Mode::Estimate, script.mode.runs());
         let ran = self.login.as_ref().filter(|l| !l.profile.no_history && script.mode.runs()).map(|l| Ran {
             time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
             server: l.profile.server.clone(),
@@ -890,6 +983,9 @@ impl QueryTab {
         self.started = Some(Instant::now());
         self.status = Status::Running;
         self.show_results = true;
+        if self.live_plan && runs {
+            self.watch_plan(cx);
+        }
         cx.emit(TabEvent::Changed);
         cx.notify();
         // Shows arriving rows and the clock, and watches for Alt+Break.
@@ -912,6 +1008,72 @@ impl QueryTab {
             }
         })
         .detach();
+    }
+
+    /// Turns the plan of a running query on or off, also in the middle of one.
+    fn toggle_live_plan(&mut self, cx: &mut Context<Self>) {
+        self.live_plan = !self.live_plan;
+        if self.live_plan && self.status == Status::Running {
+            self.watch_plan(cx);
+        }
+        cx.emit(TabEvent::Changed);
+    }
+
+    /// Looks every second how far the query is, over another connection, because
+    /// this one is busy. A quick query is over before the first look.
+    fn watch_plan(&mut self, cx: &mut Context<Self>) {
+        const EVERY: Duration = Duration::from_secs(1);
+        let number = self.info.as_ref().map_or(0, |i| i.number);
+        let Some(login) = self.login.clone().filter(|_| number > 0) else { return };
+        let (server, engine, lines) = (Server::new(login.options(""), None), self.engine.clone(), self.lines.clone());
+        self.plan_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                let wanted = |t: &Self| t.live_plan && t.status == Status::Running && Rc::ptr_eq(&t.lines, &lines);
+                if !this.update(cx, |t, _| wanted(t)).unwrap_or(false) {
+                    return;
+                }
+                let s = server.clone();
+                let Ok(answer) = engine.spawn(async move { s.live_plan_of(number).await }).await else { return };
+                let text = match answer {
+                    Ok(Some(t)) => t,
+                    Ok(None) => continue, // between two statements
+                    Err(e) => {
+                        let _ = this.update(cx, |t, cx| {
+                            t.live_plan = false;
+                            let text = format!("The plan cannot be shown while it runs: {e} That needs the permission VIEW SERVER STATE.");
+                            cx.emit(TabEvent::Notice { text, error: false });
+                        });
+                        return;
+                    }
+                };
+                let plan = cx.background_executor().spawn(async move { Plan::parse(&text).map(|p| Arc::new(p.while_running())) }).await;
+                let Ok(plan) = plan else { continue };
+                let _ = this.update(cx, |t, cx| {
+                    // It may have ended while this was read.
+                    if wanted(t) && plan.statements.iter().any(|s| !s.nodes.is_empty()) {
+                        t.show_live(plan, cx);
+                    }
+                });
+            }
+        }));
+    }
+
+    fn show_live(&mut self, plan: Arc<Plan>, cx: &mut Context<Self>) {
+        if let Some(v) = self.plan_view.as_ref().filter(|v| v.read(cx).moment() == Moment::Running) {
+            v.update(cx, |v, cx| v.count_on(plan, cx));
+            return;
+        }
+        let view = cx.new(|cx| PlanView::running(plan, cx));
+        self.use_plan_view(view, true, cx);
+    }
+
+    /// One look at the query of somebody else.
+    pub fn show_live_once(&mut self, plan: Arc<Plan>, cx: &mut Context<Self>) {
+        self.show_live(plan, cx);
+        if let Some(v) = &self.plan_view {
+            v.update(cx, |v, cx| v.ended(cx));
+        }
     }
 
     /// Asks the server to stop. If it has not answered after a while, asking
@@ -1615,6 +1777,15 @@ fn break_pressed() -> bool {
 
 impl Render for QueryTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(s) = self.store().cloned() {
+            let read = s.clone();
+            return div()
+                .size_full()
+                .key_context("Query")
+                .on_action(move |_: &Execute, window, cx| read.update(cx, |s, cx| s.read(window, cx)))
+                .child(s)
+                .into_any_element();
+        }
         if let Some(d) = self.design().cloned() {
             // Not a query: there Tab would look for a snippet.
             let (apply, discard) = (d.clone(), d.clone());
@@ -1712,7 +1883,9 @@ impl Render for QueryTab {
                 t.actual_plan = !t.actual_plan;
                 cx.emit(TabEvent::Changed);
             }))
+            .on_action(cx.listener(|t, _: &LivePlan, _, cx| t.toggle_live_plan(cx)))
             .on_action(cx.listener(|t, _: &SavePlan, _, cx| t.save_plan(cx)))
+            .on_action(cx.listener(|t, _: &ComparePlan, window, cx| t.compare_with_file(window, cx)))
             .on_action(cx.listener(|t, s: &RunShortcut, window, cx| t.run_shortcut(&s.sql, window, cx)))
             .on_action(cx.listener(|t, _: &LikeApplication, _, cx| t.toggle_like_application(cx)))
             .on_action(cx.listener(|t, _: &Comment, window, cx| t.with_selection(edit::comment, window, cx)))

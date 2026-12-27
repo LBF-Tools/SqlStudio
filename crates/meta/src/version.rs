@@ -41,6 +41,8 @@ pub const ADDED: &[(&str, u32)] = &[
     ("periods", 13),
     ("security_policies", 13),
     ("dm_exec_input_buffer", 13),
+    ("dm_exec_query_statistics_xml", 13),
+    ("database_query_store_options", 13),
 ];
 
 impl Columns {

@@ -125,6 +125,23 @@ impl Server {
         Ok(Some(SessionText { statement, sent, cut: r.flag("cut"), transaction_since: r.maybe("transaction_since"), text }))
     }
 
+    /// The plan of what a session runs now, with the rows counted so far. `None`
+    /// when it runs nothing that has a plan, or the server is older than 2016.
+    pub async fn live_plan(&self, s: &Session) -> Result<Option<String>, Error> {
+        self.live_plan_where(&which(s)).await
+    }
+
+    /// The same for one of our own sessions, which is there for sure.
+    pub async fn live_plan_of(&self, number: i32) -> Result<Option<String>, Error> {
+        self.live_plan_where(&format!("s.session_id = {number}")).await
+    }
+
+    async fn live_plan_where(&self, which: &str) -> Result<Option<String>, Error> {
+        let mut lease = self.lease(&self.options().database).await?;
+        let t = lease.query(&LIVE_PLAN.replace("$which", which)).await?;
+        Ok(t.first().and_then(Table::first).and_then(|r| r.maybe("query_plan")))
+    }
+
     /// Ends a session. Its open transaction is rolled back, which goes on after
     /// this returns. If the number belongs to somebody else by now, nothing
     /// happens and that is the error.
@@ -336,6 +353,10 @@ OUTER APPLY (SELECT TOP 1 * FROM sys.dm_exec_requests q WHERE q.session_id = s.s
     ORDER BY CASE WHEN q.blocking_session_id <> 0 THEN 0 ELSE 1 END, q.start_time) r
 $from
 WHERE s.is_user_process = 1 AND s.session_id <> @@SPID AND s.login_name <> '';";
+
+const LIVE_PLAN: &str = "{?dm_exec_query_statistics_xml|SELECT CONVERT(nvarchar(max), p.query_plan) AS query_plan \
+    FROM sys.dm_exec_sessions s CROSS APPLY sys.dm_exec_query_statistics_xml(s.session_id) p WHERE $which AND p.query_plan IS NOT NULL|\
+    SELECT CONVERT(nvarchar(max), NULL) AS query_plan};";
 
 /// Millions of characters would only make the window slow.
 const ONE: &str = "\

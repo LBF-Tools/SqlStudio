@@ -267,7 +267,8 @@ impl Workspace {
                 }
             }
             TabEvent::Notice { text, error } => notice(text.clone(), *error, window, cx),
-            TabEvent::OpenPlan { title, text } => self.open_plan(title.clone(), text.clone(), window, cx),
+            TabEvent::ComparePlans { title, plans } => self.compare_plans(title.clone(), plans.clone(), window, cx),
+            TabEvent::OpenPlan { title, text, running } => self.open_plan(title.clone(), text.clone(), *running, window, cx),
             TabEvent::OpenScript(text) => {
                 self.add_tab(text.clone(), window, cx);
             }
@@ -345,6 +346,19 @@ impl Workspace {
                     t.title = object.as_ref().map_or("New table".into(), |o| format!("{} (design)", o.title())).into();
                     t.set_login(login);
                     t.design_table(server.clone(), database.clone(), object.as_ref().map(|o| o.id), window, cx);
+                });
+                self.tabs.push(tab);
+                self.activate(self.tabs.len() - 1, window, cx);
+                return;
+            }
+            ExplorerEvent::TopQueries { login, server, database } => {
+                let tab = self.make_tab(String::new(), window, cx);
+                let mut login = Login::clone(login);
+                login.profile.database.clone_from(database);
+                tab.update(cx, |t, cx| {
+                    t.title = format!("Queries of {database}").into();
+                    t.set_login(login);
+                    t.show_top_queries(server.clone(), database.clone(), window, cx);
                 });
                 self.tabs.push(tab);
                 self.activate(self.tabs.len() - 1, window, cx);
@@ -605,7 +619,7 @@ impl Workspace {
         match File::open(&path) {
             Ok((file, text)) if is_plan => {
                 Shared::remember_file(&path, cx);
-                self.open_plan(file.name(), text, window, cx);
+                self.open_plan(file.name(), text, false, window, cx);
             }
             Ok((file, text)) => {
                 let tab = self.add_tab(text, window, cx);
@@ -625,9 +639,32 @@ impl Workspace {
         }
     }
 
+    /// Shows several plans of one query in a new tab.
+    fn compare_plans(&mut self, title: String, plans: Vec<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
+        let read = move || plans.iter().filter_map(|(n, t)| Some((n.clone(), Arc::new(Plan::parse(t).ok()?)))).collect::<Vec<_>>();
+        let work = cx.background_executor().spawn(async move { read() });
+        cx.spawn_in(window, async move |this, cx| {
+            let plans = work.await;
+            let _ = this.update_in(cx, |w, window, cx| {
+                let Some(sql) = plans.first().and_then(|p| p.1.statements.first()).map(|s| s.text.trim().to_string()) else {
+                    return notice(format!("{title} could not be read."), true, window, cx);
+                };
+                let tab = w.add_tab(sql, window, cx);
+                tab.update(cx, |t, cx| {
+                    t.title = title.into();
+                    t.plan_first = true;
+                    t.compare_plans(plans, cx);
+                });
+                w.activate(w.active, window, cx);
+            });
+        })
+        .detach();
+    }
+
     /// Shows an execution plan in a new tab, below the SQL it is for.
-    fn open_plan(&mut self, title: String, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let work = cx.background_executor().spawn(async move { Plan::parse(&text) });
+    fn open_plan(&mut self, title: String, text: String, running: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let read = move || Plan::parse(&text).map(|p| if running { p.while_running() } else { p });
+        let work = cx.background_executor().spawn(async move { read() });
         cx.spawn_in(window, async move |this, cx| {
             let plan = work.await;
             let _ = this.update_in(cx, |w, window, cx| {
@@ -641,7 +678,11 @@ impl Workspace {
                 tab.update(cx, |t, cx| {
                     t.title = title.into();
                     t.plan_first = true;
-                    t.show_plans(vec![Arc::new(plan)], true, cx);
+                    if running {
+                        t.show_live_once(Arc::new(plan), cx);
+                    } else {
+                        t.show_plans(vec![Arc::new(plan)], true, cx);
+                    }
                 });
                 w.activate(w.active, window, cx);
             });
@@ -1023,6 +1064,7 @@ impl Workspace {
         let exporting = t.exporting().or_else(|| t.rows().map(|r| r.read(cx).status(cx)));
         let exporting = exporting.or_else(|| t.activity().map(|a| a.read(cx).status(cx)));
         let exporting = exporting.or_else(|| t.design().map(|d| d.read(cx).status(cx)));
+        let exporting = exporting.or_else(|| t.store().map(|s| s.read(cx).status()));
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -1041,6 +1083,7 @@ impl Workspace {
             .when(t.in_transaction, |b| b.child(div().text_color(warning).child("Open transaction")))
             .when(t.like_application, |b| b.child(div().text_color(warning).child("Settings of an application")))
             .when(t.actual_plan, |b| b.child("With actual plan"))
+            .when(t.live_plan, |b| b.child("With the plan while it runs"))
             .child(div().flex_1())
             .children(t.grid_status(cx))
             .children(t.row_count(cx).map(|n| format!("{} {}", crate::grid::grouped(n), if n == 1 { "row" } else { "rows" })))
@@ -1055,7 +1098,9 @@ impl Workspace {
 
 /// Why a tab without SQL cannot have another connection or database.
 fn belongs(t: &QueryTab) -> &'static str {
-    if t.activity().is_none() {
+    if t.store().is_some() {
+        "This tab belongs to one database. Open another one from the tree."
+    } else if t.activity().is_none() {
         "This tab belongs to one table. Open another one from the tree."
     } else {
         "This tab is about the whole server. Open another one from the tree."
@@ -1204,6 +1249,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &GenerateScripts, window, cx| w.explorer.update(cx, |e, cx| e.generate(window, cx))))
             .on_action(cx.listener(|w, _: &DesignTable, window, cx| w.explorer.update(cx, |e, cx| e.design(false, window, cx))))
             .on_action(cx.listener(|w, _: &NewTable, window, cx| w.explorer.update(cx, |e, cx| e.design(true, window, cx))))
+            .on_action(cx.listener(|w, _: &TopQueries, window, cx| w.explorer.update(cx, |e, cx| e.top_queries(window, cx))))
             .on_action(cx.listener(|w, _: &BackUp, window, cx| w.explorer.update(cx, |e, cx| e.back_up(window, cx))))
             .on_action(cx.listener(|w, _: &RestoreBackup, window, cx| w.explorer.update(cx, |e, cx| e.restore(window, cx))))
             .on_action(cx.listener(|w, _: &QueryHere, window, cx| w.explorer.update(cx, |e, cx| e.query_here(window, cx))))
@@ -3133,6 +3179,94 @@ mod tests {
         drop_shop(&name, &w, cx);
     }
 
+    #[gpui::test]
+    fn the_plan_of_a_running_query_is_watched(cx: &mut TestAppContext) {
+        use crate::plan_view::Moment;
+        let (w, cx) = open("", false, cx);
+        let moment = |w: &Workspace, cx: &App| w.tabs[0].read(cx).plan_view().map(|v| v.read(cx).moment());
+        cx.dispatch_action(LivePlan);
+        // A quick query is over before anybody looks.
+        run(&w, "SELECT 1 AS a", cx);
+        assert_eq!(w.read_with(cx, moment), None);
+        let slow = "SELECT COUNT_BIG(*) FROM sys.all_columns a CROSS JOIN sys.all_columns b CROSS JOIN sys.all_columns c";
+        start_running(&w, slow, cx);
+        wait(&w, cx, |w, cx| moment(w, cx) == Some(Moment::Running));
+        let t = tab(&w, cx);
+        assert!(t.read_with(cx, |t, _| t.shows_plan()), "it is brought to the front");
+        let view = t.read_with(cx, |t, _| t.plan_view().cloned().unwrap());
+        let rows = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.rows_so_far());
+        let first = rows(cx);
+        // What is chosen stays chosen while the counts go on.
+        view.update(cx, |v, cx| v.choose(1, cx));
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).plan_view().unwrap().read(cx).rows_so_far() > first);
+        assert_eq!(t.read_with(cx, |t, _| t.plan_view().cloned().unwrap()), view, "it is the same picture");
+        assert_eq!(view.read_with(cx, |v, _| v.selected()), Some(1));
+
+        // Somebody else can see it as well.
+        cx.simulate_keystrokes("ctrl-alt-a");
+        wait(&w, cx, |w, cx| !w.tabs[1].read(cx).activity().unwrap().read(cx).is_reading());
+        let activity = tab(&w, cx).read_with(cx, |t, _| t.activity().cloned().unwrap());
+        let number = t.read_with(cx, |t, _| t.info.as_ref().unwrap().number);
+        click_on_id(&activity, number, cx);
+        wait(&w, cx, |w, cx| !w.tabs[1].read(cx).activity().unwrap().read(cx).shown_sql(cx).0.is_empty());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = cx.debug_bounds("open-plan").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        wait(&w, cx, |w, cx| w.tabs.len() == 3 && w.tabs[2].read(cx).plan_view().is_some());
+        assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.plan_view().unwrap().read(cx).moment()), Moment::LastLook);
+
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        cx.simulate_keystrokes("shift-escape");
+        wait(&w, cx, idle);
+        assert_eq!(w.read_with(cx, moment), Some(Moment::LastLook), "it says that this is not the end");
+    }
+
+    #[gpui::test]
+    fn the_slowest_queries_and_their_plans_are_shown(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        let on = "ALTER DATABASE CURRENT SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL)";
+        let find = "SELECT Customer AS found FROM dbo.Orders WHERE Customer = N'One'";
+        let index = "CREATE INDEX IX_Customer ON dbo.Orders (Customer)";
+        for sql in [on, find, find, index, find, "EXEC sys.sp_query_store_flush_db"] {
+            run(&w, sql, cx);
+            assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(&w, cx));
+        }
+        click(&w, &name, false, cx);
+        cx.dispatch_action(TopQueries);
+        let store = tab(&w, cx).read_with(cx, |t, _| t.store().cloned().expect("no list of queries"));
+        let ready = |w: &Workspace, cx: &App| w.tabs[1].read(cx).store().is_some_and(|s| !s.read(cx).is_reading());
+        wait(&w, cx, ready);
+        let at = store.read_with(cx, |s, _| s.queries().iter().position(|q| q.text.contains("found")).expect("the query is there"));
+        assert_eq!(store.read_with(cx, |s, _| s.queries()[at].plans), 2);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let area = cx.debug_bounds("grid-cells").unwrap().origin;
+        cx.simulate_click(area + point(px(60.0), px(26.0 + 22.0 * at as f32 + 11.0)), Modifiers::none());
+        wait(&w, cx, |w, cx| w.tabs[1].read(cx).store().unwrap().read(cx).shown_sql(cx).contains("found"));
+        // F5 reads again and keeps the choice.
+        cx.simulate_keystrokes("f5");
+        wait(&w, cx, ready);
+        assert!(store.read_with(cx, |s, cx| s.grid().unwrap().read(cx).chosen()).is_some());
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = cx.debug_bounds("store-plans").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        wait(&w, cx, |w, cx| w.tabs.len() == 3 && w.tabs[2].read(cx).plan_view().is_some());
+        let view = tab(&w, cx).read_with(cx, |t, _| t.plan_view().cloned().unwrap());
+        let (other, d) = view.read_with(cx, |v, _| v.compared()).unwrap();
+        assert!(other.starts_with("Plan ") && other.contains(" ms on average, "), "{other}");
+        let both = [d.only_first, d.only_second].concat().join(" | ");
+        assert!(both.contains("Index Seek on dbo.Orders.IX_Customer") && both.contains("Clustered Index Scan on dbo.Orders."), "{both}");
+
+        // A plan from a file beside them.
+        let folder = Folder::new();
+        let plan = include_str!("../../plan/tests/plans/key_lookup_plan.sqlplan");
+        let file = folder.file("other.sqlplan", plan);
+        tab(&w, cx).update(cx, |t, cx| t.compare_with(&file, cx));
+        wait(&w, cx, |w, cx| w.tabs[2].read(cx).plan_view().unwrap().read(cx).len() == 3);
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
     /// Clicks on a session wherever sorting has put it.
     fn click_on_id(view: &Entity<crate::activity::ActivityView>, id: i32, cx: &mut VisualTestContext) {
         let row = view.read_with(cx, |a, cx| {
@@ -3140,7 +3274,14 @@ mod tests {
             (0..v.rows()).find(|r| a.shown()[v.row(*r) as usize].id == id).unwrap()
         });
         let area = cx.debug_bounds("grid-cells").unwrap();
-        cx.simulate_click(area.origin + point(px(60.0), px(26.0 + 22.0 * row as f32 + 11.0)), Modifiers::none());
+        // Other tests run at the same time, and their sessions can fill the list.
+        cx.simulate_event(ScrollEvent {
+            position: area.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-22.0 * row as f32))),
+            ..Default::default()
+        });
+        let y = 22.0 * row as f32 - view.read_with(cx, |a, cx| a.grid().unwrap().read(cx).scrolled());
+        cx.simulate_click(area.origin + point(px(60.0), px(26.0 + y + 11.0)), Modifiers::none());
         cx.run_until_parked();
     }
 

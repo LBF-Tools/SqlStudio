@@ -36,7 +36,10 @@ actions!(
         Parse,
         EstimatedPlan,
         ActualPlan,
+        LivePlan,
         SavePlan,
+        ComparePlan,
+        TopQueries,
         Stop,
         ChooseDatabase,
         LikeApplication,
@@ -191,7 +194,9 @@ pub const COMMANDS: &[Command] = commands! {
         "stop" "Stop" Stop ["shift-escape"];
         "estimated-plan" "Show the estimated plan" EstimatedPlan ["ctrl-l"] separate;
         "actual-plan" "Include the actual plan" ActualPlan ["ctrl-m"];
+        "live-plan" "Show the plan while it runs" LivePlan [];
         "save-plan" "Save the plan..." SavePlan [];
+        "compare-plan" "Compare the plan with a file..." ComparePlan [];
         "choose-database" "Change database..." ChooseDatabase ["ctrl-u"] separate;
         "like-application" "Run like my application (ARITHABORT OFF)" LikeApplication [];
     }
@@ -255,6 +260,7 @@ pub const COMMANDS: &[Command] = commands! {
         "script-delete" "Script as DELETE" ScriptDelete [];
         "script-execute" "Script as EXEC" ScriptExecute [];
         "generate-scripts" "Script many objects..." GenerateScripts [];
+        "top-queries" "Queries that took the most time" TopQueries [];
         "back-up" "Back up a database..." BackUp [] separate;
         "restore" "Restore a database..." RestoreBackup [];
         "copy-name" "Copy name" CopyName ["ctrl-c"] separate;

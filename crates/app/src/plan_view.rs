@@ -6,7 +6,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use plan::{Finding, Layout, Node, Plan, Property, Severity, Statement, count};
+use plan::{Difference, Finding, Layout, Node, Plan, Property, Severity, Statement, count};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -44,8 +44,22 @@ struct Drag {
     moved: bool,
 }
 
+/// What a plan is of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Moment {
+    /// An estimate, or a query that has ended.
+    Whole,
+    /// The query runs, and its rows are counted.
+    Running,
+    /// It has ended, and this is how far it was when it was looked at last.
+    LastLook,
+}
+
 pub struct PlanView {
+    moment: Moment,
     plans: Vec<Arc<Plan>>,
+    /// What to call each plan when they are to be compared. Otherwise empty.
+    names: Vec<String>,
     places: Vec<Place>,
     shown: usize,
     layout: Rc<Layout>,
@@ -70,7 +84,9 @@ impl PlanView {
         };
         let places: Vec<Place> = plans.iter().enumerate().flat_map(statements).collect();
         let mut v = Self {
+            moment: Moment::Whole,
             plans,
+            names: vec![],
             places,
             shown: 0,
             layout: Rc::default(),
@@ -87,6 +103,75 @@ impl PlanView {
         let first = (0..weights.len()).max_by(|a, b| weights[*a].total_cmp(&weights[*b]).then(b.cmp(a))).unwrap_or(0);
         v.show(first, cx);
         v
+    }
+
+    /// The plan of a query that runs now.
+    pub fn running(plan: Arc<Plan>, cx: &mut Context<Self>) -> Self {
+        let mut v = Self::new(vec![plan], cx);
+        v.moment = Moment::Running;
+        v
+    }
+
+    /// Several plans to compare, with what to call each.
+    pub fn compare(named: Vec<(String, Arc<Plan>)>, cx: &mut Context<Self>) -> Self {
+        let (names, plans) = named.into_iter().unzip();
+        let mut v = Self::new(plans, cx);
+        v.names = names;
+        v
+    }
+
+    /// Adds another plan to compare with those that are here.
+    pub fn compare_with(&mut self, name: String, plan: Arc<Plan>, cx: &mut Context<Self>) {
+        let mut all: Vec<(String, Arc<Plan>)> = self.plans.iter().enumerate().map(|(i, p)| (self.name(i), p.clone())).collect();
+        all.push((name, plan));
+        *self = Self { focus: self.focus.clone(), area: self.area.clone(), ..Self::compare(all, cx) };
+        // The new one is what somebody wants to see.
+        self.show(self.places.len().saturating_sub(1), cx);
+    }
+
+    fn name(&self, plan: usize) -> String {
+        self.names
+            .get(plan)
+            .cloned()
+            .unwrap_or_else(|| if self.plans.len() > 1 { format!("Plan {}", plan + 1) } else { "The plan here".into() })
+    }
+
+    /// What the shown plan does that another one does not, and the other way
+    /// around. The other one is the first that is not shown, and of it the
+    /// statement at the same position.
+    fn differences(&self) -> Option<(String, Difference)> {
+        let here = self.places.get(self.shown).filter(|_| self.names.len() > 1)?;
+        let position = self.places[..self.shown].iter().filter(|p| p.plan == here.plan).count();
+        let other = self.places.iter().find(|p| p.plan != here.plan)?.plan;
+        let there = self.places.iter().filter(|p| p.plan == other).nth(position)?;
+        let of = |p: &Place| &self.plans[p.plan].statements[p.statement];
+        Some((self.name(there.plan), Difference::of(of(here), of(there))))
+    }
+
+    /// Shows newer counts of the same query. The picture stays where it is, unless
+    /// the script has come to another statement.
+    pub fn count_on(&mut self, plan: Arc<Plan>, cx: &mut Context<Self>) {
+        let shape = |s: &Statement| s.nodes.iter().map(|n| (n.id, n.parent)).collect::<Vec<_>>();
+        let same = self.statement().zip(plan.statements.iter().find(|s| !s.nodes.is_empty())).is_some_and(|(a, b)| shape(a) == shape(b));
+        if !same {
+            *self = Self { focus: self.focus.clone(), area: self.area.clone(), ..Self::running(plan, cx) };
+            cx.notify();
+            return;
+        }
+        self.plans = vec![plan];
+        self.select(self.selected, cx);
+    }
+
+    /// The query has ended.
+    pub fn ended(&mut self, cx: &mut Context<Self>) {
+        if self.moment == Moment::Running {
+            self.moment = Moment::LastLook;
+            cx.notify();
+        }
+    }
+
+    pub fn moment(&self) -> Moment {
+        self.moment
     }
 
     pub fn is_empty(&self) -> bool {
@@ -306,7 +391,22 @@ impl PlanView {
         }
         out.push(table(facts, cx));
 
-        let slowest = s.slowest(5);
+        if let Some((other, d)) = self.differences() {
+            out.push(heading(&format!("Compared with: {other}"), cx));
+            let muted = cx.theme().muted_foreground;
+            if d == Difference::default() {
+                out.push(div().text_color(muted).child("Both do the same. Times and row counts may differ.").into_any_element());
+            }
+            for (title, all) in [("Only here", &d.only_first), ("Only there", &d.only_second)] {
+                if !all.is_empty() {
+                    out.push(div().text_xs().text_color(muted).child(title).into_any_element());
+                    out.extend(all.iter().take(20).map(|o| div().pl_2().child(o.clone()).into_any_element()));
+                }
+            }
+        }
+
+        // Of a query that runs, nothing is known to be slow yet.
+        let slowest = if self.moment == Moment::Whole { s.slowest(5) } else { vec![] };
         if s.nodes.len() > 1 && !slowest.is_empty() {
             out.push(heading(if s.by_time() { "Slowest operators" } else { "Most expensive operators (estimated)" }, cx));
             for i in slowest {
@@ -457,6 +557,7 @@ impl PlanView {
                 .cursor_pointer()
                 .when(i == self.shown, |d| d.bg(cx.theme().accent))
                 .on_click(cx.listener(move |v, _, _, cx| v.show(i, cx)))
+                .children(self.names.get(p.plan).map(|n| div().child(n.clone())))
                 .child(div().truncate().child(if text.is_empty() { s.kind.clone() } else { text }))
                 .child(
                     div()
@@ -514,6 +615,7 @@ impl PlanView {
             at: self.at,
             zoom: self.zoom,
             selected: self.selected,
+            counting: self.moment != Moment::Whole,
             dragging: self.drag.is_some_and(|d| d.moved),
         };
         let area = self.area.clone();
@@ -587,6 +689,20 @@ impl PlanView {
         self.statement().map(|s| s.nodes.iter().map(|n| n.physical.clone()).collect()).unwrap_or_default()
     }
     #[cfg(test)]
+    pub fn compared(&self) -> Option<(String, Difference)> {
+        self.differences()
+    }
+    /// The most rows that an operator has so far.
+    #[cfg(test)]
+    pub fn rows_so_far(&self) -> u64 {
+        let rows = self.statement().into_iter().flat_map(|s| &s.nodes).filter_map(|n| n.actual.as_ref()).map(|a| a.rows);
+        rows.fold(0.0, f64::max) as u64
+    }
+    #[cfg(test)]
+    pub fn choose(&mut self, node: usize, cx: &mut Context<Self>) {
+        self.select(Some(node), cx);
+    }
+    #[cfg(test)]
     pub fn selected(&self) -> Option<usize> {
         self.selected
     }
@@ -628,17 +744,22 @@ impl Render for PlanView {
             .child(format!("{:.0}%", self.zoom * 100.0))
             .child(button("zoom-in", "+").on_click(cx.listener(|v, _, _, cx| v.zoom_by(1.25, cx))))
             .child(button("fit", "Fit").on_click(cx.listener(|v, _, _, cx| v.fit(cx))));
-        let picture = div().relative().flex_1().min_w_0().h_full().child(self.picture(cx)).child(zoom).when(broken, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top_2()
-                    .left_2()
-                    .text_xs()
-                    .text_color(cx.theme().warning)
-                    .child("This plan is not complete. What could be read is shown."),
-            )
-        });
+        let say = match self.moment {
+            _ if broken => "This plan is not complete. What could be read is shown.",
+            Moment::Whole => "",
+            Moment::Running => "It is running. The rows are counted every second.",
+            Moment::LastLook => "It has ended. This is how far it was a moment before. Ctrl+M shows the whole plan the next time.",
+        };
+        // Above the picture and not on it, where it would cover the first operator.
+        let note = div()
+            .flex_none()
+            .px_2()
+            .pt_1()
+            .text_xs()
+            .text_color(if broken { cx.theme().warning } else { cx.theme().muted_foreground })
+            .child(say);
+        let picture = div().relative().flex_1().min_h_0().child(self.picture(cx)).child(zoom);
+        let picture = div().flex_1().min_w_0().h_full().flex().flex_col().when(!say.is_empty(), |d| d.child(note)).child(picture);
         div()
             .id("plan")
             .role(Role::Tree)
@@ -664,6 +785,8 @@ struct Painter {
     at: (f32, f32),
     zoom: f32,
     selected: Option<usize>,
+    /// How far each operator is counts more than how long it took.
+    counting: bool,
     dragging: bool,
 }
 
@@ -714,17 +837,17 @@ impl Painter {
     fn card(&self, s: &Statement, i: usize, n: &Node, (x, y, w, h): (f32, f32, f32, f32), window: &mut Window, cx: &mut App) {
         let (z, t) = (self.zoom, cx.theme());
         let (back, border, text, quiet) = (t.popover, t.border, t.popover_foreground, t.muted_foreground);
-        let (ring, hot) = (t.blue, heat(n.share, cx));
+        let part = if self.counting { n.progress().unwrap_or(0.0) } else { n.share };
+        let (ring, hot) = (t.blue, if self.counting { t.blue } else { heat(n.share, cx) });
         let b = rect(x, y, w, h);
         let round = px(6.0 * z);
         window.paint_quad(fill(b, back).corner_radii(round));
         // The share as a bar at the bottom, so that the slow ones stand out from
         // far away too.
         let bar = if z < READABLE { h * 0.5 } else { 4.0 * z };
-        if n.share >= 0.005 {
-            window.paint_quad(
-                fill(rect(x + 1.0, y + h - bar - 1.0, (w - 2.0) * n.share as f32, bar), hot).corner_radii(px(bar.min(4.0) / 2.0)),
-            );
+        if part >= 0.005 {
+            window
+                .paint_quad(fill(rect(x + 1.0, y + h - bar - 1.0, (w - 2.0) * part as f32, bar), hot).corner_radii(px(bar.min(4.0) / 2.0)));
         }
         let selected = self.selected == Some(i);
         window.paint_quad(
@@ -780,7 +903,12 @@ impl Painter {
             let object = n.object.as_ref().map(|o| if o.index.is_empty() { o.title() } else { format!("{}.{}", o.title(), o.index) });
             let logical = if n.logical == n.physical { String::new() } else { n.logical.clone() };
             put(object.unwrap_or(logical), 23.0, 11.0, false, quiet, 0.0);
-            put(amount(s, n), 40.0, 11.5, n.share >= 0.2, if n.share >= 0.2 { hot } else { text }, 0.0);
+            if self.counting {
+                let far = n.progress().map_or("no count yet".into(), |p| format!("{:.0}% of the expected rows", p * 100.0));
+                put(far, 40.0, 11.5, false, text, 0.0);
+            } else {
+                put(amount(s, n), 40.0, 11.5, n.share >= 0.2, if n.share >= 0.2 { hot } else { text }, 0.0);
+            }
             let rows = match &n.actual {
                 Some(a) => format!("{} of {} rows", count(a.rows), count(n.estimated_total().round())),
                 None => format!("{} rows", count(n.estimated_total().round())),

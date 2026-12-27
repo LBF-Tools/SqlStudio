@@ -182,6 +182,7 @@ pub struct Connection {
     quiet: Arc<Mutex<Option<Vec<Event>>>>,
     /// When the current batch had been sent.
     sent: watch::Sender<Option<Instant>>,
+    number: i32,
 }
 
 impl Connection {
@@ -222,9 +223,6 @@ impl Connection {
                 r => break r?,
             }
         };
-        let settings = format!("{SESSION_SETTINGS} SET ARITHABORT {};", if o.like_application { "OFF" } else { "ON" });
-        client.execute(settings, ()).await?;
-        client.close_query().await?;
 
         let quiet = Arc::new(Mutex::new(None::<Vec<Event>>));
         let q = quiet.clone();
@@ -253,7 +251,18 @@ impl Connection {
         client.set_sent_listener(Some(SentListener::new(move || {
             s.send_replace(Some(Instant::now()));
         })));
-        Ok(Self { client, emit, quiet, sent })
+        let mut c = Self { client, emit, quiet, sent, number: 0 };
+        // The number comes with the settings, so it costs no time of its own.
+        let settings = format!("{SESSION_SETTINGS} SET ARITHABORT {}; SELECT @@SPID;", if o.like_application { "OFF" } else { "ON" });
+        let answer = c.run_quietly(&settings, cancel).await?;
+        let number = answer.iter().find_map(|e| if let Event::Results(s) = e { s.full_text(0, 0).ok().flatten() } else { None });
+        c.number = number.and_then(|n| n.parse().ok()).unwrap_or(0);
+        Ok(c)
+    }
+
+    /// The server's number for this session.
+    pub fn number(&self) -> i32 {
+        self.number
     }
 
     /// Runs something the user did not write. What it produces is returned

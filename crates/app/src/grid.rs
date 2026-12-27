@@ -140,6 +140,8 @@ pub struct Grid {
     edits: Option<editing::Edits>,
     /// The rows are sessions of a server, which can be ended.
     pub of_sessions: bool,
+    /// The rows are queries that the server remembers.
+    pub of_queries: bool,
     /// How often it was drawn.
     #[cfg(test)]
     pub drawn: usize,
@@ -169,6 +171,7 @@ impl Grid {
             focus: cx.focus_handle(),
             edits: None,
             of_sessions: false,
+            of_queries: false,
             #[cfg(test)]
             drawn: 0,
         }
@@ -298,6 +301,12 @@ impl Grid {
             self.offset = (last.fract() * f64::from(ROW)) as f32;
         }
     }
+    /// How far down it is, in pixels.
+    #[cfg(test)]
+    pub fn scrolled(&self) -> f32 {
+        self.row as f32 * ROW + self.offset
+    }
+
     fn scroll_by(&mut self, dx: f32, dy: f32) {
         let p = self.offset + dy;
         let rows = (p / ROW).floor();
@@ -502,7 +511,7 @@ impl Grid {
         }
         let value = self.now((row, column)).unwrap_or_else(|_| Some("not readable".into()));
         let value = value.map_or_else(
-            || if self.of_sessions { "empty" } else { "NULL" }.into(),
+            || if self.of_sessions || self.of_queries { "empty" } else { "NULL" }.into(),
             |v| if v.is_empty() { "empty".into() } else { v.chars().take(500).collect::<String>() },
         );
         let name = shown_name(&self.set.columns()[column].name);
@@ -933,7 +942,7 @@ impl Grid {
             .menu_with_enable("Show only this value", Box::new(KeepValue), arrange)
             .menu_with_enable("Hide this value", Box::new(DropValue), arrange)
             .menu_with_enable("Clear sorting and filters", Box::new(ShowAllRows), changed);
-        if self.of_sessions {
+        if self.of_sessions || self.of_queries {
             return menu;
         }
         menu.separator()
@@ -983,7 +992,7 @@ impl Render for Grid {
             sideways: self.thumb_h(),
             view: self.room(),
             focused: self.focus.is_focused(window),
-            quiet: self.of_sessions,
+            quiet: self.of_sessions || self.of_queries,
             glyphs,
         };
         let bounds = self.bounds.clone();

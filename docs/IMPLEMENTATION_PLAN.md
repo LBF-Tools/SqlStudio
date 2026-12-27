@@ -414,6 +414,20 @@ Not checked yet:
 - [ ] A table with many millions of rows
 - [ ] Temporal and memory-optimized tables. The server refuses what it cannot do, and all stays as it was
 
+### After 1.0: live plans, plan comparison and Query Store
+
+- [x] The plan of one's own query while it runs, counted every second over a second connection. The picture keeps its place and what is chosen
+- [x] The plan so far of any session in the activity view
+- [x] No findings and no slowest operators while a query runs: every operator would seem to have found far too few rows
+- [x] The 500 queries of a database that took the most time in the last hour, day or week, with their text and plans
+- [x] Several plans together, and which operators only one of them has. Also with a plan from a file
+
+Not checked yet:
+
+- [ ] SQL Server 2016 and 2017, which count only after they were told to. What a server without these views gets was tried by pretending to be SQL Server 2014
+- [ ] A login without VIEW SERVER STATE, and a Query Store with weeks of a busy server in it
+- [ ] The file dialog of the comparison. The test gives it the path
+
 ---
 
 ## 5. Risks
@@ -444,6 +458,9 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | The number of a session is asked for together with its settings, so connecting takes no extra round trip. The live plan needs it, because the connection itself is busy |
+| 2026-12-28 | The findings about a plan are for a query that has ended. While it runs they are left out |
+| 2026-12-28 | Plans are compared by what their operators do, not by where they stand. One more join moves everything else, and would make all of it look different |
 | 2026-12-28 | `ALTER COLUMN` silently drops a mask, so data that was hidden would show. The designer adds it again in the same transaction |
 | 2026-12-28 | Making a clustered index anew switches all disabled indexes on. They are switched off again |
 | 2026-12-28 | The server looks up columns in formulas when it reads a batch, before it runs. Statements with formulas get a batch of their own with `EXEC` |

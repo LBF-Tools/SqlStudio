@@ -62,7 +62,9 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `stop` | Stop | `shift-escape` |
 | `estimated-plan` | Show the estimated plan | `ctrl-l` |
 | `actual-plan` | Include the actual plan | `ctrl-m` |
+| `live-plan` | Show the plan while it runs |  |
 | `save-plan` | Save the plan |  |
+| `compare-plan` | Compare the plan with a file |  |
 | `choose-database` | Change database | `ctrl-u` |
 | `like-application` | Run like my application (ARITHABORT OFF) |  |
 | `history` | Query history | `ctrl-shift-h` |
@@ -112,6 +114,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `script-delete` | Script as DELETE |  |
 | `script-execute` | Script as EXEC |  |
 | `generate-scripts` | Script many objects |  |
+| `top-queries` | Queries that took the most time |  |
 | `back-up` | Back up a database |  |
 | `restore` | Restore a database |  |
 | `copy-name` | Copy name | `ctrl-c` |

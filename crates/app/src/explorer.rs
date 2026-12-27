@@ -35,6 +35,8 @@ pub enum ExplorerEvent {
     Edit { login: Box<Login>, server: Arc<Server>, database: String, object: Object },
     /// Change a table, or make a new one.
     Design { login: Box<Login>, server: Arc<Server>, database: String, object: Option<Object> },
+    /// Which queries of a database took the most time.
+    TopQueries { login: Box<Login>, server: Arc<Server>, database: String },
     /// More is known about a server than before.
     Names,
 }
@@ -881,6 +883,7 @@ impl Explorer {
                 menu = menu.menu("New table...", Box::new(NewTable));
             }
             if let Some(Node::Database(_)) = &self.selected {
+                menu = menu.menu("Queries that took the most time", Box::new(TopQueries)).separator();
                 menu = menu.menu("Back up...", Box::new(BackUp)).menu("Restore...", Box::new(RestoreBackup)).separator();
             }
         }
@@ -1009,6 +1012,13 @@ impl Explorer {
         }
         if let Some(k) = self.known(p.0) {
             cx.emit(ExplorerEvent::Edit { login: Box::new(k.login.clone()), server: k.server.clone(), database: p.1.to_string(), object });
+        }
+    }
+
+    pub fn top_queries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, _)) = self.target() else { return nothing(window, cx) };
+        if let Some(k) = self.known(p.0) {
+            cx.emit(ExplorerEvent::TopQueries { login: Box::new(k.login.clone()), server: k.server.clone(), database: p.1.to_string() });
         }
     }
 

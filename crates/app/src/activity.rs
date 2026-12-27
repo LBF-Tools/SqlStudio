@@ -21,6 +21,11 @@ pub enum ActivityEvent {
     Changed,
     /// A script for a new tab.
     Open(String),
+    /// The plan of a query that runs, with the rows counted so far.
+    Plan {
+        title: String,
+        text: String,
+    },
     /// A whole value of the list.
     Value {
         title: String,
@@ -275,6 +280,27 @@ impl ActivityView {
         cx.notify();
     }
 
+    /// Opens the plan of what the chosen session runs now.
+    fn open_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.chosen.clone() else { return };
+        let (server, id) = (self.server.clone(), s.id);
+        let work = self.engine.spawn(async move { server.live_plan(&s).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(done) = work.await else { return };
+            let _ = this.update(cx, |_, cx| {
+                cx.emit(match done {
+                    Ok(Some(text)) => ActivityEvent::Plan { title: format!("Session {id} so far"), text },
+                    Ok(None) => {
+                        let text = format!("Session {id} runs nothing that has a plan, or the server is older than 2016.");
+                        ActivityEvent::Notice { text, error: false }
+                    }
+                    Err(e) => ActivityEvent::Notice { text: format!("The plan could not be read: {e}"), error: true },
+                });
+            });
+        })
+        .detach();
+    }
+
     // ---- Ending a session ------------------------------------------------------------
 
     pub fn end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -352,6 +378,15 @@ impl ActivityView {
             .border_color(border)
             .text_sm()
             .child(div().flex_1().min_w_0().truncate().child(about.join(", ")))
+            .child(
+                Button::new("open-plan")
+                    .debug_selector(|| "open-plan".into())
+                    .label("Its plan so far")
+                    .small()
+                    .ghost()
+                    .disabled(s.elapsed_ms.is_none())
+                    .on_click(cx.listener(|a, _, window, cx| a.open_plan(window, cx))),
+            )
             .child(Button::new("open-sql").label("Open as a query").small().ghost().disabled(!has_text).on_click(cx.listener(
                 |a, _, _, cx| {
                     // What was sent has the values in it.

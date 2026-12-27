@@ -22,6 +22,7 @@ mod query;
 mod row_editor;
 mod shared;
 mod stall;
+mod store_view;
 mod update;
 mod viewer;
 mod workspace;

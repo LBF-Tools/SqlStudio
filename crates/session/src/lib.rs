@@ -89,6 +89,8 @@ type Table = Vec<Vec<Option<String>>>;
 pub struct Info {
     pub version: Option<(u8, u8, u16)>,
     pub encrypted: bool,
+    /// The server's number for the session.
+    pub number: i32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -333,7 +335,7 @@ async fn work(
             return;
         }
     };
-    let _ = updates.send(Update::Connected(Info { version: c.server_version(), encrypted: c.is_encrypted() }));
+    let _ = updates.send(Update::Connected(Info { version: c.server_version(), encrypted: c.is_encrypted(), number: c.number() }));
     let _ = updates.send(state(&c));
 
     let mut look = tokio::time::interval(LOOK_EVERY);

@@ -228,6 +228,16 @@ impl Plan {
         Ok(plan)
     }
 
+    /// For a query that is still running. Nothing can be said about it yet: every
+    /// operator would seem to have found far fewer rows than expected.
+    pub fn while_running(mut self) -> Self {
+        for s in &mut self.statements {
+            s.findings.clear();
+            s.nodes.iter_mut().for_each(|n| n.findings.clear());
+        }
+        self
+    }
+
     /// Every detail of an operator, in the order of the file.
     pub fn properties(&self, statement: usize, node: usize) -> Vec<Property> {
         let at = self.statements.get(statement).and_then(|s| s.nodes.get(node)).map(|n| n.at);
@@ -313,9 +323,42 @@ impl Node {
         self.physical == "Parallelism"
     }
 
+    /// How much of the expected rows have come, 0 to 1. More than expected is 1.
+    pub fn progress(&self) -> Option<f64> {
+        let a = self.actual.as_ref()?;
+        let expected = self.estimated_total();
+        Some(if expected > 0.0 { (a.rows / expected).min(1.0) } else { 0.0 })
+    }
+
     /// Estimated rows of all executions, to compare with the actual ones.
     pub fn estimated_total(&self) -> f64 {
         self.estimated_rows * self.estimated_executions.max(1.0)
+    }
+}
+
+/// Operators that only one of two plans has, such as `Index Seek on dbo.Orders.IX_Date`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Difference {
+    pub only_first: Vec<String>,
+    pub only_second: Vec<String>,
+}
+
+impl Difference {
+    /// Compares what two statements do, not where in the plan they do it.
+    pub fn of(a: &Statement, b: &Statement) -> Self {
+        let name = |n: &Node| match &n.object {
+            Some(o) if !o.index.is_empty() => format!("{} on {}.{}", n.physical, o.title(), o.index),
+            Some(o) => format!("{} on {}", n.physical, o.title()),
+            None => n.physical.clone(),
+        };
+        let (mut only_first, mut only_second) = (vec![], b.nodes.iter().map(name).collect::<Vec<_>>());
+        for n in a.nodes.iter().map(name) {
+            match only_second.iter().position(|o| *o == n) {
+                Some(i) => drop(only_second.remove(i)),
+                None => only_first.push(n),
+            }
+        }
+        Self { only_first, only_second }
     }
 }
 

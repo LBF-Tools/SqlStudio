@@ -66,7 +66,7 @@ No usage survey of SSMS features was found. This tiering is a judgement based on
 1. Activity view: sessions, blocking, kill. **Built** on 2026-12-27, while 1.0 waits for decisions
 2. Backup and restore dialogs. **Built** on 2026-12-27
 3. Table designer. **Built** on 2026-12-28
-4. Live query statistics, plan comparison, Query Store top queries
+4. Live query statistics, plan comparison, Query Store top queries. **Built** on 2026-12-28
 5. Flat-file import
 6. SQLCMD mode, multi-server queries, client statistics
 7. SQL Agent: view jobs, start a job, read its history
