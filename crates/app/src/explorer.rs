@@ -4,6 +4,7 @@
 //! database with 50,000 objects costs no more than a small one.
 
 use crate::ask::notice;
+use crate::backup;
 use crate::commands::*;
 use crate::connect::Login;
 use crate::generate;
@@ -841,6 +842,7 @@ impl Explorer {
         if let Node::Server(_) = node {
             return menu
                 .menu("Activity", Box::new(ShowActivity))
+                .menu("Restore a database...", Box::new(RestoreBackup))
                 .separator()
                 .menu("Refresh", Box::new(RefreshExplorer))
                 .menu("Remove from the list", Box::new(Disconnect));
@@ -873,6 +875,9 @@ impl Explorer {
             menu = menu.separator().menu("Copy name", Box::new(CopyName));
         } else {
             menu = menu.menu("New query", Box::new(QueryHere)).menu("Script many objects...", Box::new(GenerateScripts)).separator();
+            if let Some(Node::Database(_)) = &self.selected {
+                menu = menu.menu("Back up...", Box::new(BackUp)).menu("Restore...", Box::new(RestoreBackup)).separator();
+            }
         }
         menu.menu("Refresh", Box::new(RefreshExplorer))
     }
@@ -1024,6 +1029,41 @@ impl Explorer {
             window,
             cx,
         );
+    }
+
+    /// What the dialogs for backups need to know about a server.
+    fn backup_place(&self, id: u32, cx: &mut Context<Self>) -> Option<backup::Place> {
+        let k = self.known(id)?;
+        let (to_tab, done) = (cx.entity().downgrade(), cx.entity().downgrade());
+        Some(backup::Place {
+            engine: self.engine.clone(),
+            server: k.server.clone(),
+            production: k.login.profile.production,
+            to_tab: Rc::new(move |text, cx| {
+                let _ = to_tab.update(cx, |e, cx| e.open_text(&(id, "master".into()), text, false, cx));
+            }),
+            done: Rc::new(move |cx| {
+                let _ = done.update(cx, |e, cx| e.read_databases(id, cx));
+            }),
+        })
+    }
+
+    pub fn back_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, _)) = self.target() else { return nothing(window, cx) };
+        if let Some(place) = self.backup_place(p.0, cx) {
+            backup::back_up(place, p.1.to_string(), window, cx);
+        }
+    }
+
+    pub fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = match &self.selected {
+            Some(Node::Server(id) | Node::SystemDatabases(id)) => Some(*id),
+            _ => self.target().map(|t| t.0.0),
+        };
+        match id.and_then(|id| self.backup_place(id, cx)) {
+            Some(place) => backup::restore(place, window, cx),
+            None => nothing(window, cx),
+        }
     }
 
     #[cfg(test)]

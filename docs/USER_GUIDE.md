@@ -55,6 +55,16 @@ Choose a session to see its SQL. The statement that runs now is marked, and "Sen
 
 The list is read every 5 seconds while you can see it, and waits while several cells are selected, so that you can copy them. Seeing the sessions of others needs the permission VIEW SERVER STATE, and ending them ALTER ANY CONNECTION.
 
+## Back up and restore
+
+Right-click a database in the tree and choose **Back up...** or **Restore...**. Both show what they would do, and **Open as a query** gives you the SQL instead.
+
+The path of the file is a path on the server, because the server reads and writes it. A backup is added to a file that exists; nothing in it is lost. **Copy only** is for a backup in between, when somebody else makes regular ones.
+
+To restore, enter the file and press Enter. If the backup you choose needs earlier ones from the same file, they are restored first. The database gets a name that is free. To replace one that exists, enter its name and tick the box; you are asked once more.
+
+You can close the dialog while it works. Only **Stop** ends it. A database whose restore was stopped cannot be used: restore it again, or drop it.
+
 ## Settings
 
 File > Settings file opens a text file with every setting. Changes work as soon as you save. Set `"theme"` to `"dark"`, `"light"` or `"contrast"`. Any command can have another shortcut under `"keys"`.

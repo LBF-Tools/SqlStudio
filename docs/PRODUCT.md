@@ -64,7 +64,7 @@ No usage survey of SSMS features was found. This tiering is a judgement based on
 ### After 1.0, in rough order
 
 1. Activity view: sessions, blocking, kill. **Built** on 2026-12-27, while 1.0 waits for decisions
-2. Backup and restore dialogs
+2. Backup and restore dialogs. **Built** on 2026-12-27
 3. Table designer
 4. Live query statistics, plan comparison, Query Store top queries
 5. Flat-file import

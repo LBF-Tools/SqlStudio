@@ -4,6 +4,7 @@
 mod activity;
 mod ask;
 mod assist;
+mod backup;
 mod bench;
 mod commands;
 mod connect;

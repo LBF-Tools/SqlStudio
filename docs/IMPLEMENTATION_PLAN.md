@@ -383,6 +383,21 @@ Not checked yet:
 - [ ] A login without the permissions in the window itself. Its queries were tried with `EXECUTE AS LOGIN`, because LocalDB has no SQL logins
 - [ ] A server with hundreds of sessions
 
+### After 1.0: backup and restore
+
+- [x] Full, differential and log backups, with progress; copy only, compression where the edition has it, and reading it again
+- [x] What is in a file, and which earlier backups one needs. A missing one is named before anything begins
+- [x] A restore makes a new database. Replacing one needs a tick and a yes
+- [x] A failed replacement leaves the old database as it was, open for everybody
+- [x] Closing the dialog stops nothing. Closing the app asks
+
+Not checked yet:
+
+- [ ] A server on another computer, and one whose account may not write to the folder
+- [ ] Compression, because LocalDB does not have it
+- [ ] Backups in several files, on tape, in Azure or encrypted. They need a script
+- [ ] A database that takes minutes
+
 ---
 
 ## 5. Risks
@@ -413,6 +428,9 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-27 | `RESTORE` writes over a database of the same name without a question if its log is not kept. Our script refuses that unless replacing was asked for |
+| 2026-12-27 | A backup says `NOINIT`, the server's default, in so many words. The other choice would lose what is in the file |
+| 2026-12-27 | A dialog of the UI library closes with Enter unless `on_ok` says no. Those with fields say no |
 | 2026-12-27 | The activity uses the results grid, so sorting, filters, search and copying come with it. The grid can take newer rows and keeps the chosen session |
 | 2026-12-27 | `meta` looks for functions among the catalog views too, for `sys.dm_exec_input_buffer` |
 | 2026-12-27 | An estimate is compared with what really ran. Threads that share a scan below an exchange count as one, rows sent to every thread count once, and what a bitmap takes away is no wrong estimate |

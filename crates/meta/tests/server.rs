@@ -1,5 +1,7 @@
 //! Runs against a real server: `TEST_SQL_SERVER`, or the project's LocalDB.
-use meta::{Activity, Catalog, Generate, How, Kind, Object, Progress, Server, Session, SessionText};
+use meta::{
+    Activity, Backup, BackupKind, Catalog, Generate, How, Kind, Object, Progress, Restore, Server, Session, SessionText, Work, chain,
+};
 use results::ResultSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -589,4 +591,89 @@ async fn whoever_holds_up_others_is_seen_and_can_be_ended() {
     assert!(e.contains("not there any more"), "{e}");
     b.close().await;
     db.drop().await;
+}
+
+#[tokio::test]
+async fn a_backup_becomes_the_same_database_again() {
+    let mut db = Db::new().await;
+    let folder = std::env::temp_dir().join(format!("{} it's", db.name));
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("all.bak").to_string_lossy().to_string();
+    let s = Server::new(options("master"), None);
+    let facts = s.backup_facts(&db.name).await.unwrap();
+    assert!(!facts.keeps_log && facts.may_backup && facts.last_full.is_none(), "{facts:?}");
+    db.run("ALTER DATABASE CURRENT SET RECOVERY FULL").await;
+    db.run("CREATE TABLE dbo.T (Id int PRIMARY KEY); INSERT dbo.T VALUES (1)").await;
+    assert!(s.backup_facts(&db.name).await.unwrap().keeps_log);
+    let original = db.name.clone();
+    let backup = |kind| Backup { database: original.clone(), kind, file: file.clone(), verify: true, ..Default::default() };
+    // A log cannot come first. The server says so, and that is passed on.
+    let e = s.back_up(&backup(BackupKind::Log), &Work::default()).await.unwrap_err().to_string();
+    assert!(e.contains("no current database backup"), "{e}");
+    let work = Work::default();
+    s.back_up(&backup(BackupKind::Full), &work).await.unwrap();
+    assert_eq!(work.percent.load(Ordering::Relaxed), 100);
+    assert!(s.backup_facts(&db.name).await.unwrap().last_full.is_some());
+    db.run("INSERT dbo.T VALUES (2)").await;
+    s.back_up(&backup(BackupKind::Differential), &Work::default()).await.unwrap();
+    db.run("INSERT dbo.T VALUES (3)").await;
+    s.back_up(&backup(BackupKind::Log), &Work::default()).await.unwrap();
+    db.run("INSERT dbo.T VALUES (4)").await;
+
+    // All are in one file, because none replaced another.
+    let sets = s.backups_in(&file).await.unwrap();
+    let kinds: Vec<_> = sets.iter().map(|x| (x.position, x.kind.unwrap())).collect();
+    assert_eq!(kinds, [(1, BackupKind::Full), (2, BackupKind::Differential), (3, BackupKind::Log)]);
+    assert!(sets.iter().all(|x| x.database == db.name && x.bytes > 0 && x.finished.starts_with("20") && x.version >= 11), "{sets:?}");
+    assert_eq!(chain(&sets, 3), Ok(vec![1, 2, 3]));
+    let files = s.files_in(&file, 1).await.unwrap();
+    assert_eq!(files.iter().map(|f| f.is_log).collect::<Vec<_>>(), [false, true]);
+
+    // A name that needs every kind of care.
+    let copy = format!("{} it's ]é", db.name);
+    let places = s.places_for(&copy, &files).await.unwrap();
+    let whole = Restore {
+        file: file.clone(),
+        sets: vec![(1, false), (2, false), (3, true)],
+        database: copy.clone(),
+        files: places.clone(),
+        ..Default::default()
+    };
+    let work = Work::default();
+    s.restore(&whole, &work).await.unwrap();
+    let ids = async |db: &mut Db| -> Vec<String> {
+        let rows = db.rows(&format!("SELECT Id FROM {}.dbo.T ORDER BY Id", meta::quote(&copy))).await;
+        rows.into_iter().map(|mut r| r.remove(0).1.unwrap()).collect()
+    };
+    assert_eq!(ids(&mut db).await, ["1", "2", "3"]);
+
+    // The same once more: there is one now, so nothing happens.
+    db.run(&format!("INSERT {}.dbo.T VALUES (99)", meta::quote(&copy))).await;
+    let e = s.restore(&whole, &Work::default()).await.unwrap_err().to_string();
+    assert!(e.contains("with this name already"), "{e}");
+    assert_eq!(ids(&mut db).await, ["1", "2", "3", "99"]);
+
+    // Replacing fails before it begins: the old one stays, open for everybody.
+    let state = format!("SELECT user_access_desc + ' ' + state_desc FROM sys.databases WHERE name = {}", meta::text_literal(&copy));
+    let wrong = Restore { sets: vec![(7, false)], replace: true, ..whole.clone() };
+    s.restore(&wrong, &Work::default()).await.unwrap_err();
+    assert_eq!(ids(&mut db).await, ["1", "2", "3", "99"]);
+    assert_eq!(db.rows(&state).await[0][0].1.as_deref(), Some("MULTI_USER ONLINE"));
+    // And now for real, although somebody is in it.
+    let mut other = Connection::connect(&options(&copy), &Cancel::default(), |_| {}).await.unwrap();
+    s.restore(&Restore { sets: vec![(1, false)], replace: true, ..whole.clone() }, &Work::default()).await.unwrap();
+    assert_eq!(ids(&mut db).await, ["1"]);
+    assert_eq!(db.rows(&state).await[0][0].1.as_deref(), Some("MULTI_USER ONLINE"));
+    assert!(other.run_quietly("SELECT 1", &Cancel::default()).await.is_err(), "whoever was in it is out");
+
+    let stopped = Work::default();
+    stopped.cancel.cancel();
+    assert!(matches!(s.back_up(&backup(BackupKind::Full), &stopped).await, Err(tds::Error::Cancelled)));
+    assert_eq!(s.backups_in(&file).await.unwrap().len(), 3);
+    let e = s.backups_in(&folder.join("none.bak").to_string_lossy()).await.unwrap_err().to_string();
+    assert!(e.contains("Cannot open backup device"), "{e}");
+
+    db.run(&format!("DROP DATABASE {}", meta::quote(&copy))).await;
+    db.drop().await;
+    std::fs::remove_dir_all(&folder).unwrap();
 }

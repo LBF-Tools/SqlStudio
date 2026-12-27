@@ -85,6 +85,8 @@ actions!(
         ScriptDelete,
         ScriptExecute,
         GenerateScripts,
+        BackUp,
+        RestoreBackup,
         QueryHere,
         CopyName,
         RefreshExplorer,
@@ -249,6 +251,8 @@ pub const COMMANDS: &[Command] = commands! {
         "script-delete" "Script as DELETE" ScriptDelete [];
         "script-execute" "Script as EXEC" ScriptExecute [];
         "generate-scripts" "Script many objects..." GenerateScripts [];
+        "back-up" "Back up a database..." BackUp [] separate;
+        "restore" "Restore a database..." RestoreBackup [];
         "copy-name" "Copy name" CopyName ["ctrl-c"] separate;
         "refresh" "Refresh" RefreshExplorer ["f5"];
         "disconnect" "Remove server from the list" Disconnect [];

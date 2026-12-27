@@ -544,7 +544,8 @@ impl Workspace {
         let count = |f: &dyn Fn(&QueryTab) -> bool| self.tabs.iter().filter(|t| f(t.read(cx))).count();
         let (open, running) = (count(&|t| t.in_transaction), count(&|t| t.status == Status::Running));
         let changed = count(&|t| t.rows().is_some_and(|r| r.read(cx).pending(cx) > 0));
-        if self.closing || open + running + changed == 0 {
+        let backup = crate::backup::is_running();
+        if self.closing || open + running + changed == 0 && !backup {
             return true;
         }
         let mut losses = vec![];
@@ -557,6 +558,9 @@ impl Workspace {
         }
         if changed > 0 {
             losses.push(format!("{} changed rows that were not applied. They will be lost.", tabs(changed)));
+        }
+        if backup {
+            losses.push("A backup or restore is running and will be broken off. A database that is being restored stays unusable.".into());
         }
         let me = cx.entity().downgrade();
         ask(format!("Close {}?", crate::APP_NAME), losses, "Close", window, cx, move |window, cx| {
@@ -1183,6 +1187,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ScriptExecute, window, cx| w.script(What::Execute, window, cx)))
             .on_action(cx.listener(|w, _: &EditRows, window, cx| w.explorer.update(cx, |e, cx| e.edit_rows(window, cx))))
             .on_action(cx.listener(|w, _: &GenerateScripts, window, cx| w.explorer.update(cx, |e, cx| e.generate(window, cx))))
+            .on_action(cx.listener(|w, _: &BackUp, window, cx| w.explorer.update(cx, |e, cx| e.back_up(window, cx))))
+            .on_action(cx.listener(|w, _: &RestoreBackup, window, cx| w.explorer.update(cx, |e, cx| e.restore(window, cx))))
             .on_action(cx.listener(|w, _: &QueryHere, window, cx| w.explorer.update(cx, |e, cx| e.query_here(window, cx))))
             .on_action(cx.listener(|w, _: &CopyName, _, cx| w.explorer.update(cx, |e, cx| e.copy_name(cx))))
             .on_action(cx.listener(|w, _: &RefreshExplorer, _, cx| w.explorer.update(cx, |e, cx| e.refresh(cx))))
@@ -2915,6 +2921,81 @@ mod tests {
         assert_eq!(view.read_with(cx, |a, _| a.reads), 2, "only when somebody asks");
     }
 
+    #[gpui::test]
+    fn a_database_is_backed_up_and_restored(cx: &mut TestAppContext) {
+        use crate::backup::{is_running, testing};
+        let (name, w, cx) = shop(cx);
+        let folder = Folder::new();
+        let file = folder.0.join("shop.bak").display().to_string();
+        click(&w, &name, false, cx);
+        cx.dispatch_action(BackUp);
+        wait(&w, cx, |_, cx| !testing::proposed(cx).is_empty());
+        let proposed = cx.update(|_, cx| testing::proposed(cx));
+        assert!(proposed.contains(&format!("{name}_20")) && proposed.ends_with(".bak"), "{proposed}");
+        cx.update(|window, cx| testing::set_backup_file(&file, window, cx));
+        cx.run_until_parked();
+        let button = cx.debug_bounds("backup-go").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        assert!(cx.update(|_, _| is_running()));
+        // The window does not close over it without a question.
+        assert!(!w.update_in(cx, |w, window, cx| w.may_close(window, cx)));
+        press("enter", cx);
+        wait(&w, cx, |_, _| !is_running());
+        assert!(Path::new(&file).is_file());
+        assert!(!dialog(cx), "it is done, so the dialog is gone");
+
+        // Back again: under a name that is free, unless somebody wants another.
+        click(&w, &name, false, cx);
+        cx.dispatch_action(RestoreBackup);
+        assert!(dialog(cx));
+        type_text(&file, cx);
+        press("enter", cx);
+        wait(&w, cx, |_, cx| testing::restore_state(cx).2);
+        assert!(dialog(cx), "Enter reads the file and does not close the dialog");
+        assert_eq!(cx.update(|_, cx| testing::restore_state(cx)), (1, format!("{name}_restored"), true));
+        // The name of one that is there is not enough by itself.
+        cx.update(|window, cx| testing::set_name(&name, false, window, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| testing::restore_state(cx)).2);
+        cx.update(|window, cx| testing::set_name(&format!("{name}_copy"), false, window, cx));
+        wait(&w, cx, |_, cx| testing::restore_state(cx).2);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = cx.debug_bounds("restore-go").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        wait(&w, cx, |_, _| !is_running());
+        // It shows in the tree, and has the rows.
+        wait(&w, cx, |w, cx| w.explorer.read(cx).shown_rows().contains(&format!("  {name}_copy")));
+        run(&w, &format!("SELECT COUNT(*) FROM {name}_copy.dbo.Orders"), cx);
+        assert_eq!(answer(&w, cx), "2");
+
+        // Replacing asks once more, and only a yes does it.
+        run(&w, &format!("DELETE {name}_copy.dbo.Orders WHERE Id > 0"), cx);
+        for (keys, rows) in [("enter", "0"), ("tab enter", "2")] {
+            click(&w, &name, false, cx);
+            cx.dispatch_action(RestoreBackup);
+            assert!(dialog(cx));
+            type_text(&file, cx);
+            press("enter", cx);
+            wait(&w, cx, |_, cx| testing::restore_state(cx).2);
+            cx.update(|window, cx| testing::set_name(&format!("{name}_copy"), true, window, cx));
+            wait(&w, cx, |_, cx| testing::restore_state(cx).2);
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let button = cx.debug_bounds("restore-go").unwrap().center();
+            cx.simulate_click(button, Modifiers::none());
+            cx.run_until_parked();
+            assert!(!cx.update(|_, _| is_running()), "not before the answer");
+            press(keys, cx);
+            wait(&w, cx, |_, _| !is_running());
+            while dialog(cx) {
+                press("escape", cx);
+            }
+            run(&w, &format!("SELECT COUNT(*) FROM {name}_copy.dbo.Orders"), cx);
+            assert_eq!(answer(&w, cx), rows, "after {keys}");
+        }
+        run(&w, &format!("USE master; DROP DATABASE {name}_copy"), cx);
+        drop_shop(&name, &w, cx);
+    }
+
     /// Clicks on a session wherever sorting has put it.
     fn click_on_id(view: &Entity<crate::activity::ActivityView>, id: i32, cx: &mut VisualTestContext) {
         let row = view.read_with(cx, |a, cx| {
@@ -2986,6 +3067,9 @@ mod tests {
         let (name, w, cx) = shop(cx);
         click(&w, &name, true, cx);
         cx.dispatch_action(GenerateScripts);
+        assert!(dialog(cx));
+        // Switches the first box off and on again, and does not close the dialog.
+        press("enter enter", cx);
         assert!(dialog(cx));
         let button = cx.debug_bounds("to-tab").unwrap().center();
         cx.simulate_click(button, Modifiers::none());

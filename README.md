@@ -16,7 +16,7 @@ Measured on one computer with the same scripts and a local server. How, and what
 | 1,000,000 rows of 8 columns, F5 to the end | 4.4 s | 0.35 s |
 | Size on disk | 2,009 MB | 26 MB |
 
-SSMS does far more, and part of its size is what that needs. SqlStudio does not replace it for running a server: there is no Agent, no backup dialog, no designer and no user management. The full list is in [docs/PRODUCT.md](docs/PRODUCT.md).
+SSMS does far more, and part of its size is what that needs. SqlStudio does not replace it for running a server: there is no Agent, no designer, no user management and no plan for regular backups. The full list is in [docs/PRODUCT.md](docs/PRODUCT.md).
 
 ## What it does
 
@@ -28,6 +28,7 @@ SSMS does far more, and part of its size is what that needs. SqlStudio does not 
 - **Find and script objects**: a tree, instant search over every name, and scripts for one object or many, in the right order and with data if you want.
 - **Edit rows** in the grid. You see the exact SQL before anything is sent, it runs in one transaction, and a row that somebody else changed in the meantime stops it.
 - **See what a server is doing**: its sessions, who holds up whom, their SQL, and a way to end one.
+- **Back up and restore** a database. A backup never overwrites a file, and a restore makes a new database unless you say otherwise.
 - **Stay safe**: `UPDATE` or `DELETE` without `WHERE` asks first, production servers are shown in red, and nothing is sent a second time by itself after a lost connection.
 
 Nothing about you or your queries is sent anywhere. The app talks to the servers you connect to, and looks for a new version only when you ask it to.

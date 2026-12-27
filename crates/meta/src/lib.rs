@@ -4,6 +4,7 @@
 //! query tab. Older servers get queries without the columns they lack.
 
 mod activity;
+mod backup;
 mod builtin;
 mod catalog;
 mod check;
@@ -19,6 +20,7 @@ mod types;
 mod version;
 
 pub use activity::{Activity, Session, SessionText, Show, session_rows};
+pub use backup::{Backup, BackupFacts, BackupFile, BackupKind, BackupSet, Restore, Work, chain};
 pub use catalog::{Catalog, ColumnInfo, Hit, Kind, Object, Relation};
 pub use check::Mistake;
 pub use complete::{Suggestion, Suggestions, What, World, expand_star, suggest};

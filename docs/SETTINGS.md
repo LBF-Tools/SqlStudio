@@ -110,6 +110,8 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `script-delete` | Script as DELETE |  |
 | `script-execute` | Script as EXEC |  |
 | `generate-scripts` | Script many objects |  |
+| `back-up` | Back up a database |  |
+| `restore` | Restore a database |  |
 | `copy-name` | Copy name | `ctrl-c` |
 | `refresh` | Refresh | `f5` |
 | `disconnect` | Remove server from the list |  |

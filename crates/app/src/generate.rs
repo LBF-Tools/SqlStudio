@@ -79,7 +79,8 @@ pub fn open(
         f.count(cx);
         f
     });
-    window.open_dialog(cx, move |d, _, _| d.title(title.clone()).w(px(560.0)).child(form.clone()));
+    // Enter in the field would close it.
+    window.open_dialog(cx, move |d, _, _| d.title(title.clone()).w(px(560.0)).on_ok(|_, _, _| false).child(form.clone()));
 }
 
 impl Drop for Form {
