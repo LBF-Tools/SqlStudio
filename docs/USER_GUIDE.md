@@ -47,6 +47,14 @@ Choose **Edit rows...** on a table. Type into a cell, or press F2 to change what
 
 Nothing is sent until you press Ctrl+S, look at the SQL and choose Apply. If somebody else has changed one of the rows, nothing is written and you see the difference.
 
+## Design a table
+
+Right-click a table and choose **Design...**, or a database or its tables and choose **New table...**. Change names, types and defaults, tick what belongs to the key, and add or delete columns. Tab goes from field to field.
+
+Ctrl+S shows the SQL and what it means: columns that are deleted, how many rows would lose something in another type, what else uses an old name. Only from there you can apply it. All of it happens, or nothing. If somebody else has changed the table meanwhile, nothing does.
+
+The table is never copied behind your back. What would need that is refused: another order of columns, or numbering a column that is there already. Indexes, foreign keys, checks and triggers are kept, and you change them with a script.
+
 ## See what a server is doing
 
 **View > Activity of the server** (Ctrl+Alt+A), or a right click on a server in the tree, lists its sessions. Whoever holds up others is on top, followed by those who wait. **Waiting** shows only them, and **Busy** leaves out connections that do nothing.

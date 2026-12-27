@@ -1,6 +1,7 @@
 //! Runs against a real server: `TEST_SQL_SERVER`, or the project's LocalDB.
 use meta::{
-    Activity, Backup, BackupKind, Catalog, Generate, How, Kind, Object, Progress, Restore, Server, Session, SessionText, Work, chain,
+    Activity, Backup, BackupKind, Catalog, Design, Field, Generate, How, Kind, Object, Progress, Restore, Server, Session, SessionText,
+    Work, chain,
 };
 use results::ResultSet;
 use std::sync::Arc;
@@ -549,7 +550,8 @@ async fn whoever_holds_up_others_is_seen_and_can_be_ended() {
     assert!(y.wait.starts_with("LCK_M_") && y.elapsed_ms.is_some() && y.database == db.name, "{y:?}");
     assert!(y.statement.starts_with("UPDATE"), "{y:?}");
     // The one that asks is not in the list, and neither are the server's own.
-    assert!(seen.sessions.iter().all(|x| x.id > 50 && !x.user.is_empty()));
+    let odd: Vec<_> = seen.sessions.iter().filter(|x| x.id <= 50 || x.user.is_empty()).collect();
+    assert!(odd.is_empty(), "{odd:#?}");
 
     let text = s.session_text(&y).await.unwrap().unwrap();
     assert_eq!(text.text, sql);
@@ -587,6 +589,13 @@ async fn whoever_holds_up_others_is_seen_and_can_be_ended() {
     let n = b.run_quietly("SELECT n FROM dbo.T", &Cancel::default()).await.unwrap();
     let Some(Event::Results(set)) = n.into_iter().find(|e| matches!(e, Event::Results(_))) else { panic!("no rows") };
     assert!(matches!(set.full_text(0, 0).unwrap().as_deref(), Some("2" | "3")), "the first change was undone, the others made");
+    // It stays in the list of the server for a moment.
+    for _ in 0..100 {
+        if s.session_text(&x).await.unwrap().is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let e = s.end_session(&x).await.unwrap_err().to_string();
     assert!(e.contains("not there any more"), "{e}");
     b.close().await;
@@ -676,4 +685,144 @@ async fn a_backup_becomes_the_same_database_again() {
     db.run(&format!("DROP DATABASE {}", meta::quote(&copy))).await;
     db.drop().await;
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn a_table_is_changed_in_place_and_nothing_is_forgotten() {
+    let mut db = Db::new().await;
+    db.run(
+        "CREATE TABLE dbo.T (Id int IDENTITY(5, 5) NOT NULL CONSTRAINT PK_T PRIMARY KEY, Name nvarchar(20) COLLATE Latin1_General_BIN2 NOT NULL CONSTRAINT DF_Name DEFAULT N'x',
+             Secret varchar(20) MASKED WITH (FUNCTION = 'partial(1,\"x''y\",0)') NULL, Few int SPARSE NULL, Amount decimal(18, 4) NULL, Made datetime2(7) NOT NULL DEFAULT '2026-01-02T03:04:05',
+             Old int NULL DEFAULT 7, Twice AS (Id * 2) PERSISTED, Version rowversion);
+         CREATE INDEX IX_Name ON dbo.T (Name DESC) INCLUDE (Amount) WHERE Amount > 0 WITH (FILLFACTOR = 70);
+         CREATE INDEX IX_Off ON dbo.T (Amount); ALTER INDEX IX_Off ON dbo.T DISABLE;
+         EXEC sp_addextendedproperty N'd', N'by name', N'SCHEMA', N'dbo', N'TABLE', N'T', N'INDEX', N'IX_Name';
+         EXEC sp_addextendedproperty N'd', N'the key', N'SCHEMA', N'dbo', N'TABLE', N'T', N'CONSTRAINT', N'PK_T';
+         INSERT dbo.T (Name, Secret, Few, Amount) VALUES (N'سلام', 'secret', 1, 1.2345), (N'b', NULL, NULL, 2.5);
+         GO
+         CREATE VIEW dbo.V AS SELECT Id, Secret FROM dbo.T;",
+    )
+    .await;
+    let s = Server::new(options("master"), None);
+    let id: i32 = db.rows("SELECT OBJECT_ID('dbo.T') AS id").await[0][0].1.as_ref().unwrap().parse().unwrap();
+    let old = s.details(&db.name, id).await.unwrap();
+    let set = |d: &mut Design, name: &str, f: &dyn Fn(&mut Field)| f(d.fields.iter_mut().find(|x| x.name == name).unwrap());
+
+    // What would be lost is counted before anything happens.
+    let mut d = Design::of(&old);
+    set(&mut d, "Name", &|f| f.type_name = "varchar(20)".into());
+    set(&mut d, "Amount", &|f| f.type_name = "decimal(18, 1)".into());
+    let mut steps = d.changes(&old).unwrap();
+    s.check_design(&db.name, id, &old, &mut steps).await.unwrap();
+    let lost: Vec<&str> = steps.notes.iter().filter(|n| n.loses).map(|n| n.text.as_str()).collect();
+    assert_eq!(lost.len(), 2, "{lost:#?}");
+    assert!(
+        lost.iter().any(|t| t.starts_with("Name loses something in 1 row "))
+            && lost.iter().any(|t| t.starts_with("Amount loses something in 1 row "))
+    );
+    // What cannot work is said at once.
+    let refuse = async |change: &dyn Fn(&mut Design)| -> String {
+        let mut d = Design::of(&old);
+        change(&mut d);
+        let mut steps = d.changes(&old).unwrap();
+        s.check_design(&db.name, id, &old, &mut steps).await.unwrap_err()
+    };
+    let e = refuse(&|d| set(d, "Secret", &|f| f.nullable = false)).await;
+    assert!(e.contains("Secret is NULL in 1 row"), "{e}");
+    let e = refuse(&|d| d.fields.push(Field { name: "New".into(), type_name: "int".into(), ..Default::default() })).await;
+    assert!(e.contains("need a value in New"), "{e}");
+
+    // Much at once.
+    let mut d = Design::of(&old);
+    d.name = "T it's".into();
+    set(&mut d, "Id", &|f| f.type_name = "bigint".into());
+    set(&mut d, "Name", &|f| (f.type_name, f.name) = ("nvarchar(100)".into(), "Full name".into()));
+    set(&mut d, "Secret", &|f| f.type_name = "varchar(50)".into());
+    set(&mut d, "Few", &|f| f.type_name = "bigint".into());
+    set(&mut d, "Made", &|f| f.default = "SYSUTCDATETIME()".into());
+    d.fields.retain(|f| f.name != "Old");
+    d.fields.push(Field { name: "New".into(), type_name: "int".into(), default: "42".into(), ..Default::default() });
+    d.fields.push(Field { name: "Sum".into(), computed: "[New] + 1".into(), nullable: true, ..Default::default() });
+    let mut steps = d.changes(&old).unwrap();
+    // The filter of the index names a column that is renamed; the computed one is made of the key.
+    let e = s.apply_design(&db.name, Some((id, &old)), &steps).await.unwrap_err().to_string();
+    assert!(e.contains("Twice") || e.contains("dependent"), "{e}");
+    assert_eq!(s.details(&db.name, id).await.unwrap(), old, "all of it was undone");
+    // Without the computed column in the way it works.
+    d.fields.retain(|f| f.name != "Twice");
+    steps = d.changes(&old).unwrap();
+    s.check_design(&db.name, id, &old, &mut steps).await.unwrap();
+    assert!(steps.notes.iter().any(|n| n.loses && n.text.contains("column Old is deleted")), "{:#?}", steps.notes);
+    assert!(steps.notes.iter().any(|n| n.text.contains("dbo.V")), "{:#?}", steps.notes);
+    s.apply_design(&db.name, Some((id, &old)), &steps).await.unwrap_or_else(|e| panic!("{e}\n{}", steps.script));
+    let new = s.details(&db.name, id).await.unwrap();
+    let mut want = d.clone();
+    want.fields.iter_mut().for_each(|f| f.from = Some(f.name.clone()));
+    let mut got = Design::of(&new);
+    // The server writes expressions in its own way.
+    for f in got.fields.iter_mut().chain(&mut want.fields) {
+        (f.default, f.computed) =
+            (f.default.replace(['(', ')', '[', ']'], "").to_lowercase(), f.computed.replace(['(', ')', '[', ']', ' '], ""));
+    }
+    assert_eq!(got, want);
+    let facts = "SELECT CONCAT(c.name, ' ', c.collation_name COLLATE DATABASE_DEFAULT, ' ', c.is_sparse, ' ', c.is_identity, ' ', m.masking_function COLLATE DATABASE_DEFAULT, ' ', d.name) AS f FROM sys.columns c \
+        LEFT JOIN sys.masked_columns m ON m.object_id = c.object_id AND m.column_id = c.column_id AND m.is_masked = 1 \
+        LEFT JOIN sys.default_constraints d ON d.parent_object_id = c.object_id AND d.parent_column_id = c.column_id AND d.is_system_named = 0 \
+        WHERE c.object_id = OBJECT_ID(N'dbo.[T it''s]') AND c.name IN ('Id', 'Full name', 'Secret', 'Few')";
+    let mut facts: Vec<String> = db.rows(facts).await.into_iter().map(|mut r| r.remove(0).1.unwrap()).collect();
+    facts.sort();
+    assert!(facts[0].starts_with("Few  1 0"), "still sparse: {facts:?}");
+    assert_eq!(facts[1], "Full name Latin1_General_BIN2 0 0  DF_Name");
+    assert!(facts[2].starts_with("Id  0 1"), "{facts:?}");
+    assert!(facts[3].contains(r#"partial(1, "x''y", 0)"#), "what was hidden is still hidden: {facts:?}");
+    let indexes = "SELECT CONCAT(i.name, ' ', i.is_primary_key, ' ', i.is_disabled, ' ', i.fill_factor, ' ', i.filter_definition COLLATE DATABASE_DEFAULT, ' ', CONVERT(nvarchar(50), p.value) COLLATE DATABASE_DEFAULT) AS f FROM sys.indexes i \
+        LEFT JOIN sys.key_constraints k ON k.parent_object_id = i.object_id AND k.unique_index_id = i.index_id \
+        LEFT JOIN sys.extended_properties p ON p.class = 7 AND p.major_id = i.object_id AND p.minor_id = i.index_id OR p.class = 1 AND p.major_id = k.object_id \
+        WHERE i.object_id = OBJECT_ID(N'dbo.[T it''s]') ORDER BY i.name";
+    let indexes: Vec<String> = db.rows(indexes).await.into_iter().map(|mut r| r.remove(0).1.unwrap()).collect();
+    assert_eq!(indexes, ["IX_Name 0 0 70 ([Amount]>(0)) by name", "IX_Off 0 1 0  ", "PK_T 1 0 0  the key"]);
+    let rows = db.rows("SELECT CONCAT(Id, ' ', [Full name] COLLATE DATABASE_DEFAULT, ' ', Secret, ' ', Few, ' ', Amount, ' ', New, ' ', Sum) AS r FROM dbo.[T it's] ORDER BY Id").await;
+    assert_eq!(
+        rows.into_iter().map(|mut r| r.remove(0).1.unwrap()).collect::<Vec<_>>(),
+        ["5 سلام secret 1 1.2345 42 43", "10 b   2.5000 42 43"]
+    );
+
+    // Made for a table that is not like that any more.
+    let mut d = Design::of(&old);
+    set(&mut d, "Few", &|f| f.name = "Rare".into());
+    let e = s.apply_design(&db.name, Some((id, &old)), &d.changes(&old).unwrap()).await.unwrap_err().to_string();
+    assert!(e.contains("Somebody else has changed"), "{e}");
+
+    // The key: another order of columns, none, and one again.
+    let now = s.details(&db.name, id).await.unwrap();
+    let mut d = Design::of(&now);
+    set(&mut d, "New", &|f| f.key = true);
+    s.apply_design(&db.name, Some((id, &now)), &d.changes(&now).unwrap()).await.unwrap();
+    let now = s.details(&db.name, id).await.unwrap();
+    assert_eq!(now.indexes[0].keys, [("Id".to_string(), false), ("New".to_string(), false)]);
+    let mut d = Design::of(&now);
+    d.fields.iter_mut().for_each(|f| f.key = false);
+    s.apply_design(&db.name, Some((id, &now)), &d.changes(&now).unwrap()).await.unwrap();
+    let now = s.details(&db.name, id).await.unwrap();
+    assert!(now.indexes.iter().all(|i| !i.name.starts_with("PK")));
+    let mut d = Design::of(&now);
+    set(&mut d, "Id", &|f| f.key = true);
+    s.apply_design(&db.name, Some((id, &now)), &d.changes(&now).unwrap()).await.unwrap();
+    let off = "SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.[T it''s]') AND is_disabled = 1";
+    assert_eq!(db.rows(off).await[0][0].1.as_deref(), Some("IX_Off"), "a new key does not switch it on");
+
+    // A table that is new.
+    let new = Design {
+        schema: "dbo".into(),
+        name: "Fresh".into(),
+        fields: vec![
+            Field { name: "Id".into(), type_name: "int".into(), key: true, identity: true, ..Default::default() },
+            Field { name: "At".into(), type_name: "datetime2(3)".into(), default: "SYSUTCDATETIME()".into(), ..Default::default() },
+            Field { name: "Note".into(), type_name: "nvarchar(max)".into(), nullable: true, ..Default::default() },
+        ],
+    };
+    s.apply_design(&db.name, None, &new.create().unwrap()).await.unwrap();
+    db.run("INSERT dbo.Fresh (Note) VALUES (N'a')").await;
+    assert_eq!(db.rows("SELECT CONCAT(Id, Note) AS a FROM dbo.Fresh WHERE At > '20200101'").await[0][0].1.as_deref(), Some("1a"));
+    db.drop().await;
 }

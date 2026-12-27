@@ -232,6 +232,14 @@ impl Details {
         format!("{sql}{}{};", with(&index_options(i)), index_on(i, &self.table.space))
     }
 
+    /// An index or key of a table that is there already.
+    pub(crate) fn create_again(&self, i: &Index) -> String {
+        if i.kind == IndexKind::Index {
+            return self.create_index(i);
+        }
+        format!("ALTER TABLE {} ADD {}{}{};", self.quoted(), named(&i.name, i.unnamed), key(i), index_on(i, &self.table.space))
+    }
+
     /// Indexes that are not keys, also those of a view.
     pub(crate) fn indexes_to(&self, out: &mut Script) {
         for i in self.indexes.iter().filter(|i| i.kind == IndexKind::Index) {

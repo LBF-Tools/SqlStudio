@@ -337,6 +337,19 @@ impl Workspace {
                 self.activate(self.tabs.len() - 1, window, cx);
                 return;
             }
+            ExplorerEvent::Design { login, server, database, object } => {
+                let tab = self.make_tab(String::new(), window, cx);
+                let mut login = Login::clone(login);
+                login.profile.database.clone_from(database);
+                tab.update(cx, |t, cx| {
+                    t.title = object.as_ref().map_or("New table".into(), |o| format!("{} (design)", o.title())).into();
+                    t.set_login(login);
+                    t.design_table(server.clone(), database.clone(), object.as_ref().map(|o| o.id), window, cx);
+                });
+                self.tabs.push(tab);
+                self.activate(self.tabs.len() - 1, window, cx);
+                return;
+            }
             ExplorerEvent::Names => {
                 self.tabs.iter().for_each(|t| self.tell(t, cx));
                 return;
@@ -485,11 +498,8 @@ impl Workspace {
         if t.status == Status::Running {
             losses.push("Its query is still running and will be cancelled.");
         }
-        let pending = t.rows().map_or(0, |r| r.read(cx).pending(cx));
-        if pending > 0 {
-            losses.push("It has changed rows that were not applied. They will be lost.");
-        }
-        if t.rows().is_some_and(|r| r.read(cx).is_applying()) {
+        losses.extend(t.not_applied(cx));
+        if t.is_applying(cx) {
             notice("Wait until the changes are applied.".into(), false, window, cx);
             return;
         }
@@ -543,7 +553,7 @@ impl Workspace {
         self.keep_now(cx);
         let count = |f: &dyn Fn(&QueryTab) -> bool| self.tabs.iter().filter(|t| f(t.read(cx))).count();
         let (open, running) = (count(&|t| t.in_transaction), count(&|t| t.status == Status::Running));
-        let changed = count(&|t| t.rows().is_some_and(|r| r.read(cx).pending(cx) > 0));
+        let changed = count(&|t| t.not_applied(cx).is_some());
         let backup = crate::backup::is_running();
         if self.closing || open + running + changed == 0 && !backup {
             return true;
@@ -557,7 +567,7 @@ impl Workspace {
             losses.push(format!("{} a running query, which will be cancelled.", tabs(running)));
         }
         if changed > 0 {
-            losses.push(format!("{} changed rows that were not applied. They will be lost.", tabs(changed)));
+            losses.push(format!("{} changes that were not applied. They will be lost.", tabs(changed)));
         }
         if backup {
             losses.push("A backup or restore is running and will be broken off. A database that is being restored stays unusable.".into());
@@ -657,6 +667,10 @@ impl Workspace {
         // For rows, saving is applying the changes. The SQL is shown first.
         if let Some(r) = tab.read(cx).rows().cloned() {
             r.update(cx, |r, cx| r.preview(window, cx));
+            return;
+        }
+        if let Some(d) = tab.read(cx).design().cloned() {
+            d.update(cx, |d, cx| d.preview(window, cx));
             return;
         }
         if !tab.read(cx).has_text() {
@@ -912,7 +926,7 @@ impl Workspace {
         let status = tab.map(|t| t.status);
         let busy = status == Some(Status::Running) || tab.is_some_and(|t| t.exporting().is_some());
         let database = tab
-            .filter(|t| t.login.is_some() && t.activity().is_none())
+            .filter(|t| t.login.is_some() && t.has_text())
             .map(|t| if t.database.is_empty() { "Default database".into() } else { t.database.clone() });
         let act = |id: &'static str, tip: &'static str| Button::new(id).label(id).tooltip(tip).small().ghost();
         div()
@@ -933,7 +947,7 @@ impl Workspace {
                     .tooltip("Run the selection, or everything (F5)")
                     .small()
                     .primary()
-                    .disabled(!matches!(status, Some(Status::Ready | Status::Offline)))
+                    .disabled(!matches!(status, Some(Status::Ready | Status::Offline)) || tab.is_some_and(|t| t.design().is_some()))
                     .on_click(cx.listener(|w, _, window, cx| {
                         if let Some(t) = w.current().cloned() {
                             t.update(cx, |t, cx| t.execute(window, cx));
@@ -1008,6 +1022,7 @@ impl Workspace {
         let t = tab.read(cx);
         let exporting = t.exporting().or_else(|| t.rows().map(|r| r.read(cx).status(cx)));
         let exporting = exporting.or_else(|| t.activity().map(|a| a.read(cx).status(cx)));
+        let exporting = exporting.or_else(|| t.design().map(|d| d.read(cx).status(cx)));
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -1040,7 +1055,7 @@ impl Workspace {
 
 /// Why a tab without SQL cannot have another connection or database.
 fn belongs(t: &QueryTab) -> &'static str {
-    if t.rows().is_some() {
+    if t.activity().is_none() {
         "This tab belongs to one table. Open another one from the tree."
     } else {
         "This tab is about the whole server. Open another one from the tree."
@@ -1187,6 +1202,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ScriptExecute, window, cx| w.script(What::Execute, window, cx)))
             .on_action(cx.listener(|w, _: &EditRows, window, cx| w.explorer.update(cx, |e, cx| e.edit_rows(window, cx))))
             .on_action(cx.listener(|w, _: &GenerateScripts, window, cx| w.explorer.update(cx, |e, cx| e.generate(window, cx))))
+            .on_action(cx.listener(|w, _: &DesignTable, window, cx| w.explorer.update(cx, |e, cx| e.design(false, window, cx))))
+            .on_action(cx.listener(|w, _: &NewTable, window, cx| w.explorer.update(cx, |e, cx| e.design(true, window, cx))))
             .on_action(cx.listener(|w, _: &BackUp, window, cx| w.explorer.update(cx, |e, cx| e.back_up(window, cx))))
             .on_action(cx.listener(|w, _: &RestoreBackup, window, cx| w.explorer.update(cx, |e, cx| e.restore(window, cx))))
             .on_action(cx.listener(|w, _: &QueryHere, window, cx| w.explorer.update(cx, |e, cx| e.query_here(window, cx))))
@@ -2548,6 +2565,10 @@ mod tests {
         press_button("apply", cx);
         wait(&w, cx, |w, cx| w.tabs[1].read(cx).rows().unwrap().read(cx).pending(cx) == 0);
         rows_ready(&w, cx);
+        // The keyboard is still there after the dialog.
+        press("ctrl-tab", cx);
+        assert_eq!(w.read_with(cx, |w, _| w.active), 0);
+        press("ctrl-tab", cx);
         assert_eq!(stored(&w, ALL_GOODS, cx), "1 Fig 1.50; 2 Pears 2.25; 4 Kiwi -");
         assert_eq!(row_status(&w, cx), "No changes");
         w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
@@ -2919,6 +2940,106 @@ mod tests {
         assert_eq!(view.read_with(cx, |a, cx| (a.reads, a.status(cx))), (1, "The sessions could not be read".into()));
         cx.simulate_keystrokes("f5");
         assert_eq!(view.read_with(cx, |a, _| a.reads), 2, "only when somebody asks");
+    }
+
+    fn design(w: &Entity<Workspace>, cx: &VisualTestContext) -> Entity<crate::designer::Designer> {
+        tab(w, cx).read_with(cx, |t, _| t.design().cloned().expect("not a design"))
+    }
+    /// Waits until the designer has nothing to do.
+    fn designed(w: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        wait(w, cx, |w, cx| w.tabs[w.active].read(cx).design().is_some_and(|d| d.read(cx).is_ready()));
+    }
+    fn click_apply(w: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        press("ctrl-s", cx);
+        designed(w, cx);
+        assert!(dialog(cx), "the SQL is shown first");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = cx.debug_bounds("design-apply").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        designed(w, cx);
+    }
+
+    #[gpui::test]
+    fn a_table_is_designed(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        click(&w, &name, true, cx);
+        click(&w, "Tables", true, cx);
+        click(&w, "dbo.Orders", false, cx);
+        cx.dispatch_action(DesignTable);
+        designed(&w, cx);
+        let d = design(&w, cx);
+        let columns = |cx: &VisualTestContext| d.read_with(cx, |d, cx| d.columns(cx));
+        assert_eq!(columns(cx), ["Id int", "Customer nvarchar(50)"]);
+        assert!(!d.read_with(cx, |d, cx| d.has_changes(cx)), "only looking changes nothing");
+        // Tab goes from field to field. In a query it would look for a snippet.
+        press("tab", cx);
+        type_text("x", cx);
+        let typed = columns(cx);
+        assert!(typed[0].starts_with("Id ") && typed[0].contains('x'), "{typed:?}");
+        cx.dispatch_action(DiscardChanges);
+        wait_for_dialog(cx);
+        press("tab enter", cx);
+        designed(&w, cx);
+        assert_eq!(columns(cx), ["Id int", "Customer nvarchar(50)"]);
+
+        d.update_in(cx, |d, window, cx| {
+            d.write(Some("Customer"), "Buyer", "nvarchar(80)", window, cx);
+            d.write(None, "Note", "varchar(10)", window, cx);
+        });
+        let there = |w: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            let now = w.read_with(cx, |w, _| w.active);
+            w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+            run(
+                w,
+                "SELECT STRING_AGG(name, ',') WITHIN GROUP (ORDER BY column_id) FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Orders')",
+                cx,
+            );
+            let answer = answer(w, cx);
+            w.update_in(cx, |w, window, cx| w.activate(now, window, cx));
+            answer
+        };
+        // Looking at the SQL and going away changes nothing.
+        press("ctrl-s", cx);
+        designed(&w, cx);
+        wait_for_dialog(cx);
+        press("escape", cx);
+        assert_eq!(there(&w, cx), "Id,Customer");
+        click_apply(&w, cx);
+        assert_eq!(there(&w, cx), "Id,Buyer,Note");
+        assert_eq!(columns(cx), ["Id int", "Buyer nvarchar(80)", "Note varchar(10)"]);
+        assert!(!d.read_with(cx, |d, cx| d.has_changes(cx)));
+
+        // Names of two letters do not fit any more. The server refuses, and all stays.
+        d.update_in(cx, |d, window, cx| d.write(Some("Buyer"), "Buyer", "nvarchar(2)", window, cx));
+        click_apply(&w, cx);
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        run(&w, "SELECT STRING_AGG(Buyer, ',') FROM dbo.Orders", cx);
+        assert_eq!(answer(&w, cx), "One,Two");
+        w.update_in(cx, |w, window, cx| w.activate(1, window, cx));
+        // What was not applied is not thrown away without a question.
+        press("ctrl-w", cx);
+        wait_for_dialog(cx);
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 2);
+        press("tab enter", cx);
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 1);
+
+        // A new table shows in the tree, and the tab goes on with it.
+        click(&w, "Tables", false, cx);
+        cx.dispatch_action(NewTable);
+        designed(&w, cx);
+        let d = design(&w, cx);
+        assert_eq!(d.read_with(cx, |d, cx| d.columns(cx)), ["Id int"]);
+        d.update_in(cx, |d, window, cx| {
+            d.set_name("Fresh", window, cx);
+            d.write(None, "At", "date", window, cx);
+        });
+        click_apply(&w, cx);
+        wait(&w, cx, |w, cx| w.explorer.read(cx).shown_rows().iter().any(|r| r.trim() == "dbo.Fresh"));
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.title.to_string()), "dbo.Fresh (design)");
+        assert!(!d.read_with(cx, |d, cx| d.has_changes(cx)));
+        press("ctrl-w", cx);
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 1, "nothing to ask");
+        drop_shop(&name, &w, cx);
     }
 
     #[gpui::test]

@@ -324,7 +324,7 @@ const TEXT_FROM: &str = "OUTER APPLY (SELECT TOP 1 c.most_recent_sql_handle FROM
     OUTER APPLY sys.dm_exec_sql_text(ISNULL(r.sql_handle, c.most_recent_sql_handle)) t";
 
 /// Every session of a user but this one, with the request that matters most if
-/// it has several.
+/// it has several. One that is still signing in has no name yet.
 const SESSIONS: &str = "\
 SELECT s.session_id, CONVERT(char(23), s.login_time, 121) AS since, ISNULL(r.status, s.status) AS status, s.login_name, s.host_name, s.program_name, \
     DB_NAME(ISNULL(r.database_id, s.database_id)) AS database_name, s.open_transaction_count AS open_transactions, \
@@ -335,7 +335,7 @@ FROM sys.dm_exec_sessions s
 OUTER APPLY (SELECT TOP 1 * FROM sys.dm_exec_requests q WHERE q.session_id = s.session_id \
     ORDER BY CASE WHEN q.blocking_session_id <> 0 THEN 0 ELSE 1 END, q.start_time) r
 $from
-WHERE s.is_user_process = 1 AND s.session_id <> @@SPID;";
+WHERE s.is_user_process = 1 AND s.session_id <> @@SPID AND s.login_name <> '';";
 
 /// Millions of characters would only make the window slow.
 const ONE: &str = "\

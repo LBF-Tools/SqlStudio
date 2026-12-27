@@ -10,6 +10,7 @@ mod commands;
 mod connect;
 mod contrast;
 mod crash;
+mod designer;
 mod edit;
 mod explorer;
 mod generate;

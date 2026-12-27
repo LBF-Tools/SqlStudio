@@ -33,6 +33,8 @@ pub enum ExplorerEvent {
     Open { login: Box<Login>, database: String, text: String, run: bool },
     /// Edit the rows of a table.
     Edit { login: Box<Login>, server: Arc<Server>, database: String, object: Object },
+    /// Change a table, or make a new one.
+    Design { login: Box<Login>, server: Arc<Server>, database: String, object: Option<Object> },
     /// More is known about a server than before.
     Names,
 }
@@ -854,7 +856,7 @@ impl Explorer {
             if rows {
                 menu = menu.menu("Select top 1000 rows", Box::new(SelectTop));
                 if o.kind == Kind::Table {
-                    menu = menu.menu("Edit rows...", Box::new(EditRows));
+                    menu = menu.menu("Edit rows...", Box::new(EditRows)).menu("Design...", Box::new(DesignTable));
                 }
                 menu = menu.separator();
             }
@@ -875,6 +877,9 @@ impl Explorer {
             menu = menu.separator().menu("Copy name", Box::new(CopyName));
         } else {
             menu = menu.menu("New query", Box::new(QueryHere)).menu("Script many objects...", Box::new(GenerateScripts)).separator();
+            if let Some(Node::Database(_) | Node::Folder(_, Folder::Tables)) = &self.selected {
+                menu = menu.menu("New table...", Box::new(NewTable));
+            }
             if let Some(Node::Database(_)) = &self.selected {
                 menu = menu.menu("Back up...", Box::new(BackUp)).menu("Restore...", Box::new(RestoreBackup)).separator();
             }
@@ -1004,6 +1009,24 @@ impl Explorer {
         }
         if let Some(k) = self.known(p.0) {
             cx.emit(ExplorerEvent::Edit { login: Box::new(k.login.clone()), server: k.server.clone(), database: p.1.to_string(), object });
+        }
+    }
+
+    /// Opens the designer for the chosen table, or for a new one.
+    pub fn design(&mut self, new: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, object)) = self.target() else { return nothing(window, cx) };
+        let object = if new { None } else { object };
+        if !new && object.as_ref().is_none_or(|o| o.kind != Kind::Table) {
+            notice("Choose a table first. Other objects are changed with a script.".into(), false, window, cx);
+            return;
+        }
+        if let Some(k) = self.known(p.0) {
+            cx.emit(ExplorerEvent::Design {
+                login: Box::new(k.login.clone()),
+                server: k.server.clone(),
+                database: p.1.to_string(),
+                object,
+            });
         }
     }
 

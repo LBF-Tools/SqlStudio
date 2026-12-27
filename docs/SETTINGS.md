@@ -100,6 +100,8 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `find-object` | Find an object | `ctrl-shift-o` |
 | `select-top` | Select top 1000 rows |  |
 | `edit-rows` | Edit rows |  |
+| `design-table` | Design the table |  |
+| `new-table` | New table |  |
 | `query-here` | New query in this database |  |
 | `script-create` | Script as CREATE |  |
 | `script-alter` | Script as ALTER |  |

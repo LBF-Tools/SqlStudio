@@ -73,6 +73,8 @@ actions!(
         ApplyChanges,
         DiscardChanges,
         EditRows,
+        DesignTable,
+        NewTable,
         ToggleExplorer,
         FindObject,
         SelectTop,
@@ -241,6 +243,8 @@ pub const COMMANDS: &[Command] = commands! {
     "Objects" Explorer {
         "select-top" "Select top 1000 rows" SelectTop [] separate;
         "edit-rows" "Edit rows..." EditRows [];
+        "design-table" "Design the table..." DesignTable [];
+        "new-table" "New table..." NewTable [];
         "query-here" "New query in this database" QueryHere [];
         "script-create" "Script as CREATE" ScriptCreate [] separate;
         "script-alter" "Script as ALTER" ScriptAlter [];

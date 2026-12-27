@@ -288,13 +288,13 @@ impl Server {
     }
 
     pub async fn back_up(&self, b: &Backup, work: &Work) -> Result<(), Error> {
-        self.run_batches(&b.script(), work).await
+        self.run_batches("master", &b.script(), work).await
     }
 
     /// If it is stopped or fails in the middle, the database stays unfinished,
     /// and the server says so in its list.
     pub async fn restore(&self, r: &Restore, work: &Work) -> Result<(), Error> {
-        let done = self.run_batches(&r.script(), work).await;
+        let done = self.run_batches("master", &r.script(), work).await;
         if done.is_err()
             && let Some(undo) = r.undo()
             && let Ok(mut lease) = self.lease("master").await
@@ -306,9 +306,9 @@ impl Server {
 
     /// Runs one batch after the other on a connection of its own, up to the
     /// first error.
-    async fn run_batches(&self, script: &str, work: &Work) -> Result<(), Error> {
+    pub(crate) async fn run_batches(&self, database: &str, script: &str, work: &Work) -> Result<(), Error> {
         let mut o = self.options().clone();
-        o.database = "master".into();
+        o.database = database.into();
         let (errors, percent) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicU32::new(0)));
         let (e, p) = (errors.clone(), percent.clone());
         let mut c = Connection::connect(&o, &work.cancel, move |event| {
@@ -385,10 +385,11 @@ FROM sys.databases d WHERE d.name = $database;";
 const FOLDER: &str = "DECLARE @p nvarchar(4000); EXEC master.dbo.xp_instance_regread N'HKEY_LOCAL_MACHINE', \
     N'Software\\Microsoft\\MSSQLServer\\MSSQLServer', N'BackupDirectory', @p OUTPUT; SELECT @p AS folder;";
 
-/// Not those of a database of the same name that is gone.
+/// Not those of a database of the same name that is gone. The time of a backup
+/// has no fractions of a second, that of the database has.
 const LAST: &str = "\
 SELECT CONVERT(char(16), MAX(b.backup_finish_date), 120) AS finished FROM msdb.dbo.backupset b JOIN sys.databases d ON d.name = b.database_name \
-WHERE d.name = $database AND b.type = 'D' AND b.is_copy_only = 0 AND b.backup_finish_date >= d.create_date;";
+WHERE d.name = $database AND b.type = 'D' AND b.is_copy_only = 0 AND b.backup_finish_date >= DATEADD(second, -1, d.create_date);";
 
 const FOLDERS: &str = "SELECT ISNULL(CONVERT(nvarchar(4000), SERVERPROPERTY('InstanceDefaultDataPath')), '') AS data, \
     ISNULL(CONVERT(nvarchar(4000), SERVERPROPERTY('InstanceDefaultLogPath')), '') AS log;";

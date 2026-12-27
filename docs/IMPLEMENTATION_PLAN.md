@@ -398,6 +398,21 @@ Not checked yet:
 - [ ] Backups in several files, on tape, in Azure or encrypted. They need a script
 - [ ] A database that takes minutes
 
+### After 1.0: table designer
+
+- [x] Columns of a table and its key: new, renamed, deleted, other types, NULL, defaults, formulas; and new tables
+- [x] Always in place, in one transaction, after the SQL was shown. What needs a copy of the table is refused
+- [x] What `ALTER COLUMN` forgets is written again: masks, sparse columns, collations
+- [x] Indexes that stand in the way are made again as they were, with their description, and switched off if they were
+- [x] Rows that would lose something in another type are counted before, by converting there and back
+- [x] Nothing happens if somebody else has changed the table meanwhile
+- [ ] Indexes, foreign keys and checks in the designer
+
+Not checked yet:
+
+- [ ] A table with many millions of rows
+- [ ] Temporal and memory-optimized tables. The server refuses what it cannot do, and all stays as it was
+
 ---
 
 ## 5. Risks
@@ -428,6 +443,10 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | `ALTER COLUMN` silently drops a mask, so data that was hidden would show. The designer adds it again in the same transaction |
+| 2026-12-28 | Making a clustered index anew switches all disabled indexes on. They are switched off again |
+| 2026-12-28 | The server looks up columns in formulas when it reads a batch, before it runs. Statements with formulas get a batch of their own with `EXEC` |
+| 2026-12-28 | A dialog does not give the keyboard back when it is closed by one of its buttons. Whoever closes it has to |
 | 2026-12-27 | `RESTORE` writes over a database of the same name without a question if its log is not kept. Our script refuses that unless replacing was asked for |
 | 2026-12-27 | A backup says `NOINIT`, the server's default, in so many words. The other choice would lose what is in the file |
 | 2026-12-27 | A dialog of the UI library closes with Enter unless `on_ok` says no. Those with fields say no |

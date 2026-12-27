@@ -5,6 +5,7 @@ use crate::ask::ask;
 use crate::assist::Assist;
 use crate::commands::*;
 use crate::connect::Login;
+use crate::designer::{DesignEvent, Designer};
 use crate::edit::{self, Edit, Stops};
 use crate::explorer::Dragged;
 use crate::grid::{Grid, GridEvent, grouped};
@@ -221,6 +222,8 @@ pub struct QueryTab {
     rows: Option<(Entity<RowEditor>, Subscription)>,
     /// Shows what a server is doing instead of SQL.
     activity: Option<(Entity<ActivityView>, Subscription)>,
+    /// Designs a table instead.
+    design: Option<(Entity<Designer>, Subscription)>,
     _changes: [Subscription; 2],
     grid_events: Vec<Subscription>,
 }
@@ -296,6 +299,7 @@ impl QueryTab {
             messages_focus: cx.focus_handle(),
             rows: None,
             activity: None,
+            design: None,
             _changes: [changes, moves],
             grid_events: vec![],
         }
@@ -346,16 +350,55 @@ impl QueryTab {
         self.activity = Some((view, events));
     }
 
+    /// Makes this a tab for the design of a table.
+    pub fn design_table(&mut self, server: Arc<Server>, database: String, id: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
+        let (engine, production) = (self.engine.clone(), self.is_production());
+        self.database.clone_from(&database);
+        let view = cx.new(|cx| Designer::new(engine, server, database, id, production, window, cx));
+        let events = cx.subscribe(&view, |t, _, e: &DesignEvent, cx| {
+            cx.emit(match e {
+                DesignEvent::Changed => TabEvent::Changed,
+                DesignEvent::Applied { title } => {
+                    t.title = format!("{title} (design)").into();
+                    TabEvent::ObjectsChanged
+                }
+                DesignEvent::Open(text) => TabEvent::OpenScript(text.clone()),
+                DesignEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
+            });
+        });
+        self.design = Some((view, events));
+    }
+
+    pub fn design(&self) -> Option<&Entity<Designer>> {
+        self.design.as_ref().map(|d| &d.0)
+    }
+
+    /// What was changed here and not sent to the server.
+    pub fn not_applied(&self, cx: &App) -> Option<&'static str> {
+        if self.rows().is_some_and(|r| r.read(cx).pending(cx) > 0) {
+            return Some("It has changed rows that were not applied. They will be lost.");
+        }
+        self.design().filter(|d| d.read(cx).has_changes(cx)).map(|_| "Its design was not applied. It will be lost.")
+    }
+
+    pub fn is_applying(&self, cx: &App) -> bool {
+        self.rows().is_some_and(|r| r.read(cx).is_applying()) || self.design().is_some_and(|d| d.read(cx).is_applying())
+    }
+
     pub fn activity(&self) -> Option<&Entity<ActivityView>> {
         self.activity.as_ref().map(|a| &a.0)
     }
 
     /// Whether this is an ordinary tab, with SQL in it.
     pub fn has_text(&self) -> bool {
-        self.rows.is_none() && self.activity.is_none()
+        self.rows.is_none() && self.activity.is_none() && self.design.is_none()
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
+        if let Some(d) = self.design().cloned() {
+            d.update(cx, |d, cx| d.focus(window, cx));
+            return;
+        }
         if let Some(a) = self.activity().cloned() {
             a.update(cx, |a, cx| a.focus(window, cx));
             return;
@@ -715,6 +758,9 @@ impl QueryTab {
         }
         if let Some(a) = self.activity().cloned() {
             return a.update(cx, |a, cx| a.read(window, cx));
+        }
+        if self.design.is_some() {
+            return;
         }
         self.request(self.selected(cx), window, cx);
     }
@@ -1569,6 +1615,17 @@ fn break_pressed() -> bool {
 
 impl Render for QueryTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(d) = self.design().cloned() {
+            // Not a query: there Tab would look for a snippet.
+            let (apply, discard) = (d.clone(), d.clone());
+            return div()
+                .size_full()
+                .key_context("Design")
+                .on_action(move |_: &ApplyChanges, window, cx| apply.update(cx, |d, cx| d.preview(window, cx)))
+                .on_action(move |_: &DiscardChanges, window, cx| discard.update(cx, |d, cx| d.discard(window, cx)))
+                .child(d)
+                .into_any_element();
+        }
         if let Some(a) = self.activity().cloned() {
             let (read, end) = (a.clone(), a.clone());
             return div()
