@@ -1,7 +1,7 @@
 //! Runs against a real server: `TEST_SQL_SERVER`, or the project's LocalDB.
 use meta::{
-    Activity, Backup, BackupKind, Catalog, Design, Field, Generate, How, Kind, Object, Progress, Restore, Server, Session, SessionText,
-    Work, chain,
+    Activity, Backup, BackupKind, Catalog, CheckPart, Design, Field, ForeignPart, Generate, How, IndexPart, Kind, Object, Progress,
+    Restore, Server, Session, SessionText, Work, chain,
 };
 use results::ResultSet;
 use std::sync::Arc;
@@ -764,7 +764,8 @@ async fn a_table_is_changed_in_place_and_nothing_is_forgotten() {
         (f.default, f.computed) =
             (f.default.replace(['(', ')', '[', ']'], "").to_lowercase(), f.computed.replace(['(', ')', '[', ']', ' '], ""));
     }
-    assert_eq!(got, want);
+    // The lists of the indexes have the new names now. They are looked at below.
+    assert_eq!((got.name, got.fields), (want.name, want.fields));
     let facts = "SELECT CONCAT(c.name, ' ', c.collation_name COLLATE DATABASE_DEFAULT, ' ', c.is_sparse, ' ', c.is_identity, ' ', m.masking_function COLLATE DATABASE_DEFAULT, ' ', d.name) AS f FROM sys.columns c \
         LEFT JOIN sys.masked_columns m ON m.object_id = c.object_id AND m.column_id = c.column_id AND m.is_masked = 1 \
         LEFT JOIN sys.default_constraints d ON d.parent_object_id = c.object_id AND d.parent_column_id = c.column_id AND d.is_system_named = 0 \
@@ -820,9 +821,152 @@ async fn a_table_is_changed_in_place_and_nothing_is_forgotten() {
             Field { name: "At".into(), type_name: "datetime2(3)".into(), default: "SYSUTCDATETIME()".into(), ..Default::default() },
             Field { name: "Note".into(), type_name: "nvarchar(max)".into(), nullable: true, ..Default::default() },
         ],
+        ..Default::default()
     };
     s.apply_design(&db.name, None, &new.create().unwrap()).await.unwrap();
     db.run("INSERT dbo.Fresh (Note) VALUES (N'a')").await;
     assert_eq!(db.rows("SELECT CONCAT(Id, Note) AS a FROM dbo.Fresh WHERE At > '20200101'").await[0][0].1.as_deref(), Some("1a"));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn indexes_foreign_keys_and_checks_are_designed() {
+    let mut db = Db::new().await;
+    db.run(
+        "CREATE TABLE dbo.Customers (Id int NOT NULL PRIMARY KEY, Code varchar(10) NOT NULL UNIQUE);
+         CREATE TABLE dbo.Orders (Id int NOT NULL CONSTRAINT PK_O PRIMARY KEY, CustomerId int NULL CONSTRAINT FK_Id REFERENCES dbo.Customers (Id) ON DELETE CASCADE,
+             Code varchar(10) NULL CONSTRAINT FK_Code REFERENCES dbo.Customers (Code), Amount decimal(18, 2) NOT NULL CONSTRAINT CK_Amount CHECK (Amount >= 0),
+             Name nvarchar(20) NOT NULL CONSTRAINT UQ_Name UNIQUE, Quantity int NULL CHECK (Quantity < 100));
+         CREATE INDEX IX_A ON dbo.Orders (CustomerId) INCLUDE (Name) WITH (FILLFACTOR = 60);
+         INSERT dbo.Customers VALUES (1, 'a'); INSERT dbo.Orders VALUES (1, 1, 'a', 5, N'x', 1), (2, NULL, 'a', 9, N'y', NULL);
+         ALTER TABLE dbo.Orders WITH NOCHECK ADD CONSTRAINT FK_Off FOREIGN KEY (Code) REFERENCES dbo.Customers (Code); ALTER TABLE dbo.Orders NOCHECK CONSTRAINT FK_Off;
+         EXEC sp_addextendedproperty N'd', N'by code', N'SCHEMA', N'dbo', N'TABLE', N'Orders', N'CONSTRAINT', N'FK_Code';
+         EXEC sp_addextendedproperty N'd', N'not less', N'SCHEMA', N'dbo', N'TABLE', N'Orders', N'CONSTRAINT', N'CK_Amount';",
+    )
+    .await;
+    let s = Server::new(options("master"), None);
+    let id: i32 = db.rows("SELECT OBJECT_ID('dbo.Orders') AS id").await[0][0].1.as_ref().unwrap().parse().unwrap();
+    // Name, whether it is switched off, whether the server trusts it, its description.
+    let rules = "SELECT CONCAT(c.name, ' ', c.is_disabled, c.is_not_trusted, ' ', CONVERT(nvarchar(50), p.value) COLLATE DATABASE_DEFAULT) AS r FROM \
+        (SELECT object_id, name, is_disabled, is_not_trusted, parent_object_id, is_system_named FROM sys.foreign_keys UNION ALL \
+         SELECT object_id, name, is_disabled, is_not_trusted, parent_object_id, is_system_named FROM sys.check_constraints) c \
+        LEFT JOIN sys.extended_properties p ON p.class = 1 AND p.major_id = c.object_id WHERE c.parent_object_id = OBJECT_ID('dbo.Orders') AND c.is_system_named = 0 ORDER BY c.name";
+    let list =
+        async |db: &mut Db, sql: &str| -> Vec<String> { db.rows(sql).await.into_iter().map(|mut r| r.remove(0).1.unwrap()).collect() };
+    let set = |d: &mut Design, name: &str, f: &dyn Fn(&mut Field)| f(d.fields.iter_mut().find(|x| x.name == name).unwrap());
+
+    // Everything that stands in the way of other types is as it was afterwards.
+    let old = s.details(&db.name, id).await.unwrap();
+    assert_eq!(Design::of(&old).changes(&old).unwrap().script, "", "reading and writing alone changes nothing");
+    let mut d = Design::of(&old);
+    set(&mut d, "Code", &|f| f.nullable = false);
+    set(&mut d, "Amount", &|f| f.type_name = "decimal(20, 2)".into());
+    set(&mut d, "Name", &|f| f.type_name = "nvarchar(50)".into());
+    set(&mut d, "Quantity", &|f| f.type_name = "bigint".into());
+    let before = list(&mut db, rules).await;
+    assert_eq!(before, ["CK_Amount 00 not less", "FK_Code 00 by code", "FK_Id 00 ", "FK_Off 11 "]);
+    let steps = d.changes(&old).unwrap();
+    s.apply_design(&db.name, Some((id, &old)), &steps).await.unwrap_or_else(|e| panic!("{e}\n{}", steps.script));
+    assert_eq!(list(&mut db, rules).await, before);
+    let now = s.details(&db.name, id).await.unwrap();
+    assert_eq!((now.indexes.len(), now.checks.len(), now.foreign_keys.len()), (3, 2, 3));
+
+    // A column gets another name. The lists still have the old one, and that is fine.
+    let mut d = Design::of(&now);
+    set(&mut d, "Name", &|f| f.name = "Title of it".into());
+    let part = |d: &mut Design, name: &str, f: &dyn Fn(&mut IndexPart)| f(d.indexes.iter_mut().find(|x| x.name == name).unwrap());
+    part(&mut d, "IX_A", &|i| {
+        (i.name, i.columns, i.included, i.filter) = ("IX_B".into(), "Name DESC, CustomerId".into(), "Amount".into(), "[Amount] > 5".into())
+    });
+    part(&mut d, "UQ_Name", &|i| i.name = "UQ_Title".into());
+    d.indexes.push(IndexPart { name: "IX_New".into(), unique: true, columns: "Id, [Title of it]".into(), ..Default::default() });
+    let foreign = |d: &mut Design, name: &str, f: &dyn Fn(&mut ForeignPart)| f(d.foreign_keys.iter_mut().find(|x| x.name == name).unwrap());
+    foreign(&mut d, "FK_Id", &|f| (f.on_delete, f.on_update) = ("set null".into(), "cascade".into()));
+    foreign(&mut d, "FK_Code", &|f| f.name = "FK_By_Code".into());
+    d.foreign_keys.retain(|f| f.name != "FK_Off");
+    d.foreign_keys.push(ForeignPart { columns: "Id".into(), target: "orders".into(), target_columns: "Id".into(), ..Default::default() });
+    d.checks.iter_mut().find(|c| c.name == "CK_Amount").unwrap().text = "Amount BETWEEN 0 AND 1000".into();
+    d.checks.push(CheckPart { name: "CK_Title".into(), text: "LEN([Title of it]) > 0".into(), ..Default::default() });
+    let steps = d.changes(&now).unwrap();
+    s.apply_design(&db.name, Some((id, &now)), &steps).await.unwrap_or_else(|e| panic!("{e}\n{}", steps.script));
+    let after = s.details(&db.name, id).await.unwrap();
+    let shown = Design::of(&after);
+    let mut indexes: Vec<String> = shown
+        .indexes
+        .iter()
+        .map(|i| format!("{} | {} | {} | {} | {}{}", i.name, i.columns, i.included, i.filter, i.unique, i.constraint))
+        .collect();
+    indexes.sort();
+    assert_eq!(
+        indexes,
+        [
+            "IX_B | [Title of it] DESC, CustomerId | Amount | ([Amount]>(5)) | falsefalse",
+            "IX_New | Id, [Title of it] |  |  | truefalse",
+            "UQ_Title | [Title of it] |  |  | truetrue"
+        ]
+    );
+    let fill = "SELECT CONVERT(varchar(9), fill_factor) AS f FROM sys.indexes WHERE name = 'IX_B'";
+    assert_eq!(list(&mut db, fill).await, ["60"], "what the designer does not show is kept");
+    assert_eq!(list(&mut db, rules).await, ["CK_Amount 00 not less", "CK_Title 00 ", "FK_By_Code 00 by code", "FK_Id 00 "]);
+    let fk = shown.foreign_keys.iter().find(|f| f.name == "FK_Id").unwrap();
+    assert_eq!((fk.target.as_str(), fk.on_delete.as_str(), fk.on_update.as_str()), ("dbo.Customers", "SET NULL", "CASCADE"));
+    assert_eq!(shown.foreign_keys.len(), 3);
+
+    // A rule that the rows break. The server says so, and nothing is different.
+    let mut d = Design::of(&after);
+    d.checks.push(CheckPart { name: "CK_No".into(), text: "Amount > 6".into(), ..Default::default() });
+    set(&mut d, "Quantity", &|f| f.name = "Pieces".into());
+    d.checks.retain(|c| !c.text.contains("Quantity"));
+    let e = s.apply_design(&db.name, Some((id, &after)), &d.changes(&after).unwrap()).await.unwrap_err().to_string();
+    assert!(e.contains("CK_No"), "{e}");
+    assert_eq!(s.details(&db.name, id).await.unwrap(), after);
+
+    // What is wrong is said before anything is sent.
+    let mut d = Design::of(&after);
+    d.fields.retain(|f| f.name != "CustomerId");
+    d.indexes.push(IndexPart { name: "ix_new".into(), columns: "Nothing".into(), ..Default::default() });
+    d.foreign_keys.push(ForeignPart {
+        columns: "Id, Code".into(),
+        target: "x.y.z".into(),
+        target_columns: "Id".into(),
+        on_delete: "explode".into(),
+        ..Default::default()
+    });
+    let wrong = d.changes(&after).unwrap_err().join("\n");
+    for want in [
+        "The index IX_B names the column CustomerId, which is not there",
+        "The foreign key FK_Id names the column CustomerId",
+        "ix_new names the column Nothing",
+        "two indexes ix_new",
+        "needs a table it points to",
+        "as many columns",
+        "CASCADE, SET NULL or SET DEFAULT",
+    ] {
+        assert!(wrong.contains(want), "{want} is not in\n{wrong}");
+    }
+
+    // All of it in a new table.
+    let new = Design {
+        schema: "dbo".into(),
+        name: "Lines".into(),
+        fields: vec![
+            Field { name: "Id".into(), type_name: "int".into(), key: true, identity: true, ..Default::default() },
+            Field { name: "OrderId".into(), type_name: "int".into(), ..Default::default() },
+        ],
+        indexes: vec![IndexPart { name: "IX_Order".into(), columns: "OrderId".into(), ..Default::default() }],
+        foreign_keys: vec![ForeignPart {
+            name: "FK_Order".into(),
+            columns: "OrderId".into(),
+            target: "dbo.Orders".into(),
+            target_columns: "Id".into(),
+            on_delete: "CASCADE".into(),
+            ..Default::default()
+        }],
+        checks: vec![CheckPart { text: "OrderId <> 0".into(), ..Default::default() }],
+    };
+    s.apply_design(&db.name, None, &new.create().unwrap()).await.unwrap();
+    let id = s.object_id(&db.name, "dbo.Lines").await.unwrap().unwrap();
+    let made = s.details(&db.name, id).await.unwrap();
+    assert_eq!((made.indexes.len(), made.foreign_keys.len(), made.checks.len()), (2, 1, 1));
     db.drop().await;
 }

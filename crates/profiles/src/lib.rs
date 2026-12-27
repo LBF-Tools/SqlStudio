@@ -11,6 +11,7 @@ pub use import::{Imported, import, known_files};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tds::{Auth, Encryption, Options};
 
@@ -192,7 +193,7 @@ impl Profiles {
                 *old = profile.clone();
             }
             None => {
-                profile.id = format!("{:x}-{:x}", now.as_nanos(), std::process::id());
+                profile.id = new_id();
                 self.list.push(profile.clone());
             }
         }
@@ -210,16 +211,15 @@ impl Profiles {
     /// Adds connections from elsewhere. Those that are here already stay as they
     /// are. Returns how many were new.
     pub fn add(&mut self, all: Vec<Profile>) -> io::Result<usize> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let before = self.list.len();
-        for (i, mut p) in all.into_iter().enumerate() {
+        for mut p in all {
             if self.list.iter().any(|x| x.same_place(&p)) {
                 continue;
             }
             if let Some((production, no_history)) = self.marks(&p.server) {
                 (p.production, p.no_history) = (production, no_history);
             }
-            p.id = format!("{:x}-{:x}-{i}", now.as_nanos(), std::process::id());
+            p.id = new_id();
             self.list.push(p);
         }
         if self.list.len() > before {
@@ -270,6 +270,15 @@ impl Profiles {
     fn save(&self) -> io::Result<()> {
         write_safely(&self.path, &serde_json::to_vec_pretty(&self.list)?)
     }
+}
+
+/// Names a connection and its password for good. The clock of Windows goes in
+/// steps, so the time alone could be the same twice, and removing one connection
+/// would take the password of another one along.
+fn new_id() -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    format!("{:x}-{:x}-{:x}", now.as_nanos(), std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 /// The app's data folder for this user.
@@ -329,6 +338,15 @@ mod tests {
         p.remove(&id).unwrap();
         assert_eq!(p.password(&id), None);
         assert!(Profiles::open(&t.0).unwrap().list().is_empty());
+    }
+
+    #[test]
+    fn no_two_connections_share_a_password() {
+        let some = || (0..20_000).map(|_| new_id()).collect::<Vec<_>>();
+        let mut all = std::thread::scope(|s| [s.spawn(some), s.spawn(some), s.spawn(some)].map(|t| t.join().unwrap()).concat());
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 60_000);
     }
 
     #[test]

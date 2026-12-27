@@ -113,6 +113,17 @@ fn key(i: &Index) -> String {
     format!("{kind} {clustered} ({}){}", key_list(i), with(&index_options(i)))
 }
 
+/// Adds a check to a table that is there. One that was switched off stays so.
+pub(crate) fn add_check(table: &str, c: &Check) -> Vec<String> {
+    let trust = if c.state.not_trusted { "NOCHECK" } else { "CHECK" };
+    // A switched off constraint has to be named to switch it off.
+    let mut all = vec![format!("ALTER TABLE {table} WITH {trust} ADD {}{};", named(&c.name, c.unnamed && !c.state.disabled), check(c))];
+    if c.state.disabled {
+        all.push(format!("ALTER TABLE {table} NOCHECK CONSTRAINT {};", quote(&c.name)));
+    }
+    all
+}
+
 fn check(c: &Check) -> String {
     format!("CHECK {}{}", if c.state.not_for_replication { "NOT FOR REPLICATION " } else { "" }, c.text)
 }
@@ -265,13 +276,7 @@ impl Details {
             out.batch(&format!("ALTER TABLE {table} SET (LOCK_ESCALATION = {});", self.table.lock_escalation));
         }
         for c in &self.checks {
-            let trust = if c.state.not_trusted { "NOCHECK" } else { "CHECK" };
-            // A switched off constraint has to be named to switch it off.
-            let name = named(&c.name, c.unnamed && !c.state.disabled);
-            out.batch(&format!("ALTER TABLE {table} WITH {trust} ADD {name}{};", check(c)));
-            if c.state.disabled {
-                out.batch(&format!("ALTER TABLE {table} NOCHECK CONSTRAINT {};", quote(&c.name)));
-            }
+            add_check(&table, c).iter().for_each(|s| out.batch(s));
         }
     }
 
@@ -366,7 +371,7 @@ impl Details {
     }
 }
 
-fn foreign_key(table: &str, f: &ForeignKey) -> String {
+pub(crate) fn foreign_key(table: &str, f: &ForeignKey) -> String {
     let trust = if f.state.not_trusted { "NOCHECK" } else { "CHECK" };
     let mut sql = format!(
         "ALTER TABLE {table} WITH {trust} ADD {}FOREIGN KEY ({}) REFERENCES {} ({})",

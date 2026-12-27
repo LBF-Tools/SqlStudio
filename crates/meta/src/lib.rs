@@ -26,7 +26,7 @@ pub use catalog::{Catalog, ColumnInfo, Hit, Kind, Object, Relation};
 pub use check::Mistake;
 pub use complete::{Suggestion, Suggestions, What, World, expand_star, suggest};
 pub use describe::{Definition, Description, Signature, definition, describe, signature};
-pub use design::{Design, Field, Note, Steps};
+pub use design::{CheckPart, Design, Field, ForeignPart, IndexPart, Note, Steps};
 pub use details::{Check, Column, Details, ForeignKey, Index, IndexKind, NamedText, Property, Trigger};
 pub use generate::{Generate, Progress};
 pub use rows::{quote, text_literal};

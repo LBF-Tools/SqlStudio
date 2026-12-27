@@ -1,4 +1,4 @@
-//! Designs a table: its columns and its key. Nothing is sent before the SQL was
+//! Designs a table: columns, key, indexes, foreign keys and checks. Nothing is sent before the SQL was
 //! shown, and the table is always changed in place. See `meta::Design`.
 
 use crate::ask::ask;
@@ -8,7 +8,7 @@ use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputSt
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use meta::{Design, Details, Field, Server, Steps, quote};
+use meta::{CheckPart, Design, Details, Field, ForeignPart, IndexPart, Server, Steps, quote};
 use session::Engine;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -53,6 +53,78 @@ struct Line {
     _events: [Subscription; 3],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    Columns,
+    Indexes,
+    ForeignKeys,
+    Checks,
+}
+
+/// What stands above a field, its width (0 for the rest of the line), and a hint.
+type Head = (&'static str, f32, &'static str);
+
+impl Section {
+    const ALL: [Self; 4] = [Self::Columns, Self::Indexes, Self::ForeignKeys, Self::Checks];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Columns => "Columns",
+            Self::Indexes => "Indexes",
+            Self::ForeignKeys => "Foreign keys",
+            Self::Checks => "Checks",
+        }
+    }
+    fn add(self) -> &'static str {
+        match self {
+            Self::Columns => "Add a column",
+            Self::Indexes => "Add an index",
+            Self::ForeignKeys => "Add a foreign key",
+            Self::Checks => "Add a check",
+        }
+    }
+    /// The fields of one line. Columns have lines of their own kind.
+    fn heads(self) -> &'static [Head] {
+        match self {
+            Self::Columns => &[],
+            Self::Indexes => &[
+                ("Name", 220.0, "Name"),
+                ("Columns", 260.0, "Name, City DESC"),
+                ("Included columns", 200.0, ""),
+                ("Only where", 0.0, "Total > 0"),
+            ],
+            Self::ForeignKeys => &[
+                ("Name", 180.0, "chosen by the server"),
+                ("Columns", 130.0, "CustomerId"),
+                ("Points to the table", 160.0, "dbo.Customers"),
+                ("and its columns", 100.0, "Id"),
+                ("When that is deleted", 125.0, "no action"),
+                ("When it changes", 0.0, "no action"),
+            ],
+            Self::Checks => &[("Name", 220.0, "chosen by the server"), ("Has to be true", 0.0, "Total >= 0")],
+        }
+    }
+    fn about(self) -> &'static str {
+        match self {
+            Self::Columns => "Deleting a column deletes what is in it.",
+            Self::Indexes => "Columnstore, XML and other special indexes are not shown. They stay as they are.",
+            Self::ForeignKeys => "CASCADE, SET NULL or SET DEFAULT say what happens here. Without one, the other row cannot be deleted.",
+            Self::Checks => "The rows that are there have to fulfil a new one.",
+        }
+    }
+}
+
+/// An index, a foreign key or a check.
+struct Part {
+    from: Option<String>,
+    /// As many as the section has heads.
+    fields: Vec<Entity<InputState>>,
+    unique: bool,
+    /// A unique constraint, which has no included columns and no filter.
+    constraint: bool,
+    _events: Vec<Subscription>,
+}
+
 pub struct Designer {
     engine: Rc<Engine>,
     server: Arc<Server>,
@@ -64,6 +136,9 @@ pub struct Designer {
     schema: Entity<InputState>,
     name: Entity<InputState>,
     lines: Vec<Line>,
+    /// Indexes, foreign keys and checks.
+    parts: [Vec<Part>; 3],
+    section: Section,
     state: State,
     error: Option<String>,
     scroll: UniformListScrollHandle,
@@ -97,6 +172,8 @@ impl Designer {
             schema,
             name,
             lines: vec![],
+            parts: Default::default(),
+            section: Section::Columns,
             state: State::Ready,
             error: None,
             scroll: UniformListScrollHandle::new(),
@@ -142,7 +219,65 @@ impl Designer {
         });
     }
 
+    fn parts_of(&self, s: Section) -> &[Part] {
+        match s {
+            Section::Columns => &[],
+            Section::Indexes => &self.parts[0],
+            Section::ForeignKeys => &self.parts[1],
+            Section::Checks => &self.parts[2],
+        }
+    }
+    fn parts_mut(&mut self, s: Section) -> &mut Vec<Part> {
+        &mut self.parts[match s {
+            Section::Columns | Section::Indexes => 0,
+            Section::ForeignKeys => 1,
+            Section::Checks => 2,
+        }]
+    }
+
+    fn add_part(
+        &mut self,
+        s: Section,
+        from: Option<String>,
+        texts: Vec<String>,
+        ticks: (bool, bool),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (unique, constraint) = ticks;
+        let mut texts = texts.into_iter();
+        let fields: Vec<_> = s
+            .heads()
+            .iter()
+            .map(|h| {
+                let text = texts.next().unwrap_or_default();
+                // In a line that is there already an example would look like a value.
+                let hint = if from.is_none() || h.2 == "no action" { h.2 } else { "" };
+                cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(text))
+            })
+            .collect();
+        let events = fields.iter().map(|f| Self::watch(f, window, cx)).collect();
+        self.parts_mut(s).push(Part { from, fields, unique, constraint, _events: events });
+    }
+
+    fn choose(&mut self, s: Section, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = s;
+        // The field that had the keyboard is not there any more.
+        window.focus(&self.focus, cx);
+        self.touched(cx);
+    }
+
     fn add_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let section = self.section;
+        if section != Section::Columns {
+            self.add_part(section, None, vec![], (false, false), window, cx);
+            if let Some(f) = self.parts_of(section).last().and_then(|p| p.fields.first()).cloned() {
+                f.update(cx, |i, cx| i.focus(window, cx));
+            }
+            self.scroll.scroll_to_item(self.parts_of(section).len() - 1, ScrollStrategy::Top);
+            self.touched(cx);
+            return;
+        }
         self.add(Field { nullable: true, ..Default::default() }, window, cx);
         if let Some(l) = self.lines.last() {
             l.name.update(cx, |i, cx| i.focus(window, cx));
@@ -175,7 +310,25 @@ impl Designer {
         while fields.last().is_some_and(blank) {
             fields.pop();
         }
-        Design { schema: text(&self.schema), name: text(&self.name), fields }
+        // The same for the others: a line without a word is not meant.
+        let lines = |s: Section| {
+            let read = |p: &Part| (p.from.clone(), p.fields.iter().map(text).collect::<Vec<_>>(), p.unique, p.constraint);
+            self.parts_of(s).iter().map(read).filter(|p| p.0.is_some() || p.1.iter().any(|t| !t.is_empty())).collect::<Vec<_>>()
+        };
+        let mut design = Design { schema: text(&self.schema), name: text(&self.name), fields, ..Default::default() };
+        for (from, t, unique, constraint) in lines(Section::Indexes) {
+            let [name, columns, included, filter] = <[String; 4]>::try_from(t).unwrap_or_default();
+            design.indexes.push(IndexPart { from, name, unique, constraint, columns, included, filter });
+        }
+        for (from, t, ..) in lines(Section::ForeignKeys) {
+            let [name, columns, target, target_columns, on_delete, on_update] = <[String; 6]>::try_from(t).unwrap_or_default();
+            design.foreign_keys.push(ForeignPart { from, name, columns, target, target_columns, on_delete, on_update });
+        }
+        for (from, t, ..) in lines(Section::Checks) {
+            let [name, text] = <[String; 2]>::try_from(t).unwrap_or_default();
+            design.checks.push(CheckPart { from, name, text });
+        }
+        design
     }
 
     pub fn has_changes(&self, cx: &App) -> bool {
@@ -201,9 +354,14 @@ impl Designer {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        match self.lines.first().filter(|_| self.id.is_some()) {
-            Some(l) => l.name.update(cx, |i, cx| i.focus(window, cx)),
-            None if self.id.is_none() => self.name.update(cx, |i, cx| i.focus(window, cx)),
+        // Only something that can be seen gets the keys.
+        let field = match self.section {
+            Section::Columns if self.id.is_none() => Some(&self.name),
+            Section::Columns => self.lines.first().map(|l| &l.name),
+            s => self.parts_of(s).first().and_then(|p| p.fields.first()),
+        };
+        match field {
+            Some(f) => f.update(cx, |i, cx| i.focus(window, cx)),
             None => window.focus(&self.focus, cx),
         }
     }
@@ -239,6 +397,17 @@ impl Designer {
         self.lines.clear();
         for f in design.fields {
             self.add(f, window, cx);
+        }
+        self.parts = Default::default();
+        for i in design.indexes {
+            self.add_part(Section::Indexes, i.from, vec![i.name, i.columns, i.included, i.filter], (i.unique, i.constraint), window, cx);
+        }
+        for f in design.foreign_keys {
+            let texts = vec![f.name, f.columns, f.target, f.target_columns, f.on_delete, f.on_update];
+            self.add_part(Section::ForeignKeys, f.from, texts, (false, false), window, cx);
+        }
+        for c in design.checks {
+            self.add_part(Section::Checks, c.from, vec![c.name, c.text], (false, false), window, cx);
         }
         self.old = self.id.map(|id| (id, Arc::new(details)));
         if focused {
@@ -438,6 +607,7 @@ impl Designer {
                 .items_center()
                 .gap_1()
                 .px_2()
+                .w_full()
                 .h(px(ROW))
                 .child(tick(
                     "key",
@@ -488,6 +658,54 @@ impl Designer {
         )
     }
 
+    /// A line of an index, a foreign key or a check.
+    fn part(&self, i: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let section = self.section;
+        let p = self.parts_of(section).get(i)?;
+        let busy = self.state != State::Ready;
+        let fields = section.heads().iter().zip(&p.fields).enumerate().map(|(n, ((_, width, _), f))| {
+            let enabled = !busy && !(p.constraint && n > 1);
+            let input = Input::new(f).small().disabled(!enabled);
+            let place = div().when(*width > 0.0, |d| d.flex_none().w(px(*width))).when(*width == 0.0, |d| d.flex_1().min_w(px(110.0)));
+            place.child(if n > 0 { input.font_family("Consolas") } else { input })
+        });
+        let unique = (section == Section::Indexes).then(|| {
+            let b = Checkbox::new(("unique", i)).checked(p.unique).disabled(busy || p.constraint);
+            div().flex_none().w(px(70.0)).flex().justify_center().child(b.on_click(cx.listener(move |d, on: &bool, _, cx| {
+                if let Some(p) = d.parts_mut(section).get_mut(i) {
+                    p.unique = *on;
+                }
+                d.touched(cx);
+            })))
+        });
+        let delete =
+            Button::new(("delete-part", i)).label("Delete").xsmall().ghost().disabled(busy).on_click(cx.listener(move |d, _, _, cx| {
+                if i < d.parts_of(section).len() {
+                    d.parts_mut(section).remove(i);
+                    d.touched(cx);
+                }
+            }));
+        let line = div().flex().items_center().gap_1().px_2().w_full().h(px(ROW)).children(unique).children(fields.collect::<Vec<_>>());
+        Some(line.child(delete).into_any_element())
+    }
+
+    /// Adds an index, a foreign key or a check with these texts.
+    #[cfg(test)]
+    pub fn write_part(&mut self, s: Section, texts: &[&str], window: &mut Window, cx: &mut Context<Self>) {
+        self.choose(s, window, cx);
+        self.add_new(window, cx);
+        let fields = self.parts_of(s).last().unwrap().fields.clone();
+        for (f, t) in fields.iter().zip(texts) {
+            f.update(cx, |i, cx| i.set_value((*t).to_string(), window, cx));
+        }
+    }
+    /// The texts in the lines of a section.
+    #[cfg(test)]
+    pub fn part_texts(&self, s: Section, cx: &App) -> Vec<String> {
+        let one = |p: &Part| p.fields.iter().map(|f| f.read(cx).value().to_string()).collect::<Vec<_>>().join("|");
+        self.parts_of(s).iter().map(one).collect()
+    }
+
     #[cfg(test)]
     pub fn is_ready(&self) -> bool {
         self.state == State::Ready && (self.id.is_none() || self.old.is_some())
@@ -498,6 +716,7 @@ impl Designer {
         let at = match column {
             Some(c) => self.lines.iter().position(|l| l.name.read(cx).value() == c).unwrap(),
             None => {
+                self.choose(Section::Columns, window, cx);
                 self.add_new(window, cx);
                 self.lines.len() - 1
             }
@@ -549,27 +768,36 @@ impl Render for Designer {
                     .disabled(busy || !changed)
                     .on_click(cx.listener(|d, _, window, cx| d.preview(window, cx))),
             );
+        let section = self.section;
+        let sections = div().flex().flex_none().gap_1().px_2().py_1().children(Section::ALL.map(|s| {
+            let count = if s == Section::Columns { self.lines.len() } else { self.parts_of(s).len() };
+            let b = Button::new(s.title()).label(format!("{} ({count})", s.title())).small().aria_selected(s == section);
+            let b = if s == section { b.secondary() } else { b.ghost() };
+            b.on_click(cx.listener(move |d, _, window, cx| d.choose(s, window, cx)))
+        }));
         let title = |t: &'static str, w: f32| div().flex_none().w(px(w)).child(t);
         let tick = |t: &'static str| title(t, 70.0).flex().justify_center();
-        let head = div()
-            .flex()
-            .flex_none()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .text_xs()
-            .text_color(muted)
-            .child(tick("Key"))
-            .child(title("Name", 220.0))
-            .child(title("Type", 180.0))
-            .child(tick("NULL"))
-            .child(tick("Numbered"))
-            .child(tick("Computed"))
-            .child(div().flex_1().child("Default, or the formula"));
+        let head = div().flex().flex_none().gap_1().px_2().py_1().text_xs().text_color(muted);
+        let head = if section != Section::Columns {
+            head.when(section == Section::Indexes, |h| h.child(tick("Unique")))
+                .children(section.heads().iter().map(|(t, w, _)| if *w > 0.0 { title(t, *w) } else { div().flex_1().child(*t) }))
+        } else {
+            head.child(tick("Key"))
+                .child(title("Name", 220.0))
+                .child(title("Type", 180.0))
+                .child(tick("NULL"))
+                .child(tick("Numbered"))
+                .child(tick("Computed"))
+                .child(div().flex_1().child("Default, or the formula"))
+        };
+        let count = if section == Section::Columns { self.lines.len() } else { self.parts_of(section).len() };
         let list = uniform_list(
-            "columns",
-            self.lines.len(),
-            cx.processor(|d: &mut Self, range: std::ops::Range<usize>, _, cx| range.filter_map(|i| d.line(i, cx)).collect::<Vec<_>>()),
+            section.title(),
+            count,
+            cx.processor(move |d: &mut Self, range: std::ops::Range<usize>, _, cx| {
+                let one = |i| if section == Section::Columns { d.line(i, cx) } else { d.part(i, cx) };
+                range.filter_map(one).collect::<Vec<_>>()
+            }),
         )
         .track_scroll(&self.scroll)
         .size_full();
@@ -580,6 +808,7 @@ impl Render for Designer {
                 .size_full()
                 .flex()
                 .flex_col()
+                .child(sections)
                 .child(head)
                 .child(div().flex_1().min_h_0().child(list))
                 .child(
@@ -593,15 +822,13 @@ impl Render for Designer {
                         .border_color(border)
                         .child(
                             Button::new("add-column")
-                                .label("Add a column")
+                                .label(section.add())
                                 .small()
                                 .outline()
                                 .disabled(busy)
                                 .on_click(cx.listener(|d, _, window, cx| d.add_new(window, cx))),
                         )
-                        .child(div().text_xs().text_color(muted).child(
-                            "Indexes, foreign keys, checks and triggers stay as they are. Change them with a script from the tree.",
-                        )),
+                        .child(div().text_xs().text_color(muted).child(section.about())),
                 )
                 .into_any_element(),
         };

@@ -406,7 +406,8 @@ Not checked yet:
 - [x] Indexes that stand in the way are made again as they were, with their description, and switched off if they were
 - [x] Rows that would lose something in another type are counted before, by converting there and back
 - [x] Nothing happens if somebody else has changed the table meanwhile
-- [ ] Indexes, foreign keys and checks in the designer
+- [x] Indexes, unique constraints, foreign keys and checks. One that is only in the way comes back as it was, with its description, and whether it was switched off or trusted
+- [x] A column that gets another name keeps its place in the lists, although they still have the old one
 
 Not checked yet:
 

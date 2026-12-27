@@ -49,11 +49,11 @@ Nothing is sent until you press Ctrl+S, look at the SQL and choose Apply. If som
 
 ## Design a table
 
-Right-click a table and choose **Design...**, or a database or its tables and choose **New table...**. Change names, types and defaults, tick what belongs to the key, and add or delete columns. Tab goes from field to field.
+Right-click a table and choose **Design...**, or a database or its tables and choose **New table...**. Change names, types and defaults, tick what belongs to the key, and add or delete columns. **Indexes**, **Foreign keys** and **Checks** are beside the columns; their columns are written with commas, such as `Name, City DESC`. Tab goes from field to field.
 
 Ctrl+S shows the SQL and what it means: columns that are deleted, how many rows would lose something in another type, what else uses an old name. Only from there you can apply it. All of it happens, or nothing. If somebody else has changed the table meanwhile, nothing does.
 
-The table is never copied behind your back. What would need that is refused: another order of columns, or numbering a column that is there already. Indexes, foreign keys, checks and triggers are kept, and you change them with a script.
+The table is never copied behind your back. What would need that is refused: another order of columns, or numbering a column that is there already. Whatever stands in the way of a change is set aside and put back as it was. Triggers and special indexes are kept, and you change them with a script.
 
 ## See what a server is doing
 

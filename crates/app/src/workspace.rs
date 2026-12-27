@@ -3009,11 +3009,27 @@ mod tests {
         assert_eq!(columns(cx), ["Id int", "Buyer nvarchar(80)", "Note varchar(10)"]);
         assert!(!d.read_with(cx, |d, cx| d.has_changes(cx)));
 
+        // An index, a foreign key and a check. A line without a word is not meant.
+        use crate::designer::Section;
+        d.update_in(cx, |d, window, cx| {
+            d.write_part(Section::Indexes, &["IX_Buyer", "Buyer DESC", "Note", ""], window, cx);
+            d.write_part(Section::ForeignKeys, &["FK_Self", "Id", "dbo.Orders", "Id", "", ""], window, cx);
+            d.write_part(Section::Checks, &["CK_Id", "Id > 0"], window, cx);
+            d.write_part(Section::Checks, &[], window, cx);
+        });
+        click_apply(&w, cx);
+        let parts = |cx: &VisualTestContext| {
+            let of = |s| d.read_with(cx, |d, cx| d.part_texts(s, cx));
+            [of(Section::Indexes), of(Section::ForeignKeys), of(Section::Checks)].concat()
+        };
+        assert_eq!(parts(cx), ["IX_Buyer|Buyer DESC|Note|", "FK_Self|Id|dbo.Orders|Id||", "CK_Id|([Id]>(0))"]);
+        assert!(!d.read_with(cx, |d, cx| d.has_changes(cx)));
+
         // Names of two letters do not fit any more. The server refuses, and all stays.
         d.update_in(cx, |d, window, cx| d.write(Some("Buyer"), "Buyer", "nvarchar(2)", window, cx));
         click_apply(&w, cx);
         w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
-        run(&w, "SELECT STRING_AGG(Buyer, ',') FROM dbo.Orders", cx);
+        run(&w, "SELECT STRING_AGG(Buyer, ',') WITHIN GROUP (ORDER BY Id) FROM dbo.Orders", cx);
         assert_eq!(answer(&w, cx), "One,Two");
         w.update_in(cx, |w, window, cx| w.activate(1, window, cx));
         // What was not applied is not thrown away without a question.

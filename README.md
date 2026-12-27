@@ -28,7 +28,7 @@ SSMS does far more, and part of its size is what that needs. SqlStudio does not 
 - **Find and script objects**: a tree, instant search over every name, and scripts for one object or many, in the right order and with data if you want.
 - **Edit rows** in the grid. You see the exact SQL before anything is sent, it runs in one transaction, and a row that somebody else changed in the meantime stops it.
 - **See what a server is doing**: its sessions, who holds up whom, their SQL, and a way to end one.
-- **Design tables**: columns and keys, always changed in place. It counts the rows that would lose something before anything happens.
+- **Design tables**: columns, keys, indexes, foreign keys and checks, always changed in place. It counts the rows that would lose something before anything happens.
 - **Back up and restore** a database. A backup never overwrites a file, and a restore makes a new database unless you say otherwise.
 - **Stay safe**: `UPDATE` or `DELETE` without `WHERE` asks first, production servers are shown in red, and nothing is sent a second time by itself after a lost connection.
 
