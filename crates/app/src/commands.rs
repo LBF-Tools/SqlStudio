@@ -89,6 +89,8 @@ actions!(
         CopyName,
         RefreshExplorer,
         Disconnect,
+        ShowActivity,
+        EndSession,
         ShowPalette,
         NextTab,
         PreviousTab,
@@ -175,6 +177,9 @@ pub const COMMANDS: &[Command] = commands! {
     "" Query {
         "expand-snippet" "Expand snippet" ExpandSnippet ["tab"];
     }
+    "" Query {
+        "end-session" "End the chosen session..." EndSession [];
+    }
     "Query" Query {
         "execute" "Execute" Execute ["f5" "ctrl-e" "alt-x"];
         "run-statement" "Execute statement at the caret" ExecuteStatement ["ctrl-enter"];
@@ -250,6 +255,7 @@ pub const COMMANDS: &[Command] = commands! {
     }
     "View" Anywhere {
         "object-explorer" "Object Explorer" ToggleExplorer ["f8"];
+        "activity" "Activity of the server" ShowActivity ["ctrl-alt-a"];
         "palette" "All commands..." ShowPalette ["ctrl-shift-p"] separate;
         "next-tab" "Next tab" NextTab ["ctrl-tab"] separate;
         "previous-tab" "Previous tab" PreviousTab ["ctrl-shift-tab"];

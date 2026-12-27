@@ -27,6 +27,7 @@ SSMS does far more, and part of its size is what that needs. SqlStudio does not 
 - **Look at execution plans**, estimated or actual, with the time of each operator by itself, the slowest ones first, warnings and missing indexes. `.sqlplan` files can be opened and saved.
 - **Find and script objects**: a tree, instant search over every name, and scripts for one object or many, in the right order and with data if you want.
 - **Edit rows** in the grid. You see the exact SQL before anything is sent, it runs in one transaction, and a row that somebody else changed in the meantime stops it.
+- **See what a server is doing**: its sessions, who holds up whom, their SQL, and a way to end one.
 - **Stay safe**: `UPDATE` or `DELETE` without `WHERE` asks first, production servers are shown in red, and nothing is sent a second time by itself after a lost connection.
 
 Nothing about you or your queries is sent anywhere. The app talks to the servers you connect to, and looks for a new version only when you ask it to.

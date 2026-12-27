@@ -55,6 +55,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `go-to-definition` | Go to definition | `f12` |
 | `refresh-names` | Read names again | `ctrl-shift-r` |
 | `expand-snippet` | Expand snippet | `tab` |
+| `end-session` | End the chosen session |  |
 | `execute` | Execute | `f5`, `ctrl-e`, `alt-x` |
 | `run-statement` | Execute statement at the caret | `ctrl-enter` |
 | `parse` | Check syntax without running | `ctrl-f5` |
@@ -113,6 +114,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `refresh` | Refresh | `f5` |
 | `disconnect` | Remove server from the list |  |
 | `object-explorer` | Object Explorer | `f8` |
+| `activity` | Activity of the server | `ctrl-alt-a` |
 | `palette` | All commands | `ctrl-shift-p` |
 | `next-tab` | Next tab | `ctrl-tab` |
 | `previous-tab` | Previous tab | `ctrl-shift-tab` |

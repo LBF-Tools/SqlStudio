@@ -231,6 +231,7 @@ impl RowEditor {
         self.grid_events = Some(cx.subscribe(&grid, |_, _, e: &GridEvent, cx| match e {
             GridEvent::Failed(text) => cx.emit(RowsEvent::Notice { text: text.clone(), error: true }),
             GridEvent::Note(text) => cx.emit(RowsEvent::Notice { text: text.clone(), error: false }),
+            GridEvent::Moved => {}
             _ => {
                 cx.emit(RowsEvent::Changed);
                 cx.notify();

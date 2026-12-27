@@ -29,7 +29,7 @@ These are targets. "Today" is the M7 app on the development machine.
 |---|---|---|
 | Launch to first usable frame (warm, median) | 250 ms or less | 207 ms. It was 173 ms on 2026-12-24, but that program is as slow today |
 | Private memory, one connection, idle | 100 MB or less | 63 MB; 77 MB with 50,000 objects known (M4) |
-| Installer download | 20 MB or less | 19.2 MB. 7.2 MB of that is the installer framework |
+| Installer download | 20 MB or less | 19.3 MB. 7.2 MB of that is the installer framework |
 | Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | 3.5 ms |
 | Key press to painted character, p99 | 16 ms or less | 7.5 ms; 8.1 ms with 30% of the CPU busy |
 | Completion popup with 50,000 objects cached | 16 ms or less | 6.6 ms at worst |
@@ -63,7 +63,7 @@ No usage survey of SSMS features was found. This tiering is a judgement based on
 
 ### After 1.0, in rough order
 
-1. Activity view: sessions, blocking, kill
+1. Activity view: sessions, blocking, kill. **Built** on 2026-12-27, while 1.0 waits for decisions
 2. Backup and restore dialogs
 3. Table designer
 4. Live query statistics, plan comparison, Query Store top queries
@@ -115,6 +115,7 @@ SSAS, SSIS and SSRS; replication; Always On wizards; Maintenance Plans; Database
 | F12, Ctrl+click | Go to definition |
 | F2, Ctrl+0, Ctrl+Delete | In rows being edited: edit the cell, set NULL, delete rows. Ctrl+S shows the SQL |
 | F8 | Object Explorer |
+| Ctrl+Alt+A | Activity of the server |
 | Shift+Alt+arrows | Block selection |
 
 Session defaults to keep: `ARITHABORT ON`, no execution timeout, one dedicated connection per tab, results to grid.

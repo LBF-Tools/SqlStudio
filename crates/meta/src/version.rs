@@ -40,17 +40,18 @@ pub const ADDED: &[(&str, u32)] = &[
     ("masked_columns", 13),
     ("periods", 13),
     ("security_policies", 13),
+    ("dm_exec_input_buffer", 13),
 ];
 
 impl Columns {
     pub(crate) async fn read(c: &mut Connection) -> Result<Self, Error> {
         const SQL: &str = "SELECT o.name + '.' + c.name AS name FROM sys.all_columns c JOIN sys.all_objects o ON o.object_id = c.object_id \
-            WHERE o.schema_id = 4 AND o.type = 'V' UNION ALL SELECT name FROM sys.all_objects WHERE schema_id = 4 AND type = 'V'";
+            WHERE o.schema_id = 4 AND o.type = 'V' UNION ALL SELECT name FROM sys.all_objects WHERE schema_id = 4 AND type IN ('V', 'IF', 'TF')";
         let t = query(c, SQL).await?;
         Ok(Self(t.first().map(|t| t.rows().map(|r| r.text("name")).collect()).unwrap_or_default()))
     }
 
-    /// Whether the server has a view or a column.
+    /// Whether the server has a view, a function that is used like one, or a column.
     pub fn has(&self, name: &str) -> bool {
         self.0.contains(name)
     }

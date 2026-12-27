@@ -839,7 +839,11 @@ impl Explorer {
         let menu = menu.action_context(self.focus.clone());
         let Some(node) = &self.selected else { return menu };
         if let Node::Server(_) = node {
-            return menu.menu("Refresh", Box::new(RefreshExplorer)).menu("Remove from the list", Box::new(Disconnect));
+            return menu
+                .menu("Activity", Box::new(ShowActivity))
+                .separator()
+                .menu("Refresh", Box::new(RefreshExplorer))
+                .menu("Remove from the list", Box::new(Disconnect));
         }
         let Some((_, object)) = self.target() else { return menu.menu("Refresh", Box::new(RefreshExplorer)) };
         let mut menu = menu;
@@ -910,6 +914,16 @@ impl Explorer {
         if let Some(name) = self.selected.as_ref().and_then(|n| self.sql_name(n)) {
             cx.write_to_clipboard(ClipboardItem::new_string(name));
         }
+    }
+
+    /// The server that a command is about while the keyboard is in the tree.
+    pub fn server_at_hand(&self, window: &Window, cx: &App) -> Option<Login> {
+        let id = match self.selected.as_ref().filter(|_| self.focus.contains_focused(window, cx))? {
+            Node::Server(id) | Node::SystemDatabases(id) => *id,
+            Node::Database(p) | Node::Folder(p, _) | Node::Object(p, ..) | Node::Group(p, ..) | Node::Part(p, ..) => p.0,
+            _ => return None,
+        };
+        self.known(id).map(|k| k.login.clone())
     }
 
     pub fn query_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {

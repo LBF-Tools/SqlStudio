@@ -1,5 +1,6 @@
 //! One query tab: editor, connection, results and messages.
 
+use crate::activity::{ActivityEvent, ActivityView};
 use crate::ask::ask;
 use crate::assist::Assist;
 use crate::commands::*;
@@ -218,6 +219,8 @@ pub struct QueryTab {
     messages_focus: FocusHandle,
     /// Edits the rows of a table instead of SQL.
     rows: Option<(Entity<RowEditor>, Subscription)>,
+    /// Shows what a server is doing instead of SQL.
+    activity: Option<(Entity<ActivityView>, Subscription)>,
     _changes: [Subscription; 2],
     grid_events: Vec<Subscription>,
 }
@@ -292,6 +295,7 @@ impl QueryTab {
             checked: Rope::new(),
             messages_focus: cx.focus_handle(),
             rows: None,
+            activity: None,
             _changes: [changes, moves],
             grid_events: vec![],
         }
@@ -327,7 +331,35 @@ impl QueryTab {
         self.rows.as_ref().map(|r| &r.0)
     }
 
+    /// Makes this a tab for the sessions of a server.
+    pub fn show_activity(&mut self, server: Arc<Server>, window: &mut Window, cx: &mut Context<Self>) {
+        let (engine, production) = (self.engine.clone(), self.is_production());
+        let view = cx.new(|cx| ActivityView::new(engine, server, production, window, cx));
+        let events = cx.subscribe(&view, |_, _, e: &ActivityEvent, cx| {
+            cx.emit(match e {
+                ActivityEvent::Changed => TabEvent::Changed,
+                ActivityEvent::Open(text) => TabEvent::OpenScript(text.clone()),
+                ActivityEvent::Value { title, text } => TabEvent::OpenValue { title: title.clone(), text: text.clone() },
+                ActivityEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
+            });
+        });
+        self.activity = Some((view, events));
+    }
+
+    pub fn activity(&self) -> Option<&Entity<ActivityView>> {
+        self.activity.as_ref().map(|a| &a.0)
+    }
+
+    /// Whether this is an ordinary tab, with SQL in it.
+    pub fn has_text(&self) -> bool {
+        self.rows.is_none() && self.activity.is_none()
+    }
+
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
+        if let Some(a) = self.activity().cloned() {
+            a.update(cx, |a, cx| a.focus(window, cx));
+            return;
+        }
         if let Some(r) = self.rows().cloned() {
             r.update(cx, |r, cx| r.focus(window, cx));
             return;
@@ -618,7 +650,7 @@ impl QueryTab {
             GridEvent::Changed => cx.emit(TabEvent::Changed),
             GridEvent::Failed(text) => cx.emit(TabEvent::Notice { text: text.clone(), error: true }),
             GridEvent::Note(text) => cx.emit(TabEvent::Notice { text: text.clone(), error: false }),
-            GridEvent::Edited => {}
+            GridEvent::Edited | GridEvent::Moved => {}
             GridEvent::Open { title, text } if text.trim_start_matches('\u{feff}').trim_start().starts_with("<ShowPlanXML") => {
                 cx.emit(TabEvent::OpenPlan { title: title.clone(), text: text.clone() });
             }
@@ -677,6 +709,13 @@ impl QueryTab {
     }
 
     pub fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // There F5 and the button read again.
+        if let Some(r) = self.rows().cloned() {
+            return r.update(cx, |r, cx| r.read(window, cx));
+        }
+        if let Some(a) = self.activity().cloned() {
+            return a.update(cx, |a, cx| a.read(window, cx));
+        }
         self.request(self.selected(cx), window, cx);
     }
 
@@ -1530,6 +1569,16 @@ fn break_pressed() -> bool {
 
 impl Render for QueryTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(a) = self.activity().cloned() {
+            let (read, end) = (a.clone(), a.clone());
+            return div()
+                .size_full()
+                .key_context("Query")
+                .on_action(move |_: &Execute, window, cx| read.update(cx, |a, cx| a.read(window, cx)))
+                .on_action(move |_: &EndSession, window, cx| end.update(cx, |a, cx| a.end(window, cx)))
+                .child(a)
+                .into_any_element();
+        }
         if let Some(r) = self.rows().cloned() {
             let (read, apply, discard) = (r.clone(), r.clone(), r.clone());
             return div()

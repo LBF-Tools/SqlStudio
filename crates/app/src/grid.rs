@@ -62,9 +62,43 @@ pub enum GridEvent {
     Note(String),
     /// Changes were made, undone or discarded.
     Edited,
+    /// Another cell is chosen.
+    Moved,
 }
 
 impl EventEmitter<GridEvent> for Grid {}
+
+/// Which rows to show, in which order, and what to look for in them.
+struct Wanted {
+    filters: Vec<Filter>,
+    sort: Option<Sort>,
+    find: Option<Filter>,
+}
+
+impl Wanted {
+    fn is_nothing(&self) -> bool {
+        self.filters.is_empty() && self.sort.is_none() && self.find.is_none()
+    }
+
+    /// The rows in their order, unless that is the one of the server, and the
+    /// places of those that match the search.
+    fn work_out(mut self, set: &ResultSet, stop: &AtomicBool) -> std::io::Result<(Option<Vec<u32>>, Vec<u32>)> {
+        let plain = self.filters.is_empty() && self.sort.is_none();
+        let order = if plain { None } else { Some(arrange(set, &self.filters, self.sort, stop)?) };
+        let Some(find) = self.find else { return Ok((order, vec![])) };
+        self.filters.push(find);
+        // The same order with fewer rows, so each match lies further down.
+        let mut matches = arrange(set, &self.filters, self.sort, stop)?;
+        if let Some(order) = &order {
+            let mut at = 0;
+            for m in &mut matches {
+                at += order[at..].iter().position(|r| r == m).unwrap_or(0);
+                *m = at as u32;
+            }
+        }
+        Ok((order, matches))
+    }
+}
 
 /// Tells background work that nobody waits for it any more.
 type Stop = Arc<AtomicBool>;
@@ -104,6 +138,8 @@ pub struct Grid {
     focus: FocusHandle,
     /// Only when the rows can be edited.
     edits: Option<editing::Edits>,
+    /// The rows are sessions of a server, which can be ended.
+    pub of_sessions: bool,
     /// How often it was drawn.
     #[cfg(test)]
     pub drawn: usize,
@@ -132,6 +168,7 @@ impl Grid {
             bounds: Rc::default(),
             focus: cx.focus_handle(),
             edits: None,
+            of_sessions: false,
             #[cfg(test)]
             drawn: 0,
         }
@@ -144,6 +181,48 @@ impl Grid {
     /// The rows as sorted and filtered now.
     pub fn view(&self) -> &View {
         &self.view
+    }
+
+    /// The chosen row, as counted in the result set.
+    pub fn chosen(&self) -> Option<u64> {
+        self.anchor.map(|_| self.head.0).filter(|r| *r < self.view.rows()).map(|r| self.view.row(r))
+    }
+
+    /// More than one cell is selected, or is about to be.
+    pub fn is_selecting(&self) -> bool {
+        self.drag.is_some() || self.selection().is_some_and(|a| a.rows.start() != a.rows.end() || a.columns.start() != a.columns.end())
+    }
+
+    /// Shows newer rows with the same columns. Sorting, filters, widths and the
+    /// place stay. The chosen cell stays with its row, which `same` finds among
+    /// the new ones. Only for few rows, because nothing here waits.
+    pub fn replace(&mut self, set: Arc<ResultSet>, same: impl Fn(u64) -> Option<u64>, cx: &mut Context<Self>) {
+        let chosen = self.chosen().and_then(same);
+        for work in [self.arranging.take(), self.summing.take()].into_iter().flatten() {
+            work.store(true, Relaxed);
+        }
+        self.summary = None;
+        // Without rows there was nothing to fit the columns to.
+        self.measured &= self.set.rows() > 0;
+        self.set = set;
+        self.view = View::new(self.set.clone());
+        match self.wanted().work_out(&self.set, &Stop::default()) {
+            Ok((order, matches)) => {
+                if let Some(o) = order {
+                    self.view = View::arranged(self.set.clone(), Arc::new(o));
+                }
+                if let Some(f) = &mut self.finder {
+                    f.matches = matches;
+                }
+            }
+            Err(e) => cx.emit(GridEvent::Failed(format!("The rows could not be sorted or filtered: {e}"))),
+        }
+        let column = self.head.1;
+        let at = chosen.and_then(|r| (0..self.view.rows()).find(|i| self.view.row(*i) == r));
+        (self.anchor, self.head) = (at.map(|r| (r, column)), (at.unwrap_or(0), column));
+        self.clamp();
+        cx.emit(GridEvent::Changed);
+        cx.notify();
     }
 
     /// All rows are here now, so a search typed earlier can start.
@@ -323,37 +402,15 @@ impl Grid {
         if let Some(old) = self.arranging.take() {
             old.store(true, Relaxed);
         }
-        let mut filters = self.filters.clone();
-        let search = self.finder.as_ref().filter(|f| !f.text.is_empty());
-        let find = search.map(|f| Filter { column: None, test: Test::Contains(f.text.clone()) });
-        let only = search.is_some_and(|f| f.only);
-        if let (true, Some(f)) = (only, find.clone()) {
-            filters.push(f);
-        }
-        let plain = filters.is_empty() && self.sort.is_none();
-        let find = find.filter(|_| !only);
-        if plain && find.is_none() {
+        let wanted = self.wanted();
+        if wanted.is_nothing() {
             self.arranged(None, vec![], cx);
             return;
         }
         let stop = Stop::default();
         self.arranging = Some(stop.clone());
-        let (set, sort, mine) = (self.set.clone(), self.sort, stop.clone());
-        let work = cx.background_executor().spawn(async move {
-            let order = if plain { None } else { Some(arrange(&set, &filters, sort, &stop)?) };
-            let Some(find) = find else { return Ok((order, vec![])) };
-            filters.push(find);
-            // The same order with fewer rows, so each match lies further down.
-            let mut matches = arrange(&set, &filters, sort, &stop)?;
-            if let Some(order) = &order {
-                let mut at = 0;
-                for m in &mut matches {
-                    at += order[at..].iter().position(|r| r == m).unwrap_or(0);
-                    *m = at as u32;
-                }
-            }
-            std::io::Result::Ok((order, matches))
-        });
+        let (set, mine) = (self.set.clone(), stop.clone());
+        let work = cx.background_executor().spawn(async move { wanted.work_out(&set, &stop) });
         cx.spawn(async move |this, cx| {
             let done = work.await;
             let _ = this.update(cx, |g, cx| {
@@ -373,6 +430,17 @@ impl Grid {
         .detach();
         cx.emit(GridEvent::Changed);
         cx.notify();
+    }
+
+    fn wanted(&self) -> Wanted {
+        let mut filters = self.filters.clone();
+        let search = self.finder.as_ref().filter(|f| !f.text.is_empty());
+        let find = search.map(|f| Filter { column: None, test: Test::Contains(f.text.clone()) });
+        let only = search.is_some_and(|f| f.only);
+        if let (true, Some(f)) = (only, find.clone()) {
+            filters.push(f);
+        }
+        Wanted { filters, sort: self.sort, find: find.filter(|_| !only) }
     }
 
     fn arranged(&mut self, order: Option<Vec<u32>>, matches: Vec<u32>, cx: &mut Context<Self>) {
@@ -433,7 +501,10 @@ impl Grid {
             return None;
         }
         let value = self.now((row, column)).unwrap_or_else(|_| Some("not readable".into()));
-        let value = value.map_or("NULL".into(), |v| if v.is_empty() { "empty".into() } else { v.chars().take(500).collect::<String>() });
+        let value = value.map_or_else(
+            || if self.of_sessions { "empty" } else { "NULL" }.into(),
+            |v| if v.is_empty() { "empty".into() } else { v.chars().take(500).collect::<String>() },
+        );
         let name = shown_name(&self.set.columns()[column].name);
         let y = HEAD + (row as f64 - self.row as f64) as f32 * ROW - self.offset;
         let (x, w) = (self.gutter() + (self.edges[column] - self.x) as f32, (self.edges[column + 1] - self.edges[column]) as f32);
@@ -533,6 +604,7 @@ impl Grid {
         if self.summary.take().is_some() {
             cx.emit(GridEvent::Changed);
         }
+        cx.emit(GridEvent::Moved);
         let Some(area) = self.selection().filter(|a| a.rows.end() > a.rows.start() || a.columns.end() > a.columns.start()) else { return };
         // Totals of values that are about to change would only confuse.
         if self.edits.is_some() {
@@ -842,7 +914,9 @@ impl Grid {
 
     fn menu(&self, menu: PopupMenu) -> PopupMenu {
         let (arrange, changed) = (self.can_arrange(), self.sort.is_some() || !self.filters.is_empty() || self.view.is_arranged());
-        menu.action_context(self.focus.clone())
+        let menu = menu.action_context(self.focus.clone());
+        let menu = if self.of_sessions { menu.menu("End the session...", Box::new(EndSession)).separator() } else { menu };
+        let menu = menu
             .menu("Copy", Box::new(Copy))
             .menu("Copy with headers", Box::new(CopyWithHeaders))
             .menu("Copy as CSV", Box::new(CopyCsv))
@@ -858,8 +932,11 @@ impl Grid {
             .menu_with_enable("Sort descending", Box::new(SortDescending), arrange)
             .menu_with_enable("Show only this value", Box::new(KeepValue), arrange)
             .menu_with_enable("Hide this value", Box::new(DropValue), arrange)
-            .menu_with_enable("Clear sorting and filters", Box::new(ShowAllRows), changed)
-            .separator()
+            .menu_with_enable("Clear sorting and filters", Box::new(ShowAllRows), changed);
+        if self.of_sessions {
+            return menu;
+        }
+        menu.separator()
             .menu("Export to CSV...", Box::new(ExportCsv))
             .menu("Export to Excel...", Box::new(ExportExcel))
             .menu("Export to JSON...", Box::new(ExportJson))
@@ -906,6 +983,7 @@ impl Render for Grid {
             sideways: self.thumb_h(),
             view: self.room(),
             focused: self.focus.is_focused(window),
+            quiet: self.of_sessions,
             glyphs,
         };
         let bounds = self.bounds.clone();
@@ -1045,6 +1123,8 @@ struct Painter {
     sideways: Option<Thumb>,
     view: (f32, f32),
     focused: bool,
+    /// These are no values of a table, so nothing is just nothing.
+    quiet: bool,
     glyphs: Rc<Glyphs>,
 }
 
@@ -1134,7 +1214,7 @@ impl Painter {
                         window.paint_quad(fill(b, mark.opacity(0.35)).corner_radii(px(2.0)));
                     }
                     let (s, color) = match state {
-                        Cell::Null => ("NULL", dim),
+                        Cell::Null => (if self.quiet { "" } else { "NULL" }, dim),
                         Cell::Unreadable => ("(could not be read)", dim),
                         _ => (one_line(&mut text), fore),
                     };

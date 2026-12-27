@@ -47,6 +47,14 @@ Choose **Edit rows...** on a table. Type into a cell, or press F2 to change what
 
 Nothing is sent until you press Ctrl+S, look at the SQL and choose Apply. If somebody else has changed one of the rows, nothing is written and you see the difference.
 
+## See what a server is doing
+
+**View > Activity of the server** (Ctrl+Alt+A), or a right click on a server in the tree, lists its sessions. Whoever holds up others is on top, followed by those who wait. **Waiting** shows only them, and **Busy** leaves out connections that do nothing.
+
+Choose a session to see its SQL. The statement that runs now is marked, and "Sent as" shows what the program really sent. **End session...** asks first; an open transaction of that session is rolled back.
+
+The list is read every 5 seconds while you can see it, and waits while several cells are selected, so that you can copy them. Seeing the sessions of others needs the permission VIEW SERVER STATE, and ending them ALTER ANY CONNECTION.
+
 ## Settings
 
 File > Settings file opens a text file with every setting. Changes work as soon as you save. Set `"theme"` to `"dark"`, `"light"` or `"contrast"`. Any command can have another shortcut under `"keys"`.

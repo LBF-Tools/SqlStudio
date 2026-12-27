@@ -1,5 +1,5 @@
 //! Runs against a real server: `TEST_SQL_SERVER`, or the project's LocalDB.
-use meta::{Catalog, Generate, How, Kind, Object, Progress, Server};
+use meta::{Activity, Catalog, Generate, How, Kind, Object, Progress, Server, Session, SessionText};
 use results::ResultSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -346,6 +346,9 @@ async fn older_servers_get_queries_they_understand() {
         let script = generate(&s, &a.name, Generate { data: true, drop: true }).await;
         assert!(script.contains("CREATE TABLE [sales].[Orders]"), "{major}");
         assert_eq!(script.contains("SYSTEM_VERSIONING = ON"), major >= 13, "{major}");
+        let me = s.activity().await.unwrap().sessions.first().cloned().unwrap();
+        let text = s.session_text(&me).await.unwrap();
+        assert!(major >= 13 || text.is_none_or(|t| t.sent.is_none()), "{major}");
     }
     a.run("SELECT 1").await;
     a.drop().await;
@@ -501,5 +504,89 @@ async fn a_database_being_changed_does_not_hide_the_others() {
     assert!(all.unwrap().iter().any(|d| d.name == name), "the list is there");
     println!("listed in {took:?}");
     user.close().await;
+    db.drop().await;
+}
+
+/// One of ours, by the number the server gave it.
+async fn number(c: &mut Connection) -> i32 {
+    let e = c.run_quietly("SELECT @@SPID", &Cancel::default()).await.unwrap();
+    let Some(Event::Results(s)) = e.into_iter().find(|e| matches!(e, Event::Results(_))) else { panic!("no number") };
+    s.full_text(0, 0).unwrap().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn whoever_holds_up_others_is_seen_and_can_be_ended() {
+    let mut db = Db::new().await;
+    db.run("CREATE TABLE dbo.T (Id int PRIMARY KEY, n int); INSERT dbo.T VALUES (1, 0);").await;
+    let s = Server::new(options("master"), None);
+    let connect = async || Connection::connect(&options(&db.name), &Cancel::default(), |_| {}).await.unwrap();
+    let (mut a, mut b, mut c) = (connect().await, connect().await, connect().await);
+    let (first, second, third) = (number(&mut a).await, number(&mut b).await, number(&mut c).await);
+    a.run_quietly("BEGIN TRAN; UPDATE dbo.T SET n = 1;", &Cancel::default()).await.unwrap();
+    // More than letters, so that the places are not simply bytes.
+    let sql = "DECLARE @a nvarchar(9) = N'é🙂';\nUPDATE dbo.T SET n = 2 WHERE Id = (SELECT MIN(Id) FROM dbo.T);\nSELECT 'after' AS a;";
+    let waiting = tokio::spawn(async move {
+        let r = b.run_quietly(sql, &Cancel::default()).await;
+        (b, r)
+    });
+    let mut seen = Activity::default();
+    for _ in 0..200 {
+        seen = s.activity().await.unwrap();
+        if seen.sessions.iter().any(|x| x.id == second && x.blocked_by == first) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(seen.sees_all && seen.may_end);
+    let at = |id| seen.sessions.iter().position(|x| x.id == id).unwrap_or_else(|| panic!("{id} is not in {seen:#?}"));
+    assert_eq!(at(second), at(first) + 1, "who waits comes right after whom it waits for");
+    let (x, y) = (seen.sessions[at(first)].clone(), seen.sessions[at(second)].clone());
+    assert_eq!((x.blocks, x.blocked_by, x.open_transactions, x.elapsed_ms), (1, 0, 1, None));
+    assert!(x.statement.starts_with("BEGIN TRAN"), "{x:?}");
+    assert_eq!((y.blocked_by, y.blocks, y.status.as_str(), y.command.as_str()), (first, 0, "suspended", "UPDATE"));
+    assert!(y.wait.starts_with("LCK_M_") && y.elapsed_ms.is_some() && y.database == db.name, "{y:?}");
+    assert!(y.statement.starts_with("UPDATE"), "{y:?}");
+    // The one that asks is not in the list, and neither are the server's own.
+    assert!(seen.sessions.iter().all(|x| x.id > 50 && !x.user.is_empty()));
+
+    let text = s.session_text(&y).await.unwrap().unwrap();
+    assert_eq!(text.text, sql);
+    assert_eq!(&sql[text.statement.clone().unwrap()], "UPDATE dbo.T SET n = 2 WHERE Id = (SELECT MIN(Id) FROM dbo.T)");
+    assert!(!text.cut && text.sent.is_none(), "{text:?}");
+    // The server puts parameters in place of values. What was sent has them.
+    let simple = "UPDATE dbo.T SET n = 3 WHERE Id = 1";
+    let also = tokio::spawn(async move { c.run_quietly(simple, &Cancel::default()).await.map(|_| c) });
+    let mut text = SessionText::default();
+    for _ in 0..200 {
+        let now = s.activity().await.unwrap();
+        if let Some(z) = now.sessions.iter().find(|z| z.id == third && z.blocked_by != 0) {
+            assert_eq!(now.sessions.iter().find(|x| x.id == first).unwrap().blocks, 2, "also those who wait behind others");
+            text = s.session_text(z).await.unwrap().unwrap();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(text.text.contains("@1") && text.sent.as_deref() == Some(simple), "{text:?}");
+    let idle = s.session_text(&x).await.unwrap().unwrap();
+    assert!(idle.statement.is_none() && idle.transaction_since.is_some(), "{idle:?}");
+
+    // The number alone is not enough: it may belong to somebody else by now.
+    let other = Session { since: "2020-01-01 00:00:00.000".into(), ..x.clone() };
+    let e = s.end_session(&other).await.unwrap_err().to_string();
+    assert!(e.contains("not there any more"), "{e}");
+    assert_eq!(s.session_text(&other).await.unwrap(), None);
+    assert_eq!(number(&mut a).await, first, "it is still there");
+
+    s.end_session(&x).await.unwrap();
+    let (mut b, done) = waiting.await.unwrap();
+    done.unwrap();
+    also.await.unwrap().unwrap().close().await;
+    assert!(a.run_quietly("SELECT 1", &Cancel::default()).await.is_err());
+    let n = b.run_quietly("SELECT n FROM dbo.T", &Cancel::default()).await.unwrap();
+    let Some(Event::Results(set)) = n.into_iter().find(|e| matches!(e, Event::Results(_))) else { panic!("no rows") };
+    assert!(matches!(set.full_text(0, 0).unwrap().as_deref(), Some("2" | "3")), "the first change was undone, the others made");
+    let e = s.end_session(&x).await.unwrap_err().to_string();
+    assert!(e.contains("not there any more"), "{e}");
+    b.close().await;
     db.drop().await;
 }

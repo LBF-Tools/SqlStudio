@@ -3,6 +3,7 @@
 //! [`Server`] reads over background connections, so nothing here disturbs a
 //! query tab. Older servers get queries without the columns they lack.
 
+mod activity;
 mod builtin;
 mod catalog;
 mod check;
@@ -17,6 +18,7 @@ mod snapshot;
 mod types;
 mod version;
 
+pub use activity::{Activity, Session, SessionText, Show, session_rows};
 pub use catalog::{Catalog, ColumnInfo, Hit, Kind, Object, Relation};
 pub use check::Mistake;
 pub use complete::{Suggestion, Suggestions, What, World, expand_star, suggest};

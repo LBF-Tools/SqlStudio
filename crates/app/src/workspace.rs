@@ -278,8 +278,8 @@ impl Workspace {
 
     fn choose_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.current().cloned() else { return };
-        if tab.read(cx).rows().is_some() {
-            notice("This tab belongs to one table. Open another one from the tree.".into(), false, window, cx);
+        if !tab.read(cx).has_text() {
+            notice(belongs(tab.read(cx)).into(), false, window, cx);
             return;
         }
         let Some(login) = tab.read(cx).login.clone().filter(|l| !l.lacks_password()) else {
@@ -385,6 +385,38 @@ impl Workspace {
         }
         self.keep_soon(cx);
         cx.notify();
+    }
+
+    /// Shows what a server is doing: the one chosen in the tree if the keyboard is
+    /// there, or that of the current tab. There is one such tab for each server.
+    fn show_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let login = self.explorer.read(cx).server_at_hand(window, cx).or_else(|| self.current().and_then(|t| t.read(cx).login.clone()));
+        let Some(login) = login else {
+            notice("Connect to a server first.".into(), false, window, cx);
+            return;
+        };
+        let same = |t: &Entity<QueryTab>| {
+            let t = t.read(cx);
+            let there = t.login.as_ref().filter(|_| t.activity().is_some()).map(|l| &l.profile);
+            there.is_some_and(|p| p.server.eq_ignore_ascii_case(&login.profile.server) && p.user == login.profile.user)
+        };
+        if let Some(i) = self.tabs.iter().position(same) {
+            self.activate(i, window, cx);
+            return;
+        }
+        if login.lacks_password() {
+            self.show_form(self.current().cloned(), window, cx);
+            return;
+        }
+        let tab = self.make_tab(String::new(), window, cx);
+        tab.update(cx, |t, cx| {
+            t.title = format!("Activity of {}", login.profile.server).into();
+            let server = Server::new(login.options(""), None);
+            t.set_login(login);
+            t.show_activity(server, window, cx);
+        });
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, window, cx);
     }
 
     /// Another tab with the same connection.
@@ -623,6 +655,10 @@ impl Workspace {
             r.update(cx, |r, cx| r.preview(window, cx));
             return;
         }
+        if !tab.read(cx).has_text() {
+            notice("There is nothing to save here. Ctrl+C copies what is selected.".into(), false, window, cx);
+            return;
+        }
         let t = tab.read(cx);
         if let Some(f) = t.file.clone().filter(|_| !rename) {
             if !f.changed_outside() {
@@ -782,8 +818,8 @@ impl Workspace {
     #[expect(clippy::type_complexity, reason = "used twice, right above")]
     fn tabs_to_keep(&self, cx: &App) -> Option<(Arc<Mutex<Drafts>>, Vec<(Draft, gpui_kit::component::Rope)>)> {
         let drafts = self.drafts.clone()?;
-        // Rows are not kept: they would be out of date by then.
-        let tabs = self.tabs.iter().enumerate().filter(|(_, t)| t.read(cx).rows().is_none()).map(|(i, tab)| {
+        // Rows and sessions are not kept: they would be out of date by then.
+        let tabs = self.tabs.iter().enumerate().filter(|(_, t)| t.read(cx).has_text()).map(|(i, tab)| {
             let t = tab.read(cx);
             let e = t.editor.read(cx);
             let connection = t.login.as_ref().map(|l| Profile { database: t.database.clone(), ..l.profile.clone() });
@@ -871,8 +907,9 @@ impl Workspace {
         let tab = self.current().map(|t| t.read(cx));
         let status = tab.map(|t| t.status);
         let busy = status == Some(Status::Running) || tab.is_some_and(|t| t.exporting().is_some());
-        let database =
-            tab.filter(|t| t.login.is_some()).map(|t| if t.database.is_empty() { "Default database".into() } else { t.database.clone() });
+        let database = tab
+            .filter(|t| t.login.is_some() && t.activity().is_none())
+            .map(|t| if t.database.is_empty() { "Default database".into() } else { t.database.clone() });
         let act = |id: &'static str, tip: &'static str| Button::new(id).label(id).tooltip(tip).small().ghost();
         div()
             .flex()
@@ -966,6 +1003,7 @@ impl Workspace {
         let Some(tab) = self.current() else { return bar.child("Not connected") };
         let t = tab.read(cx);
         let exporting = t.exporting().or_else(|| t.rows().map(|r| r.read(cx).status(cx)));
+        let exporting = exporting.or_else(|| t.activity().map(|a| a.read(cx).status(cx)));
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -993,6 +1031,15 @@ impl Workspace {
             .children(user)
             .children(t.login.as_ref().map(|l| format!("{}{}", l.profile.server, version.map(|v| format!(" ({v})")).unwrap_or_default())))
             .children(encrypted)
+    }
+}
+
+/// Why a tab without SQL cannot have another connection or database.
+fn belongs(t: &QueryTab) -> &'static str {
+    if t.rows().is_some() {
+        "This tab belongs to one table. Open another one from the tree."
+    } else {
+        "This tab is about the whole server. Open another one from the tree."
     }
 }
 
@@ -1049,8 +1096,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &NewConnection, window, cx| w.show_form(None, window, cx)))
             .on_action(cx.listener(|w, _: &ChangeConnection, window, cx| {
                 if let Some(t) = w.current().cloned() {
-                    if t.read(cx).rows().is_some() {
-                        notice("This tab belongs to one table. Open another one from the tree.".into(), false, window, cx);
+                    if !t.read(cx).has_text() {
+                        notice(belongs(t.read(cx)).into(), false, window, cx);
                     } else if t.read(cx).status == Status::Running {
                         notice("Wait until the query has finished to change the connection.".into(), false, window, cx);
                     } else {
@@ -1118,6 +1165,7 @@ impl Render for Workspace {
                 let on = !Shared::settings(cx).object_explorer;
                 w.show_explorer(on, window, cx);
             }))
+            .on_action(cx.listener(|w, _: &ShowActivity, window, cx| w.show_activity(window, cx)))
             .on_action(cx.listener(|w, _: &FindObject, window, cx| {
                 if !Shared::settings(cx).object_explorer {
                     w.show_explorer(true, window, cx);
@@ -2721,6 +2769,161 @@ mod tests {
         set_text(&w, ":setvar x 1\nselect   2", cx);
         press("ctrl-k ctrl-d", cx);
         assert_eq!(text(&w, cx), ":setvar x 1\nselect   2");
+    }
+
+    /// Runs in the current tab without waiting for the end.
+    fn start_running(w: &Entity<Workspace>, sql: &str, cx: &mut VisualTestContext) {
+        set_text(w, sql, cx);
+        cx.dispatch_action(Execute);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn sessions_are_watched_and_ended(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        // One tab holds a lock, another waits for it.
+        run(&w, "BEGIN TRAN; UPDATE dbo.Orders SET Customer = N'x' WHERE Id > 0;\nSELECT @@SPID AS a", cx);
+        let first: i32 = answer(&w, cx).parse().unwrap();
+        let holder = tab(&w, cx);
+        cx.simulate_keystrokes("ctrl-n");
+        wait(&w, cx, |w, cx| w.tabs.len() == 2 && w.tabs[1].read(cx).status == Status::Ready);
+        let waiter = tab(&w, cx);
+        run(&w, &format!("USE {name}; SELECT @@SPID AS a"), cx);
+        let second: i32 = answer(&w, cx).parse().unwrap();
+        let sql = "SELECT 1 AS before;\nDELETE dbo.Orders WHERE Id > (SELECT MIN(Id) FROM dbo.Orders)";
+        start_running(&w, sql, cx);
+
+        cx.simulate_keystrokes("ctrl-alt-a");
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 3);
+        let view = tab(&w, cx).read_with(cx, |t, _| t.activity().cloned().unwrap());
+        // It reads again until the lock is there. Other tests are busy too.
+        let place = |cx: &VisualTestContext, id: i32| view.read_with(cx, |a, _| a.shown().iter().position(|s| s.id == id));
+        let begun = Instant::now();
+        loop {
+            wait(&w, cx, |w, cx| w.tabs[2].read(cx).activity().is_some_and(|a| !a.read(cx).is_reading()));
+            if view.read_with(cx, |a, _| a.shown().iter().any(|s| s.id == second && s.blocked_by == first)) {
+                break;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(60), "nobody waited");
+            cx.simulate_keystrokes("f5");
+        }
+        assert_eq!(place(cx, second), place(cx, first).map(|i| i + 1));
+        assert!(cx.debug_bounds("blocking").is_some(), "it says who holds up others");
+        let status = view.read_with(cx, |a, cx| a.status(cx));
+        assert!(status.contains("waiting for others. Updated every 5 seconds"), "{status}");
+
+        // Its SQL, with the statement that waits.
+        click_on_id(&view, second, cx);
+        wait(&w, cx, |w, cx| !w.tabs[2].read(cx).activity().unwrap().read(cx).shown_sql(cx).0.is_empty());
+        let shown = view.read_with(cx, |a, cx| a.shown_sql(cx));
+        assert_eq!((shown.0.as_str(), shown.1.as_str()), (sql, sql.lines().nth(1).unwrap()));
+
+        // Newer rows leave the choice where it is, also in another order.
+        let grid = view.read_with(cx, |a, _| a.grid().cloned().unwrap());
+        let chosen = |cx: &VisualTestContext| {
+            let row = grid.read_with(cx, |g, _| g.chosen());
+            row.map(|r| view.read_with(cx, |a, _| a.shown()[r as usize].id))
+        };
+        // The keyboard stays in the list while the SQL below changes.
+        cx.simulate_keystrokes("up");
+        assert_eq!(chosen(cx), Some(first), "one row further up");
+        cx.dispatch_action(SortDescending);
+        wait(&w, cx, |w, cx| w.tabs[2].read(cx).activity().unwrap().read(cx).grid().unwrap().read(cx).view().is_arranged());
+        click_on_id(&view, second, cx);
+        assert_eq!(chosen(cx), Some(second));
+        cx.simulate_keystrokes("f5");
+        wait(&w, cx, |w, cx| !w.tabs[2].read(cx).activity().unwrap().read(cx).is_reading());
+        assert_eq!(chosen(cx), Some(second));
+        assert!(grid.read_with(cx, |g, _| g.view().is_arranged()), "still sorted");
+
+        // The same key goes to the same tab.
+        cx.simulate_keystrokes("ctrl-tab ctrl-alt-a");
+        assert_eq!(w.read_with(cx, |w, _| (w.tabs.len(), w.active)), (3, 2));
+
+        // Nothing ends without a yes.
+        click_on_id(&view, first, cx);
+        assert_eq!(chosen(cx), Some(first));
+        for (keys, ends) in [("enter", false), ("tab enter", true)] {
+            let button = cx.debug_bounds("end-session").unwrap().center();
+            cx.simulate_click(button, Modifiers::none());
+            wait_for_dialog(cx);
+            press(keys, cx);
+            cx.run_until_parked();
+            if !ends {
+                assert_eq!(waiter.read_with(cx, |t, _| t.status), Status::Running, "the other still waits");
+            }
+        }
+        wait(&w, cx, |w, cx| w.tabs[1].read(cx).status == Status::Ready);
+        wait(&w, cx, |w, cx| w.tabs[0].read(cx).status == Status::Offline);
+        assert!(!holder.read_with(cx, |t, _| t.in_transaction));
+
+        // It has nothing to save, and closes without a question.
+        cx.simulate_keystrokes("ctrl-w");
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 2);
+        w.update_in(cx, |w, window, cx| w.activate(1, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn sessions_are_only_read_while_somebody_can_see_them(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 1", false, cx);
+        cx.simulate_keystrokes("ctrl-alt-a");
+        let view = tab(&w, cx).read_with(cx, |t, _| t.activity().cloned().unwrap());
+        let ready = |w: &Workspace, cx: &App| !w.tabs[1].read(cx).activity().unwrap().read(cx).is_reading();
+        // Time goes on, and the server may answer.
+        let after = |seconds: u64, cx: &mut VisualTestContext| {
+            for _ in 0..seconds / 5 {
+                cx.executor().advance_clock(Duration::from_secs(5));
+                wait(&w, cx, ready);
+            }
+            view.read_with(cx, |a, _| a.reads)
+        };
+        wait(&w, cx, ready);
+        let start = after(0, cx);
+        assert!(after(20, cx) >= start + 4, "every 5 seconds");
+        // Behind another tab it looks once more at most.
+        cx.simulate_keystrokes("ctrl-tab");
+        let hidden = after(5, cx);
+        assert_eq!(after(60, cx), hidden);
+        cx.simulate_keystrokes("ctrl-tab");
+        assert!(after(10, cx) > hidden, "it goes on when it can be seen again");
+        // Rows about to be copied stay.
+        let area = cx.debug_bounds("grid-cells").unwrap().origin;
+        cx.simulate_click(area + point(px(60.0), px(37.0)), Modifiers::none());
+        cx.simulate_keystrokes("shift-right");
+        let selected = after(0, cx);
+        assert_eq!(after(30, cx), selected);
+        assert!(view.read_with(cx, |a, cx| a.status(cx)).ends_with("Waits while several cells are selected"));
+    }
+
+    #[gpui::test]
+    fn a_server_that_refuses_is_not_asked_again_and_again(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 1", false, cx);
+        let mut nowhere = server();
+        // Nobody listens there. With a wrong password this would lock accounts.
+        (nowhere.server, nowhere.connect_timeout) = ("127.0.0.1,9".into(), 3);
+        tab(&w, cx).update_in(cx, |t, window, cx| t.show_activity(Server::new(nowhere, None), window, cx));
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        let view = tab(&w, cx).read_with(cx, |t, _| t.activity().cloned().unwrap());
+        wait(&w, cx, |w, cx| !w.tabs[0].read(cx).activity().unwrap().read(cx).is_reading());
+        for _ in 0..10 {
+            cx.executor().advance_clock(Duration::from_secs(5));
+            cx.run_until_parked();
+        }
+        assert_eq!(view.read_with(cx, |a, cx| (a.reads, a.status(cx))), (1, "The sessions could not be read".into()));
+        cx.simulate_keystrokes("f5");
+        assert_eq!(view.read_with(cx, |a, _| a.reads), 2, "only when somebody asks");
+    }
+
+    /// Clicks on a session wherever sorting has put it.
+    fn click_on_id(view: &Entity<crate::activity::ActivityView>, id: i32, cx: &mut VisualTestContext) {
+        let row = view.read_with(cx, |a, cx| {
+            let v = a.grid().unwrap().read(cx).view().clone();
+            (0..v.rows()).find(|r| a.shown()[v.row(*r) as usize].id == id).unwrap()
+        });
+        let area = cx.debug_bounds("grid-cells").unwrap();
+        cx.simulate_click(area.origin + point(px(60.0), px(26.0 + 22.0 * row as f32 + 11.0)), Modifiers::none());
+        cx.run_until_parked();
     }
 
     #[gpui::test]

@@ -368,6 +368,21 @@ Left out on purpose:
 
 After 1.0, follow the list in PRODUCT.md.
 
+### After 1.0: activity view
+
+Begun before the release, because what is open in 1.0 waits for the user.
+
+- [x] Sessions with what they run and wait for; whoever holds up others first, followed by those who wait
+- [x] The SQL of a session with the running statement marked, and what the program really sent
+- [x] End a session, after a question. The time of its login is checked too, because numbers are used again
+- [x] Read every 5 seconds, only while somebody can see it, and not any more after an error: a wrong password would lock the account
+- [x] Without VIEW SERVER STATE it shows one's own sessions and says so
+
+Not checked yet:
+
+- [ ] A login without the permissions in the window itself. Its queries were tried with `EXECUTE AS LOGIN`, because LocalDB has no SQL logins
+- [ ] A server with hundreds of sessions
+
 ---
 
 ## 5. Risks
@@ -398,6 +413,8 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-27 | The activity uses the results grid, so sorting, filters, search and copying come with it. The grid can take newer rows and keeps the chosen session |
+| 2026-12-27 | `meta` looks for functions among the catalog views too, for `sys.dm_exec_input_buffer` |
 | 2026-12-27 | An estimate is compared with what really ran. Threads that share a scan below an exchange count as one, rows sent to every thread count once, and what a bitmap takes away is no wrong estimate |
 | 2026-12-27 | Two texts of a script cannot be compared, but what SMO says about a database and its copy can. Our own comparison only saw the views that somebody had thought of |
 | 2026-12-27 | An XML schema collection comes with a script for many objects. The script of a single table only names it, because others may use it too |
