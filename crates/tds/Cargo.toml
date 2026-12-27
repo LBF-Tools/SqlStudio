@@ -1,0 +1,18 @@
+[package]
+name = "tds"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "SQL Server connections. The only crate that names the driver."
+
+[dependencies]
+mssql-tds = "=0.5.0"
+results = { path = "../results" }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+uuid = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

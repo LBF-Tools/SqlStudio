@@ -1,0 +1,56 @@
+# User guide
+
+## Connect
+
+Type a server name and press Enter. `localhost`, `.\SQLEXPRESS`, `(localdb)\MSSQLLocalDB` and `server,1433` all work. You can also paste a connection string into the server box; it fills in the rest.
+
+- **Import connections...** below the list takes them from SQL Server Management Studio (`.regsrvr`), Azure Data Studio and Visual Studio Code. Passwords are not taken over.
+- A **production server** is shown in red, and statements that change every row ask first.
+- Passwords are kept in Windows Credential Manager, not in a file.
+
+## Write and run
+
+| Keys | What they do |
+|---|---|
+| F5 | Run everything, or the selection |
+| Ctrl+Enter | Run the statement at the caret |
+| Shift+Esc | Stop |
+| Ctrl+F5 | Check the syntax without running |
+| Ctrl+L, Ctrl+M | Show the estimated plan; include the actual plan in every run |
+| Ctrl+J | Suggest names and keywords |
+| Tab after `*` | Write out the columns |
+| F12 | Go to the definition of a name |
+| Ctrl+K, Ctrl+D | Format |
+| Ctrl+K, Ctrl+C / Ctrl+U | Comment and uncomment |
+| Ctrl+U | Change the database |
+| Ctrl+Shift+P | Every command, by name |
+
+Text that you have not saved is there again after a restart, also after a crash.
+
+Help > Reports about failures and every other command are also in the list of Ctrl+Shift+P. Blocks from BEGIN to END, brackets and long comments can be folded at the line numbers, and so can what lies between `--#region` and `--#endregion`.
+
+If a server restarts or the computer slept, the tab says that its connection was lost. The next F5 connects again. Temp tables, settings and open transactions are gone then, and nothing is ever sent a second time by itself.
+
+## Results
+
+Drag over cells to select them; totals appear at the bottom. Ctrl+C copies, and the right-click menu copies as CSV, JSON, INSERT and more. Double-click a column's name to sort, and use the menu to filter. Ctrl+F searches in the results.
+
+Exports to CSV, JSON and Excel are in the Results menu.
+
+## Find objects
+
+Ctrl+Shift+O searches tables, columns, procedures and everything else in the databases that are open. Right-click an object for scripts, its first rows, or to edit rows.
+
+## Edit rows
+
+Choose **Edit rows...** on a table. Type into a cell, or press F2 to change what is there. Ctrl+0 sets NULL, Ctrl+Delete marks rows for deletion, and the last line makes a new row.
+
+Nothing is sent until you press Ctrl+S, look at the SQL and choose Apply. If somebody else has changed one of the rows, nothing is written and you see the difference.
+
+## Settings
+
+File > Settings file opens a text file with every setting. Changes work as soon as you save. Set `"theme"` to `"dark"`, `"light"` or `"contrast"`. Any command can have another shortcut under `"keys"`.
+
+## Privacy
+
+The app talks to the servers you connect to. It asks for a new version only when you choose Help > Check for updates. If it fails, it writes a short report on this computer, without queries, results or passwords, and tells you where. Nothing is sent.

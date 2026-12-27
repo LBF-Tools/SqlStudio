@@ -1,0 +1,90 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["spikes", "tools", "vendor", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Token code works on index ranges; iterator chains would hide that.
+[workspace.lints.clippy]
+needless_range_loop = "allow"
+
+# Microsoft's driver with live server messages. See docs/M0_RESULTS.md.
+[patch.crates-io]
+mssql-tds = { path = "vendor/mssql-tds" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Debug information for the UI libraries makes every link slow.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# What people get, and what `bench` and `measure` look at. Takes longer to build
+# than `release`. Line numbers are for reading crash reports; `cargo xtask` keeps
+# them apart and strips the program.
+[profile.ship]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = false
+debug = "line-tables-only"
+
+# Pictures, installing and the like do not have to be fast.
+[profile.ship.package.exr]
+opt-level = "z"
+[profile.ship.package.html5ever]
+opt-level = "z"
+[profile.ship.package.image]
+opt-level = "z"
+[profile.ship.package.image-webp]
+opt-level = "z"
+[profile.ship.package.jiff]
+opt-level = "z"
+[profile.ship.package.markdown]
+opt-level = "z"
+[profile.ship.package.png]
+opt-level = "z"
+[profile.ship.package.resvg]
+opt-level = "z"
+[profile.ship.package.tiff]
+opt-level = "z"
+[profile.ship.package.tiny-skia]
+opt-level = "z"
+[profile.ship.package.usvg]
+opt-level = "z"
+[profile.ship.package.velopack]
+opt-level = "z"
+[profile.ship.package.zip]
+opt-level = "z"
+[profile.ship.package.zune-jpeg]
+opt-level = "z"
+[profile.ship.package.accesskit_consumer]
+opt-level = "z"
+[profile.ship.package.accesskit_windows]
+opt-level = "z"
+[profile.ship.package.fax]
+opt-level = "z"
+[profile.ship.package.fontdb]
+opt-level = "z"
+[profile.ship.package.harfrust]
+opt-level = "z"
+[profile.ship.package.read-fonts]
+opt-level = "z"
+[profile.ship.package.skrifa]
+opt-level = "z"
+[profile.ship.package.tiny-skia-path]
+opt-level = "z"
+[profile.ship.package.unicode-linebreak]
+opt-level = "z"
+[profile.ship.package.zune-inflate]
+opt-level = "z"

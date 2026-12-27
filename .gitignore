@@ -1,0 +1,7 @@
+target/
+tools/bin/
+bin/
+obj/
+build.log
+net.log
+*.exe

@@ -1,0 +1,19 @@
+[package]
+name = "meta"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "What is in a database: names, details, search and scripts. Knows nothing about the window."
+
+[dependencies]
+profiles = { path = "../profiles" }
+results = { path = "../results" }
+tds = { path = "../tds" }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tsql = { path = "../tsql" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

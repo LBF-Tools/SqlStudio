@@ -1,0 +1,29 @@
+//! What is in a database: names, details, search and scripts.
+//!
+//! [`Server`] reads over background connections, so nothing here disturbs a
+//! query tab. Older servers get queries without the columns they lack.
+
+mod builtin;
+mod catalog;
+mod check;
+mod complete;
+mod describe;
+mod details;
+mod generate;
+mod rows;
+mod script;
+mod server;
+mod snapshot;
+mod types;
+mod version;
+
+pub use catalog::{Catalog, ColumnInfo, Hit, Kind, Object, Relation};
+pub use check::Mistake;
+pub use complete::{Suggestion, Suggestions, What, World, expand_star, suggest};
+pub use describe::{Definition, Description, Signature, definition, describe, signature};
+pub use details::{Check, Column, Details, ForeignKey, Index, IndexKind, NamedText, Property, Trigger};
+pub use generate::{Generate, Progress};
+pub use rows::{quote, text_literal};
+pub use script::How;
+pub use server::{Database, Server};
+pub use version::Columns;
