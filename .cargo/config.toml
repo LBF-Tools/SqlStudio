@@ -1,0 +1,7 @@
+[alias]
+xtask = "run -q --manifest-path xtask/Cargo.toml --target-dir target/xtask --"
+
+[env]
+# GPUI compiles shaders with fxc.exe at build time. `cargo xtask setup` builds a stand-in,
+# so the Windows SDK is not required.
+GPUI_FXC_PATH = { value = "tools/bin/fxc.exe", relative = true }

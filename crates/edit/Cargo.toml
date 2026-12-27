@@ -1,0 +1,18 @@
+[package]
+name = "edit"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Changes rows of a table: which rows can be told apart, what is sent, and how it is applied or not at all."
+
+[dependencies]
+meta = { path = "../meta" }
+results = { path = "../results" }
+tds = { path = "../tds" }
+tsql = { path = "../tsql" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

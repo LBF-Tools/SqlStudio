@@ -1,0 +1,39 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "The window. The only crate that knows about GPUI."
+
+[dependencies]
+# The bundled SQL grammar stays off: see docs/M0_RESULTS.md.
+gpui-kit = "=1.1.0"
+edit = { path = "../edit" }
+local = { path = "../local" }
+# The editor takes its suggestions in these types.
+lsp-types = "0.97"
+meta = { path = "../meta" }
+plan = { path = "../plan" }
+profiles = { path = "../profiles" }
+results = { path = "../results" }
+serde_json = "1"
+session = { path = "../session" }
+tds = { path = "../tds" }
+tokio = { version = "1", features = ["sync"] }
+tsql = { path = "../tsql" }
+windows = { version = "0.101", features = [
+    "Win32_Networking_WinHttp",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+velopack = { version = "=1.2.161", features = ["public-utils"] }
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }
+
+[lints]
+workspace = true

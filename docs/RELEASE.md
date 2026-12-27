@@ -1,0 +1,28 @@
+# Making a release
+
+1. Set `version` in `Cargo.toml`.
+2. `cargo xtask check` has to pass, and so do `cargo xtask bench` and `cargo xtask measure` on a quiet computer.
+3. `cargo test -p app -- --ignored fifty_tabs --nocapture` (about 2 minutes; makes and removes its own LocalDB instance).
+4. `cargo xtask package` writes the installer to `target/installer`. It says so if the installer is over 20 MB. The first build takes about 15 minutes.
+5. Keep `target/symbols/<version>.exe`. Without it, crash reports of that version cannot be read: `cargo xtask where app+0x1234 app+0x5678`.
+6. Install it on a clean Windows and go through the list below.
+
+## Decisions that are still open
+
+| What | Where it goes |
+|---|---|
+| Name | `APP_NAME` in `crates/app/src/main.rs`; window, menus, installer and program file follow |
+| App ID | `APP_ID` in `crates/profiles/src/lib.rs`; data folder, stored passwords and installer follow. After the first release it cannot be changed without moving people's data |
+| Icon | `assets/app.ico` is used by the installer when it is there |
+| Certificate | `APP_SIGN`: the parameters for `signtool.exe` |
+| Where new versions are published | `APP_UPDATES`: an https address with the content of `target/installer`. Without it, "Check for updates" says that it cannot look |
+
+## By hand, on a clean Windows
+
+- Installs without administrator rights, starts, connects, and is gone after uninstalling (the data folder stays on purpose).
+- Narrator: read the connection screen, the tree, a result grid and a plan.
+- Everything can be done without a mouse.
+- A contrast theme of Windows is followed.
+- A second monitor with another scaling, and Remote Desktop.
+- Sleep for some minutes with a tab connected, then run a query.
+- A new version is found, downloaded and used after a restart.
