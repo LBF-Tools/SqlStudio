@@ -244,6 +244,7 @@ fn inside_node(d: &Document, e: usize, x: &Element, parent: &str, granted: Optio
             n.body = x.name.into();
             n.many_to_many = flag(d, e, "ManyToMany");
             n.adaptive = x.name == "AdaptiveJoin";
+            n.broadcast = d.get(e, "PartitioningType").is_some_and(|p| p == "Broadcast");
             // SSMS shows a lookup under its own name too.
             if flag(d, e, "Lookup") {
                 n.physical = "Key Lookup".into();
@@ -264,13 +265,14 @@ fn counters(d: &Document, e: usize, n: &mut Node) {
     let t = Thread {
         id: v("Thread").unwrap_or(0.0) as u32,
         rows: v("ActualRows").unwrap_or(0.0),
+        executions: v("ActualExecutions").unwrap_or(0.0),
         elapsed: v("ActualElapsedms").unwrap_or(0.0),
         cpu: v("ActualCPUms").unwrap_or(0.0),
     };
     a.has_time |= v("ActualElapsedms").is_some();
     a.rows += t.rows;
     a.rows_read += v("ActualRowsRead").unwrap_or(0.0);
-    a.executions += v("ActualExecutions").unwrap_or(0.0);
+    a.executions += t.executions;
     a.rebinds += v("ActualRebinds").unwrap_or(0.0);
     a.rewinds += v("ActualRewinds").unwrap_or(0.0);
     a.logical_reads += v("ActualLogicalReads").unwrap_or(0.0) + v("ActualLobLogicalReads").unwrap_or(0.0);

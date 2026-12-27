@@ -41,7 +41,7 @@ fn real_plans_are_understood() {
 
 const EXPECTED: &[(&str, &str)] = &[
     ("spill_plan", "14 | Sort 93% | Spill to tempdb, Wrong row estimate"),
-    ("parallel-skew", "6 | Clustered Index Scan 53% | Uneven threads, Reads far more than it needs, Wrong row estimate, Uneven threads"),
+    ("parallel-skew", "6 | Clustered Index Scan 53% | Wrong row estimate, Uneven threads, Reads far more than it needs, Uneven threads"),
     ("row-count-spool-slow", "16 | Table Scan 100% | Loop runs very often, Spill to tempdb, NOT IN with NULLs"),
     ("excellent-parallel-spill", "12 | Parallelism 51% | Exchange spill, Wrong row estimate, Exchange spill"),
     ("udf_plan", "11 | Compute Scalar 79% | Time in scalar functions, Runs on one thread, Wrong row estimate"),
@@ -69,6 +69,16 @@ const EXPECTED: &[(&str, &str)] = &[
     ("parallel_row_over_batch_plan", "5 | Hash Match 90% | Wrong row estimate"),
     ("multi_index_update_plan", "5 | Clustered Index Update 100% | "),
     ("exec_stored_procedure_plan", "12 |  | "),
+    // From other versions of SQL Server.
+    ("sql2008r2_broadcast", "16 | Clustered Index Scan 96% | Wrong row estimate"),
+    ("sql2012_window_spool", "11 | Sort 38% | "),
+    (
+        "sql2016_bitmaps",
+        "14 | Clustered Index Scan 98% | Wrong row estimate, Reads far more than it needs, Waited, Memory grant, Too much memory granted, Plan made for other values",
+    ),
+    ("sql2016_cursor", "5 |  | "),
+    ("sql2017_insert", "4 | Sort 64% | Spill to tempdb, No statistics"),
+    ("sql2019_missing_indexes", "24 | Table Scan 42% | Reads far more than it needs"),
 ];
 
 /// Wherever a file stops, what came before is there and nothing breaks.
@@ -102,6 +112,62 @@ fn plan_of(body: &str) -> String {
     format!(
         "<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" Build=\"99.0\"><BatchSequence><Batch><Statements><StmtSimple StatementId=\"1\" StatementText=\"x\"><QueryPlan>{body}</QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"
     )
+}
+
+/// An operator with its rows and executions on every thread.
+fn counted(id: usize, what: &str, estimated: u32, threads: &[(u32, u32)], attributes: &str, body: &str) -> String {
+    let (physical, logical) = what.split_once('/').unwrap_or((what, what));
+    let threads: String = threads
+        .iter()
+        .enumerate()
+        .map(|(i, (rows, runs))| {
+            format!("<RunTimeCountersPerThread Thread=\"{}\" ActualRows=\"{rows}\" ActualExecutions=\"{runs}\"/>", i + 1)
+        })
+        .collect();
+    let element = physical.replace(' ', "");
+    format!(
+        "<RelOp NodeId=\"{id}\" PhysicalOp=\"{physical}\" LogicalOp=\"{logical}\" EstimateRows=\"{estimated}\" Parallel=\"1\">\
+         <RunTimeInformation>{threads}</RunTimeInformation><{element} {attributes}>{body}</{element}></RelOp>"
+    )
+}
+
+/// The operators with a wrong estimate, and what is said about them.
+fn wrong_estimates(body: &str) -> Vec<(i32, String)> {
+    let p = Plan::parse(&plan_of(body)).unwrap();
+    let all = p.statements[0].nodes.iter();
+    all.flat_map(|n| n.findings.iter().filter(|f| f.title == "Wrong row estimate").map(|f| (n.id, f.text.clone()))).collect()
+}
+
+#[test]
+fn estimates_are_compared_with_what_really_ran() {
+    let outer = counted(1, "Table Scan", 1, &[(1, 1), (0, 1)], "", "");
+    let under_loop =
+        |inner: &str| counted(0, "Nested Loops/Inner Join", 100_000, &[(50_000, 1), (50_000, 1)], "", &format!("{outer}{inner}"));
+    // Twelve threads share one scan below an exchange: 120,000 rows, as expected.
+    let part = [(10_000, 1); 12];
+    let scan = counted(3, "Clustered Index Scan", 120_000, &part, "", "");
+    let shared = counted(2, "Parallelism/Repartition Streams", 120_000, &part, "", &scan);
+    assert_eq!(wrong_estimates(&under_loop(&shared)), []);
+    // Without the exchange each of the 20 runs is one of its own.
+    let seek = counted(2, "Index Seek", 5_000, &[(50_000, 10), (50_000, 10)], "", "");
+    assert_eq!(wrong_estimates(&under_loop(&seek)), []);
+    let seek = counted(2, "Index Seek", 5_000, &[(500, 10), (500, 10)], "", "");
+    let found = wrong_estimates(&under_loop(&seek));
+    assert!(found.iter().any(|f| f.0 == 2 && f.1.contains("Expected 100,000 rows, got 1,000")), "{found:?}");
+    // Every thread got all 1,000 rows.
+    let few = counted(2, "Index Scan", 1_000, &[(1_000, 1)], "", "");
+    let copies: Vec<(u32, u32)> = vec![(1_000, 1); 12];
+    let sent = counted(1, "Parallelism/Distribute Streams", 1_000, &copies, "PartitioningType=\"Broadcast\"", &few);
+    assert_eq!(wrong_estimates(&counted(0, "Bitmap/Bitmap Create", 1_000, &copies, "", &sent)), []);
+    let hashed = sent.replace("Broadcast", "Hash");
+    assert_eq!(wrong_estimates(&counted(0, "Bitmap/Bitmap Create", 1_000, &copies, "", &hashed)).len(), 1);
+    // A bitmap takes rows away that nobody could count before. More is still wrong.
+    let probe = "<Predicate><ScalarOperator ScalarString=\"PROBE([Bitmap1005],[t].[id])\"/></Predicate>";
+    assert_eq!(wrong_estimates(&counted(0, "Table Scan", 1_000_000, &[(10, 1)], "", probe)), []);
+    assert_eq!(wrong_estimates(&counted(0, "Table Scan", 10, &[(1_000_000, 1)], "", probe)).len(), 1);
+    // What writes rows need not pass them on.
+    let rows = counted(1, "Table Scan", 1_000_000, &[(1_000_000, 1)], "", "");
+    assert_eq!(wrong_estimates(&counted(0, "Index Insert/Insert", 1_000_000, &[(0, 1)], "", &rows)), []);
 }
 
 #[test]

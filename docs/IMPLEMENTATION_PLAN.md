@@ -263,7 +263,7 @@ Measured with `cargo xtask seed` and `cargo run --release -p meta --example meas
 Not checked yet:
 
 - [ ] An older server. The queries were run without the catalog columns that newer versions added, but only on SQL Server 2025
-- [ ] The scripts against SMO's. Instead, the round-trip test compares the server's own catalog of both databases, 22 views column by column
+- [x] The scripts against SMO's: SMO scripts a database and the copy that our script made of it, and says the same of both (`crates/meta/examples/copy.rs`, then `tools/smo`). It found masks with quotes, XML schema collections, descriptions outside of tables, and the order of triggers. The round-trip test covers them now, with 24 views of the catalog column by column
 
 **Exit:** the 50,000-object database opens without a UI pause. Every seeded table passes the round-trip test.
 
@@ -315,7 +315,7 @@ Left out on purpose:
 
 Not checked yet:
 
-- [ ] Plans from SQL Server 2012, 2016 and 2019. The test plans are from 2014 (one), 2017, 2022 and 2025
+- [x] Plans from SQL Server 2012, 2016 and 2019. 56 more, from 2005 to 2019, are read without losing an operator, and six of them are test plans now. They showed three false alarms about row estimates, all in plans with several threads
 
 **Exit:** all saved plans render. A 1,000-operator plan pans within the frame budget.
 
@@ -398,6 +398,9 @@ After 1.0, follow the list in PRODUCT.md.
 
 | Date | Decision |
 |---|---|
+| 2026-12-27 | An estimate is compared with what really ran. Threads that share a scan below an exchange count as one, rows sent to every thread count once, and what a bitmap takes away is no wrong estimate |
+| 2026-12-27 | Two texts of a script cannot be compared, but what SMO says about a database and its copy can. Our own comparison only saw the views that somebody had thought of |
+| 2026-12-27 | An XML schema collection comes with a script for many objects. The script of a single table only names it, because others may use it too |
 | 2026-12-27 | The shipped program is built with level 2, and with "s" or "z" where little runs. Reading rows and SQL keep level 3. Drawing the grid takes about 0.1 ms longer, nothing else changed |
 | 2026-12-27 | `panic = "abort"` would make it smaller still, but a failure in one tab would close them all |
 | 2026-12-27 | GPUI brings a JPEG decoder four times, 740 KB. `vendor/zune-jpeg-none` stands in for it and says that JPEG is not supported. The app only has SVG icons |

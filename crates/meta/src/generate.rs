@@ -2,7 +2,7 @@
 
 use crate::catalog::{Catalog, Kind, Object};
 use crate::rows::{Table as Rows, quote, text_literal};
-use crate::script::{How, Script, WithData, module};
+use crate::script::{How, Script, WithData, module, property};
 use crate::server::{Lease, Server};
 use crate::types::type_name;
 use results::{Area, Job, Storage, View};
@@ -35,6 +35,9 @@ impl Server {
     pub async fn script(&self, database: &str, o: &Object, how: How) -> Result<String, Error> {
         let mut out = Script::default();
         out.batch(&format!("USE {}", quote(database)));
+        for c in self.collections(database, &HashSet::from([o.id])).await? {
+            out.not_scripted(&format!("XML schema collection {}.{}, which the database must have", quote(&c.schema), quote(&c.name)));
+        }
         if let Some(d) = self.object_to(database, o, how, &mut out).await? {
             d.foreign_keys_to(&mut out);
             for t in &d.triggers {
@@ -48,6 +51,75 @@ impl Server {
     /// Without foreign keys and triggers for a table, because those come last.
     /// Returns what it read about a table.
     async fn object_to(&self, database: &str, o: &Object, how: How, out: &mut Script) -> Result<Option<crate::Details>, Error> {
+        let table = self.text_to(database, o, how, out).await?;
+        // Tables and views bring theirs with their columns.
+        if !matches!(o.kind, Kind::Table | Kind::View | Kind::Clr) {
+            self.belongings_to(database, o, how, out).await?;
+        }
+        Ok(table)
+    }
+
+    /// Descriptions, the order of triggers, and a note about permissions.
+    async fn belongings_to(&self, database: &str, o: &Object, how: How, out: &mut Script) -> Result<(), Error> {
+        let (mine, allowed) = match o.kind {
+            Kind::Type => ("p.class = 6 AND p.major_id = @id", "class = 6 AND major_id = @id"),
+            Kind::TableType => (
+                "p.class = 6 AND p.major_id = (SELECT user_type_id FROM sys.table_types WHERE type_table_object_id = @id)",
+                "class = 6 AND major_id = (SELECT user_type_id FROM sys.table_types WHERE type_table_object_id = @id)",
+            ),
+            _ => ("p.class IN (1, 2) AND p.major_id = @id", "class = 1 AND major_id = @id"),
+        };
+        let mut lease = self.lease(database).await?;
+        let t = lease.query_object(&BELONGINGS.replace("$mine", mine).replace("$allowed", allowed), o.id).await?;
+        drop(lease);
+        let [properties, permissions, events, parents] = t.as_slice() else { return Ok(()) };
+        let trigger = matches!(o.kind, Kind::Trigger | Kind::DatabaseTrigger);
+        // ALTER keeps everything but the order.
+        for r in events.rows().filter(|_| trigger) {
+            let order = if r.flag("is_first") { "First" } else { "Last" };
+            let (name, whole) = match o.kind {
+                Kind::DatabaseTrigger => (quote(&o.name), ", @namespace = 'DATABASE'"),
+                _ => (o.quoted(), ""),
+            };
+            out.batch(&format!(
+                "EXEC sys.sp_settriggerorder @triggername = {}, @order = '{order}', @stmttype = {}{whole};",
+                text_literal(&name),
+                text_literal(&r.text("event"))
+            ));
+        }
+        if how != How::Create {
+            return Ok(());
+        }
+        let kind = match o.kind {
+            Kind::Procedure => "PROCEDURE",
+            Kind::ScalarFunction | Kind::TableFunction => "FUNCTION",
+            Kind::Sequence => "SEQUENCE",
+            Kind::Synonym => "SYNONYM",
+            Kind::Trigger | Kind::DatabaseTrigger => "TRIGGER",
+            _ => "TYPE",
+        };
+        let parent = parents.first().map(|r| (if r.flag("is_view") { "VIEW" } else { "TABLE" }, r.text("name")));
+        for r in properties.rows() {
+            let (name, part) = (r.text("name"), r.text("part"));
+            let Some(value) = r.maybe("value").filter(|_| r.flag("is_text")) else {
+                out.not_scripted(&format!("property {name} ({})", o.title()));
+                continue;
+            };
+            let mut levels = if o.kind == Kind::DatabaseTrigger { vec![] } else { vec![("SCHEMA", &*o.schema)] };
+            levels.extend(parent.as_ref().filter(|_| o.kind == Kind::Trigger).map(|(k, n)| (*k, n.as_str())));
+            levels.push((kind, &*o.name));
+            if !part.is_empty() {
+                levels.push(("PARAMETER", &part));
+            }
+            out.batch(&property(&name, &value, &levels));
+        }
+        if permissions.first().is_some() {
+            out.not_scripted(&format!("permissions ({})", o.title()));
+        }
+        Ok(())
+    }
+
+    async fn text_to(&self, database: &str, o: &Object, how: How, out: &mut Script) -> Result<Option<crate::Details>, Error> {
         match o.kind {
             Kind::Table => {
                 let d = self.details(database, o.id).await?;
@@ -99,6 +171,7 @@ impl Server {
                     let d = self.details(database, o.id).await?;
                     d.indexes_to(out);
                     d.properties_to("VIEW", out);
+                    d.notes_to(out);
                 }
             }
             _ => {
@@ -225,14 +298,21 @@ impl Server {
                 head.batch(&guarded_drop(o));
             }
         }
-        let mut schemas: Vec<&str> = picked.iter().map(|o| &*o.schema).filter(|s| !matches!(*s, "" | "dbo")).collect();
+        let collections = self.collections(database, &order.iter().map(|o| o.id).collect()).await?;
+        let mut schemas: Vec<&str> = picked.iter().map(|o| &*o.schema).chain(collections.iter().map(|c| c.schema.as_str())).collect();
+        schemas.retain(|s| !matches!(*s, "" | "dbo"));
         schemas.sort_unstable();
         schemas.dedup();
-        for s in schemas {
+        self.schemas_to(database, &schemas, &mut head).await?;
+        for c in &collections {
             head.batch(&format!(
-                "IF SCHEMA_ID({}) IS NULL EXEC({});",
-                text_literal(s),
-                text_literal(&format!("CREATE SCHEMA {}", quote(s)))
+                "IF NOT EXISTS (SELECT 1 FROM sys.xml_schema_collections WHERE schema_id = SCHEMA_ID({}) AND name = {})\n    \
+                 CREATE XML SCHEMA COLLECTION {}.{} AS {};",
+                text_literal(&c.schema),
+                text_literal(&c.name),
+                quote(&c.schema),
+                quote(&c.name),
+                text_literal(&c.text)
             ));
         }
         self.partitions_to(database, &order, &mut head).await?;
@@ -282,6 +362,46 @@ impl Server {
             }
         }
         Ok(sorted(picked, needs))
+    }
+
+    /// Schemas with their descriptions. One that exists stays as it is.
+    async fn schemas_to(&self, database: &str, schemas: &[&str], out: &mut Script) -> Result<(), Error> {
+        let mut lease = self.lease(database).await?;
+        let t = lease.query(SCHEMAS).await?;
+        drop(lease);
+        for s in schemas {
+            let id = format!("SCHEMA_ID({})", text_literal(s));
+            out.batch(&format!("IF {id} IS NULL EXEC({});", text_literal(&format!("CREATE SCHEMA {}", quote(s)))));
+            for r in t.iter().flat_map(Rows::rows).filter(|r| r.text("schema_name") == *s) {
+                if let Some(owner) = r.maybe("owner") {
+                    out.not_scripted(&format!("owner {owner} of schema {s}"));
+                } else if let Some(value) = r.maybe("value").filter(|_| r.flag("is_text")) {
+                    let name = r.text("name");
+                    out.batch(&format!(
+                        "IF NOT EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 3 AND major_id = {id} AND name = {})\n    {}",
+                        text_literal(&name),
+                        property(&name, &value, &[("SCHEMA", s)])
+                    ));
+                } else {
+                    out.not_scripted(&format!("{} of schema {s}", r.text("what")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// XML schema collections that columns and parameters of these objects use.
+    async fn collections(&self, database: &str, of: &HashSet<i32>) -> Result<Vec<Collection>, Error> {
+        let mut lease = self.lease(database).await?;
+        let t = lease.query(COLLECTIONS).await?;
+        let mut all: Vec<Collection> = vec![];
+        for r in t.iter().flat_map(Rows::rows).filter(|r| of.contains(&(r.number("object_id") as i32))) {
+            let c = Collection { schema: r.text("schema_name"), name: r.text("name"), text: r.text("text") };
+            if !all.contains(&c) {
+                all.push(c);
+            }
+        }
+        Ok(all)
     }
 
     /// Partition functions and schemes that the tables use.
@@ -353,6 +473,13 @@ impl Server {
         }
         Ok(())
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct Collection {
+    schema: String,
+    name: String,
+    text: String,
 }
 
 /// Reads a table of any size: rows over the budget wait on disk.
@@ -463,6 +590,33 @@ CROSS APPLY (SELECT CONVERT(decimal(38, 0), s.current_value) + CONVERT(decimal(3
 CROSS APPLY (SELECT CASE WHEN s.current_value = s.start_value THEN NULL WHEN v.next BETWEEN v.low AND v.high THEN v.next \
     WHEN s.is_cycling = 1 THEN CASE WHEN CONVERT(decimal(38, 0), s.increment) > 0 THEN v.low ELSE v.high END END AS value) n
 WHERE s.object_id = @id;";
+
+/// What belongs to an object that is no table: descriptions, permissions, and
+/// for a trigger its place and what it is on.
+const BELONGINGS: &str = "\
+SELECT p.name, CONVERT(nvarchar(max), p.value) AS value, \
+    CASE WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(p.value, 'BaseType')) IN ('varchar', 'nvarchar', 'char', 'nchar') THEN 1 ELSE 0 END AS is_text, \
+    CASE WHEN p.class = 2 THEN (SELECT a.name FROM sys.parameters a WHERE a.object_id = p.major_id AND a.parameter_id = p.minor_id) ELSE '' END AS part
+FROM sys.extended_properties p WHERE $mine ORDER BY p.class, p.minor_id, p.name;
+SELECT TOP 1 1 AS found FROM sys.database_permissions WHERE $allowed;
+SELECT e.type_desc AS event, e.is_first FROM sys.trigger_events e WHERE e.object_id = @id AND (e.is_first = 1 OR e.is_last = 1) ORDER BY e.type;
+SELECT o.name, CASE WHEN o.type = 'V' THEN 1 ELSE 0 END AS is_view FROM sys.triggers t JOIN sys.objects o ON o.object_id = t.parent_id WHERE t.object_id = @id;";
+
+/// Who owns a schema when it is not dbo, its descriptions, and its permissions.
+const SCHEMAS: &str = "\
+SELECT s.name AS schema_name, USER_NAME(s.principal_id) AS owner, '' AS name, NULL AS value, 0 AS is_text, '' AS what FROM sys.schemas s WHERE s.principal_id <> 1
+UNION ALL SELECT s.name, NULL, p.name, CONVERT(nvarchar(max), p.value), \
+    CASE WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(p.value, 'BaseType')) IN ('varchar', 'nvarchar', 'char', 'nchar') THEN 1 ELSE 0 END, 'property ' + p.name
+FROM sys.extended_properties p JOIN sys.schemas s ON s.schema_id = p.major_id WHERE p.class = 3
+UNION ALL SELECT DISTINCT s.name, NULL, '', NULL, 0, 'permissions' FROM sys.database_permissions p JOIN sys.schemas s ON s.schema_id = p.major_id WHERE p.class = 3
+ORDER BY 1, 3;";
+
+/// The first collection is SQL Server's own.
+const COLLECTIONS: &str = "\
+SELECT u.object_id, s.name AS schema_name, x.name, CONVERT(nvarchar(max), XML_SCHEMA_NAMESPACE(s.name, x.name)) AS text
+FROM (SELECT object_id, xml_collection_id FROM sys.all_columns UNION SELECT object_id, xml_collection_id FROM sys.parameters) u
+JOIN sys.xml_schema_collections x ON x.xml_collection_id = u.xml_collection_id JOIN sys.schemas s ON s.schema_id = x.schema_id
+WHERE s.name <> 'sys' ORDER BY s.name, x.name;";
 
 const SYNONYM: &str = "SELECT base_object_name AS target FROM sys.synonyms WHERE object_id = @id;";
 

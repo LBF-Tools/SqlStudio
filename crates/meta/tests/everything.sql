@@ -142,6 +142,27 @@ EXEC sp_addextendedproperty N'Why', N'fast', N'SCHEMA', N'sales', N'TABLE', N'Or
 EXEC sp_addextendedproperty N'Why', N'rule', N'SCHEMA', N'sales', N'TABLE', N'Customers', N'CONSTRAINT', N'CK_Age';
 EXEC sp_addextendedproperty N'MS_Description', N'a view', N'SCHEMA', N'dbo', N'VIEW', N'a_second';
 GO
+-- What SMO found missing: see tools/smo.
+CREATE XML SCHEMA COLLECTION [odd ]] name].[Shape's] AS N'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="a" type="xs:int"/></xs:schema>';
+GO
+CREATE TABLE dbo.Extras (
+    Id int NOT NULL PRIMARY KEY, Doc xml (CONTENT [odd ]] name].[Shape's]) NULL, Whole xml (DOCUMENT [odd ]] name].[Shape's]) NULL,
+    Phone varchar(20) MASKED WITH (FUNCTION = 'partial(1,"x''y",2)') NULL, Age int MASKED WITH (FUNCTION = 'random(1, 12)') NULL
+);
+GO
+EXEC sp_settriggerorder N'sales.AfterOrder', 'first', 'INSERT'; EXEC sp_settriggerorder N'sales.AfterOrder', 'last', 'UPDATE';
+EXEC sp_settriggerorder N'OnDatabase', 'first', 'DROP_SYNONYM', 'DATABASE';
+EXEC sp_addextendedproperty N'd', N'a parameter', N'SCHEMA', N'sales', N'PROCEDURE', N'GetOrders', N'PARAMETER', N'@Id';
+EXEC sp_addextendedproperty N'd', N'a procedure', N'SCHEMA', N'sales', N'PROCEDURE', N'GetOrders';
+EXEC sp_addextendedproperty N'd', N'a function', N'SCHEMA', N'dbo', N'FUNCTION', N'Split';
+EXEC sp_addextendedproperty N'd', N'a trigger', N'SCHEMA', N'sales', N'TABLE', N'Orders', N'TRIGGER', N'AfterOrder';
+EXEC sp_addextendedproperty N'd', N'on the database', N'TRIGGER', N'OnDatabase';
+EXEC sp_addextendedproperty N'd', N'a sequence', N'SCHEMA', N'sales', N'SEQUENCE', N'Numbers';
+EXEC sp_addextendedproperty N'd', N'a synonym', N'SCHEMA', N'dbo', N'SYNONYM', N'Elsewhere';
+EXEC sp_addextendedproperty N'd', N'a type', N'SCHEMA', N'sales', N'TYPE', N'Note';
+EXEC sp_addextendedproperty N'd', N'a table type', N'SCHEMA', N'dbo', N'TYPE', N'IdList';
+EXEC sp_addextendedproperty N'd', N'a schema', N'SCHEMA', N'sales';
+GO
 -- Rows, at the limits of their types.
 INSERT dbo.AllTypes (c_bigint, c_int, c_decimal, c_money, c_float, c_real, c_date, c_time, c_datetime, c_smalldatetime, c_datetime2, c_offset, c_char, c_varchar, c_nvarcharmax,
     c_text, c_ntext, c_binary, c_varbinarymax, c_image, c_guid, c_xml, c_hierarchy, c_geography, c_geometry, c_sysname, c_phone, c_collated)

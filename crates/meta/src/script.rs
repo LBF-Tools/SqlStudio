@@ -117,6 +117,17 @@ fn check(c: &Check) -> String {
     format!("CHECK {}{}", if c.state.not_for_replication { "NOT FOR REPLICATION " } else { "" }, c.text)
 }
 
+/// A description or another extended property. The levels say what it is about,
+/// from the outside in: a schema, a table in it, a column of that.
+pub(crate) fn property(name: &str, value: &str, levels: &[(&str, &str)]) -> String {
+    let mut sql = format!("EXEC sys.sp_addextendedproperty @name = {}, @value = {}", text_literal(name), text_literal(value));
+    for (i, (kind, name)) in levels.iter().enumerate() {
+        let _ = write!(sql, ", @level{i}type = N'{kind}', @level{i}name = {}", text_literal(name));
+    }
+    sql.push(';');
+    sql
+}
+
 impl Details {
     pub fn quoted(&self) -> String {
         format!("{}.{}", quote(&self.schema), quote(&self.name))
@@ -143,7 +154,8 @@ impl Details {
                 l.push_str(" SPARSE");
             }
             if let Some(f) = &c.mask {
-                let _ = write!(l, " MASKED WITH (FUNCTION = '{}')", f.replace('\'', "''"));
+                // The server keeps it as it was written, with its quotes doubled.
+                let _ = write!(l, " MASKED WITH (FUNCTION = '{f}')");
             }
             if let Some((seed, step)) = &c.identity {
                 let _ = write!(l, " IDENTITY({seed}, {step})");
@@ -265,7 +277,7 @@ impl Details {
         }
     }
 
-    pub(crate) fn properties_to(&self, kind: &str, out: &mut Script) {
+    pub(crate) fn properties_to(&self, kind: &'static str, out: &mut Script) {
         let unnamed = |name: &str| {
             let keys = self.indexes.iter().filter(|i| i.unnamed).map(|i| &i.name);
             let checks = self.checks.iter().filter(|c| c.unnamed).map(|c| &c.name);
@@ -279,18 +291,9 @@ impl Details {
                 out.not_scripted(&format!("property {}{place}", p.name));
                 continue;
             };
-            let mut sql = format!(
-                "EXEC sys.sp_addextendedproperty @name = {}, @value = {}, @level0type = N'SCHEMA', @level0name = {}, @level1type = N'{kind}', @level1name = {}",
-                text_literal(&p.name),
-                text_literal(value),
-                text_literal(&self.schema),
-                text_literal(&self.name)
-            );
-            if let Some((l, n)) = level {
-                let _ = write!(sql, ", @level2type = N'{l}', @level2name = {}", text_literal(n));
-            }
-            sql.push(';');
-            out.batch(&sql);
+            let mut levels = vec![("SCHEMA", self.schema.as_str()), (kind, self.name.as_str())];
+            levels.extend(level.map(|(l, n)| (*l, n.as_str())));
+            out.batch(&property(&p.name, value, &levels));
         }
     }
 

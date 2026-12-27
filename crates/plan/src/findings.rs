@@ -285,18 +285,29 @@ fn misestimate(s: &Statement, i: usize) -> Option<(f64, f64, f64)> {
 fn difference(s: &Statement, i: usize) -> Option<(f64, f64, f64)> {
     let n = &s.nodes[i];
     let a = n.actual.as_ref().filter(|a| a.executions > 0.0)?;
-    // A lookup is always one row, exchanges repeat what is below them, and the
-    // last two stop early on purpose.
-    let expected_to_differ = n.physical.contains("Lookup") || n.is_exchange() || matches!(n.physical.as_str(), "Row Count Spool" | "Top");
+    // A lookup is always one row, exchanges repeat what is below them, and two
+    // stop early on purpose. The one for hash tables, up to SQL Server 2012, never
+    // says how many rows it had, and what changes a table need not pass them on.
+    let expected_to_differ = n.physical.contains("Lookup")
+        || n.is_exchange()
+        || matches!(n.physical.as_str(), "Row Count Spool" | "Top" | "Batch Hash Table Build")
+        || matches!(n.logical.as_str(), "Insert" | "Update" | "Delete" | "Merge");
     if expected_to_differ || n.estimated_rows <= 0.0 {
         return None;
     }
-    // The estimate is for one execution. In a parallel plan each thread counts
-    // as one, except where a loop really repeats it.
-    let estimated = n.estimated_rows * if s.repeats(i) { a.executions } else { 1.0 };
-    let factor = estimated.max(a.rows) / estimated.min(a.rows).max(1.0);
+    // The estimate is for one execution.
+    let estimated = n.estimated_rows * s.runs(i);
+    // Rows that every thread got are counted once for each of them.
+    let copies =
+        s.sources(i).find(|n| n.broadcast).and_then(|n| n.actual.as_ref()).map_or(1, |a| a.threads.iter().filter(|t| t.id > 0).count());
+    let rows = a.rows / copies.max(1) as f64;
+    // What a bitmap takes away is only known when it runs, so fewer is no surprise.
+    if rows < estimated && s.sources(i).any(|n| n.predicate.contains("PROBE(")) {
+        return None;
+    }
+    let factor = estimated.max(rows) / estimated.min(rows).max(1.0);
     // Few rows are never a problem, whatever the factor.
-    (factor >= 10.0 && estimated.max(a.rows) >= 1_000.0).then_some((estimated, a.rows, factor))
+    (factor >= 10.0 && estimated.max(rows) >= 1_000.0).then_some((estimated, rows, factor))
 }
 
 fn skew(n: &Node) -> Option<String> {

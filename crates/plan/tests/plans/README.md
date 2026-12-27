@@ -25,3 +25,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Other versions of SQL Server
+
+The files that begin with `sql20` are unchanged except for their names.
+
+| File | Made by | From |
+|---|---|---|
+| `sql2008r2_broadcast`, `sql2012_window_spool`, `sql2016_bitmaps`, `sql2016_cursor`, `sql2017_insert` | 10.50, 11.0, 13.0, 13.0, 14.0 | [html-query-plan](https://github.com/JustinPealing/html-query-plan), `test_plans`. MIT License, Copyright (c) 2011 Justin |
+| `sql2019_missing_indexes` | 15.0 | [SQL Tools Service](https://github.com/microsoft/sqltoolsservice), `TestShowPlanRecommendations.xml`. MIT License, Copyright (c) Microsoft Corporation |
+
+The text of the license above is the same for both.

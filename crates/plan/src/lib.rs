@@ -161,6 +161,8 @@ pub struct Node {
     /// Works out a range because the types of a comparison differ.
     mismatched: bool,
     adaptive: bool,
+    /// An exchange that gives every row to every thread.
+    broadcast: bool,
     at: usize,
 }
 
@@ -207,6 +209,7 @@ pub struct Actual {
 pub struct Thread {
     pub id: u32,
     pub rows: f64,
+    pub executions: f64,
     pub elapsed: f64,
     pub cpu: f64,
 }
@@ -278,15 +281,26 @@ impl Statement {
         Layout::new(&self.nodes)
     }
 
-    /// Whether a node runs once for each row of the other side of a loop.
-    fn repeats(&self, mut i: usize) -> bool {
+    /// How often a node really ran: once, or once for each row of the other side
+    /// of a loop. The server counts every thread. Those that share the work, below
+    /// an exchange, ran only once together.
+    fn runs(&self, node: usize) -> f64 {
+        let Some(a) = &self.nodes[node].actual else { return 1.0 };
+        let (mut i, mut shared) = (node, false);
         while let Some(p) = self.nodes[i].parent {
             if self.nodes[p].is_loop() && self.nodes[p].children.first() != Some(&i) {
-                return true;
+                return if shared { a.threads.iter().map(|t| t.executions).fold(1.0, f64::max) } else { a.executions };
             }
+            shared |= self.nodes[p].is_exchange();
             i = p;
         }
-        false
+        1.0
+    }
+
+    /// What the rows of a node come from, as long as that is only one thing.
+    fn sources(&self, node: usize) -> impl Iterator<Item = &Node> {
+        std::iter::successors(Some(node), |i| if let [one] = self.nodes[*i].children[..] { Some(one) } else { None })
+            .map(|i| &self.nodes[i])
     }
 }
 

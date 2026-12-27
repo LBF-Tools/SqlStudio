@@ -4,7 +4,7 @@ Libraries that are used unchanged are listed in `Cargo.lock`, each under its own
 
 ## Performance Studio
 
-The rules for an operator's own time (`crates/plan/src/time.rs`) and most limits for findings in plans (`crates/plan/src/findings.rs`) are ported from <https://github.com/erikdarlingdata/PerformanceStudio>. Its test plans are in `crates/plan/tests/plans`.
+The rules for an operator's own time (`crates/plan/src/time.rs`) and most limits for findings in plans (`crates/plan/src/findings.rs`) are ported from <https://github.com/erikdarlingdata/PerformanceStudio>. Its test plans are in `crates/plan/tests/plans`, with some from html-query-plan and SQL Tools Service (both MIT; see the README there).
 
 ```
 MIT License

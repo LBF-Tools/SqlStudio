@@ -129,9 +129,15 @@ async fn facts(db: &mut Db) -> Vec<String> {
         ("sys.sql_modules", of("object_id"), user.into()),
         (
             "sys.extended_properties",
-            "ISNULL(OBJECT_NAME(x.major_id), '') + CASE x.class WHEN 7 THEN (SELECT name FROM sys.indexes i WHERE i.object_id = x.major_id AND i.index_id = x.minor_id) \
+            "CASE x.class WHEN 3 THEN SCHEMA_NAME(x.major_id) WHEN 6 THEN TYPE_NAME(x.major_id) ELSE ISNULL(OBJECT_NAME(x.major_id), '') END + CASE x.class WHEN 7 THEN (SELECT name FROM sys.indexes i WHERE i.object_id = x.major_id AND i.index_id = x.minor_id) \
              ELSE STR(x.minor_id) END".into(),
-            "x.class IN (1, 7) AND x.name <> 'microsoft_database_tools_support'".into(),
+            "x.class IN (1, 2, 3, 6, 7) AND x.name <> 'microsoft_database_tools_support'".into(),
+        ),
+        ("sys.trigger_events", "(SELECT name FROM sys.triggers t WHERE t.object_id = x.object_id)".into(), "1 = 1".into()),
+        (
+            "sys.xml_schema_collections",
+            "SCHEMA_NAME(x.schema_id) + CONVERT(nvarchar(max), XML_SCHEMA_NAMESPACE(SCHEMA_NAME(x.schema_id), x.name))".into(),
+            "x.xml_collection_id > 1".into(),
         ),
     ];
     let mut out = vec![];
@@ -248,7 +254,13 @@ async fn unsupported_things_are_named() {
     a.run(
         "CREATE TABLE dbo.Node (Id int) AS NODE;\nGO\nCREATE TABLE dbo.X (Id int NOT NULL CONSTRAINT PK_X PRIMARY KEY, Doc xml, g geometry);\n\
          CREATE PRIMARY XML INDEX XI ON dbo.X (Doc); CREATE STATISTICS mine ON dbo.X (Id); GRANT SELECT ON dbo.X TO public;\nGO\n\
-         CREATE PROC dbo.Hidden WITH ENCRYPTION AS SELECT 1;\nGO\nEXEC sp_addextendedproperty N'n', 5, N'SCHEMA', N'dbo', N'TABLE', N'X';",
+         CREATE PROC dbo.Hidden WITH ENCRYPTION AS SELECT 1;\nGO\nEXEC sp_addextendedproperty N'n', 5, N'SCHEMA', N'dbo', N'TABLE', N'X';\nGO\n\
+         CREATE USER someone WITHOUT LOGIN;\nGO\nCREATE SCHEMA owned AUTHORIZATION someone;\nGO\nCREATE PROC owned.Allowed AS SELECT 1;\nGO\n\
+         CREATE VIEW owned.Shown AS SELECT 1 AS a;\nGO\nCREATE TYPE owned.Kind FROM int;\nGO\nGRANT EXECUTE ON owned.Allowed TO public; \
+         GRANT SELECT ON owned.Shown TO public; GRANT REFERENCES ON TYPE::owned.Kind TO public; GRANT SELECT ON SCHEMA::owned TO public; \
+         EXEC sp_addextendedproperty N'm', 5, N'SCHEMA', N'owned', N'PROCEDURE', N'Allowed';\nGO\n\
+         CREATE XML SCHEMA COLLECTION dbo.Shape AS N'<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"><xs:element name=\"a\"/></xs:schema>';\nGO\n\
+         CREATE TABLE dbo.Typed (d xml(dbo.Shape));",
     )
     .await;
     let s = Server::new(options("master"), None);
@@ -261,10 +273,21 @@ async fn unsupported_things_are_named() {
         "statistics mine (dbo.X)",
         "permissions (dbo.X)",
         "procedure dbo.Hidden is encrypted",
+        "owner someone of schema owned",
+        "permissions of schema owned",
+        "permissions (owned.Allowed)",
+        "permissions (owned.Shown)",
+        "permissions (owned.Kind)",
+        "property m (owned.Allowed)",
     ];
     for w in want {
         assert!(notes.contains(&w), "{w} is not in {notes:#?}");
     }
+    // One table alone does not bring what others may use as well.
+    let c = s.catalog(&a.name, None).await.unwrap();
+    let typed = c.objects().iter().find(|o| &*o.name == "Typed").unwrap();
+    let one = s.script(&a.name, typed, How::Create).await.unwrap();
+    assert!(one.contains("-- not scripted: XML schema collection [dbo].[Shape], which the database must have"), "{one}");
     a.drop().await;
 }
 
@@ -275,7 +298,7 @@ async fn names_are_kept_and_only_changes_are_read_again() {
     let s = Server::new(options("master"), Some(folder.clone()));
     assert_eq!(s.remembered(&a.name), None);
     let first = s.catalog(&a.name, None).await.unwrap();
-    assert!(first.complete && first.of_kind(Kind::Table).len() == 16, "{}", first.of_kind(Kind::Table).len());
+    assert!(first.complete && first.of_kind(Kind::Table).len() == 17, "{}", first.of_kind(Kind::Table).len());
     let columns = |c: &Catalog, name: &str| -> Vec<String> {
         let o = c.objects().iter().find(|o| o.title() == name).unwrap();
         c.columns(o.id).map(|c| format!("{} {}{}", c.name, c.type_name, if c.primary_key { " key" } else { "" })).collect()
