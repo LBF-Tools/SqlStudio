@@ -5,7 +5,7 @@ use gpui_kit::component::Rope;
 use gpui_kit::{Context, HighlightStyle, SharedString, Window};
 use std::ops::Range;
 use std::rc::Rc;
-use tsql::{Class, Token, classify, folds};
+use tsql::{Class, Token, classify_tokens, folds_of, lex};
 
 pub fn factory() -> InputHighlighterFactory {
     Rc::new(|_| Some(Box::new(Sql::default())))
@@ -22,11 +22,12 @@ impl InputHighlighter for Sql {
         "sql".into()
     }
 
-    // The whole script is read again: about 2 ms per megabyte.
+    // The whole script is read again, once: about 3 ms per megabyte.
     fn update(&mut self, _: Option<InputEdit>, text: &Rope, folding: bool, _: &mut Window, _: &mut Context<EditorState>) {
         let text = text.to_string();
-        self.tokens = classify(&text);
-        self.folds = if folding { folds(&text).into_iter().map(|(a, b)| FoldRange::new(a, b)).collect() } else { vec![] };
+        let tokens = lex(&text);
+        self.tokens = classify_tokens(&text, &tokens);
+        self.folds = if folding { folds_of(&text, &tokens).into_iter().map(|(a, b)| FoldRange::new(a, b)).collect() } else { vec![] };
     }
 
     fn update_batch(&mut self, edits: &[(InputEdit, Rope)], folding: bool, window: &mut Window, cx: &mut Context<EditorState>) {

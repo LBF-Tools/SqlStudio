@@ -10,7 +10,7 @@ use crate::grid::{Grid, GridEvent, grouped};
 use crate::highlight;
 use crate::plan_view::{PlanEvent, PlanView};
 use crate::row_editor::{RowEditor, RowsEvent};
-use crate::shared::Shared;
+use crate::shared::{Shared, kept};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{Editor, EditorState, Enter, InputEvent, Position, Rope, RopeExt as _};
@@ -892,6 +892,12 @@ impl QueryTab {
         self.text_results.as_ref().filter(|t| t.ready).map(|t| t.editor.read(cx).text().to_string())
     }
 
+    /// How often the first grid was drawn.
+    #[cfg(test)]
+    pub fn grid_drawn(&self, cx: &App) -> usize {
+        self.grids[0].read(cx).drawn
+    }
+
     #[cfg(test)]
     pub fn is_sorted(&self, cx: &App) -> bool {
         self.grids.first().is_some_and(|g| g.read(cx).view().is_arranged())
@@ -1316,11 +1322,14 @@ impl QueryTab {
 
     // ---- Drawing -------------------------------------------------------------
 
-    fn results(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn results(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(t) = self.text_results.as_ref().filter(|t| self.as_text && t.ready) {
             let editor = Editor::new(&t.editor).readonly(true).h(relative(1.0)).bordered(false);
             return div().size_full().child(editor.font_family("Consolas").text_size(px(13.0))).into_any_element();
         }
+        // While rows arrive, only the tab hears of them.
+        let running = self.status == Status::Running;
+        let shown = |g: &Entity<Grid>| if running { g.clone().into_any_element() } else { kept(g, window) };
         match self.grids.as_slice() {
             [] => {
                 let text = if self.status == Status::Running { "Waiting for the first rows..." } else { "No results" };
@@ -1334,12 +1343,12 @@ impl QueryTab {
                 };
                 div().p_3().text_color(cx.theme().muted_foreground).child(text).into_any_element()
             }
-            [one] => one.clone().into_any_element(),
+            [one] => shown(one),
             many => {
                 // SSMS stacks result sets, and so do we.
                 let each = many.iter().map(|g| {
                     let rows = g.read(cx).set().rows().clamp(3, 12) as f32;
-                    div().h(px(40.0 + rows * 22.0)).flex_none().border_b_1().border_color(cx.theme().border).child(g.clone())
+                    div().h(px(40.0 + rows * 22.0)).flex_none().border_b_1().border_color(cx.theme().border).child(shown(g))
                 });
                 div().id("grids").size_full().overflow_y_scroll().children(each).into_any_element()
             }
@@ -1567,7 +1576,7 @@ impl Render for QueryTab {
                     self.pane_button(Pane::Plan, if n > 1 { format!("Plan ({n})") } else { "Plan".into() }, cx)
                 }));
             let content = match (self.pane, &self.plan_view) {
-                (Pane::Results, _) => self.results(cx),
+                (Pane::Results, _) => self.results(window, cx),
                 (Pane::Plan, Some(v)) => v.clone().into_any_element(),
                 _ => self.messages(cx),
             };

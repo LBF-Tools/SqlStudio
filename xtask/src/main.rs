@@ -12,13 +12,15 @@ fn main() -> ExitCode {
     let r = match env::args().nth(1).as_deref() {
         Some("setup") => setup(),
         Some("check") => check(),
+        Some("deny") => deny(),
+        Some("seed") => seed(env::args().nth(2).as_deref() == Some("again")),
         Some("bench") => bench(),
         Some("measure") => measure(),
         Some("layers") => layers(),
         Some("licenses") => licenses(&root().join("target/LICENSES.txt")),
         Some("package") => package(),
         Some("where") => address(&env::args().skip(2).collect::<Vec<_>>()),
-        _ => Err("usage: cargo xtask <setup|check|bench|measure|layers|licenses|package|where ADDRESS...>".into()),
+        _ => Err("usage: cargo xtask <setup|check|deny|seed [again]|bench|measure|layers|licenses|package|where ADDRESS...>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -54,12 +56,129 @@ fn setup() -> Res {
     Ok(())
 }
 
-/// Everything that must pass before work is called done.
+/// Everything that must pass before work is called done. What does not wait for
+/// the compiler runs beside it, and the tests of all crates at the same time.
 fn check() -> Res {
     layers()?;
-    run("cargo", &["fmt", "--all", "--check"])?;
-    run("cargo", &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
-    run("cargo", &["test", "--workspace"])
+    let deny = deny_exe()?;
+    together(&[
+        ("format", "cargo", &["fmt", "--all", "--check"]),
+        ("known holes", &deny, HOLES),
+        ("libraries", &deny, LIBRARIES),
+        ("clippy", "cargo", &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
+    ])?;
+    tests()
+}
+
+const HOLES: &[&str] = &["check", "--hide-inclusion-graph", "advisories"];
+const LIBRARIES: &[&str] = &["check", "--hide-inclusion-graph", "bans", "licenses", "sources"];
+
+/// Known holes, licenses and origins of all libraries, as `deny.toml` says.
+fn deny() -> Res {
+    let deny = deny_exe()?;
+    together(&[("known holes", &deny, HOLES), ("libraries", &deny, LIBRARIES)])
+}
+
+/// Builds the tests of all crates and runs them at the same time. Those of the
+/// window measure times, so they come when the others are done.
+fn tests() -> Res {
+    println!("> cargo test --workspace --no-run");
+    let out = Command::new("cargo")
+        .args(["test", "--workspace", "--no-run", "--color", "never"])
+        .current_dir(root())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!("{text}\nthe tests cannot be built"));
+    }
+    let all: Vec<PathBuf> = test_programs(&text).map(|p| root().join(p)).collect();
+    if all.is_empty() {
+        return Err(format!("{text}\nno tests were found"));
+    }
+    let of_window = |p: &&PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("app-"));
+    let (window, others): (Vec<_>, Vec<_>) = all.iter().partition(of_window);
+    if window.is_empty() {
+        return Err("the tests of the window were not found".into());
+    }
+    at_once(&others)?;
+    at_once(&window)?;
+    run("cargo", &["test", "--workspace", "--doc", "-q"])
+}
+
+/// The programs in `Executable unittests src\lib.rs (target\debug\deps\x-1.exe)`.
+fn test_programs(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|l| l.trim_start().starts_with("Executable ")).filter_map(|l| l.rsplit_once('(')?.1.strip_suffix(')'))
+}
+
+/// Runs test programs beside each other and shows what each said, one by one.
+fn at_once(programs: &[&PathBuf]) -> Res {
+    let mut running = vec![];
+    for p in programs {
+        let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        // `cargo test` starts each in the folder of its crate. Ours find their
+        // files without that, but a test should not be able to tell.
+        let krate = name.rsplit_once('-').map_or("", |n| n.0).to_string();
+        let folder = Some(root().join("crates").join(&krate)).filter(|d| d.is_dir()).unwrap_or_else(root);
+        let p = p.to_path_buf();
+        running.push((name, std::thread::spawn(move || Command::new(p).current_dir(folder).output())));
+    }
+    let mut failed = vec![];
+    for (name, r) in running {
+        let out = r.join().map_err(|_| format!("{name}: could not be waited for"))?.map_err(|e| format!("{name}: {e}"))?;
+        println!("== {name}\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() {
+            failed.push(name);
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(format!("tests failed in {}", failed.join(", "))) }
+}
+
+/// Built into `target/tools` the first time, not installed for everybody.
+fn deny_exe() -> Result<String, String> {
+    const VERSION: &str = "0.22.3";
+    let dir = root().join("target/tools/deny");
+    let exe = dir.join("bin/cargo-deny.exe");
+    if !exe.is_file() {
+        run("cargo", &["install", "cargo-deny", "--version", VERSION, "--locked", "--root", &dir.to_string_lossy()])?;
+    }
+    Ok(exe.to_string_lossy().into())
+}
+
+/// Makes the databases that `measure` and tools/compare need, on LocalDB or
+/// `TEST_SQL_SERVER`. One that exists is left alone, unless `again` is said.
+fn seed(again: bool) -> Res {
+    let server = server();
+    run("cargo", &["build", "--release", "-p", "meta", "--example", "seed", "--example", "seed_rows"])?;
+    let exe = |name: &str| root().join(format!("target/release/examples/{name}.exe")).to_string_lossy().to_string();
+    let (objects, rows) = (exe("seed"), exe("seed_rows"));
+    let args = |database: &'static str| -> Vec<&str> { [server.as_str(), database].into_iter().chain(again.then_some("again")).collect() };
+    let (a, b) = (args("SqlStudioMany"), args("SqlStudioBench"));
+    together(&[("objects", &objects, &a), ("rows", &rows, &b)])
+}
+
+fn server() -> String {
+    env::var("TEST_SQL_SERVER").unwrap_or(r"(localdb)\SqlStudioDev".into())
+}
+
+/// Runs things that do not need each other at the same time, waits for all of
+/// them, and says which failed.
+fn together(all: &[(&str, &str, &[&str])]) -> Res {
+    let mut running = vec![];
+    for (name, program, args) in all {
+        println!("> {program} {}", args.join(" "));
+        running.push((name, Command::new(program).args(*args).current_dir(root()).spawn().map_err(|e| format!("{program}: {e}"))));
+    }
+    let mut failed = vec![];
+    for (name, child) in running {
+        match child.and_then(|mut c| c.wait().map_err(|e| e.to_string())) {
+            Ok(s) if s.success() => {}
+            Ok(s) => failed.push(format!("{name} failed with {s}")),
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
 }
 
 /// Launches the release build and records the result in docs/bench.csv.
@@ -161,6 +280,12 @@ fn dependencies(manifest: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_the_programs_with_tests() {
+        let said = "   Compiling a v0.1.0 (C:\\a)\n    Finished `test` profile in 1s\n  Executable unittests src\\lib.rs (target\\debug\\deps\\a-1.exe)\n  Executable tests\\server.rs (target\\debug\\deps\\server-2.exe)\n";
+        assert_eq!(super::test_programs(said).collect::<Vec<_>>(), [r"target\debug\deps\a-1.exe", r"target\debug\deps\server-2.exe"]);
+    }
+
     #[test]
     fn finds_only_real_dependencies() {
         let m = "[package]\nname = \"x\"\n\n[dependencies]\n# gpui = no\ngpui-kit = \"1\"\ntds = { path = \"../tds\" }\n\n[dev-dependencies]\nmssql-tds = \"1\"\n";
@@ -359,11 +484,11 @@ fn address(all: &[String]) -> Res {
 }
 
 /// Everything in the budgets that `bench` does not measure. Needs the LocalDB
-/// instance `SqlStudioDev` with `SqlStudioMany`; see crates/meta/examples/seed.rs.
+/// instance `SqlStudioDev` with `SqlStudioMany`, which `cargo xtask seed` makes.
 fn measure() -> Res {
     let exe = build()?;
     let out = env::temp_dir().join(format!("app-measure-{}.txt", std::process::id()));
-    let server = env::var("TEST_SQL_SERVER").unwrap_or(r"(localdb)\SqlStudioDev".into());
+    let server = server();
     // Not the data of whoever works here.
     let data = env::temp_dir().join(format!("app-measure-{}", std::process::id()));
     fs::create_dir_all(&data).map_err(|e| e.to_string())?;

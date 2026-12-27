@@ -1,1 +1,91 @@
 # SqlStudio
+
+A light, fast SQL Server client for Windows. It is made for a developer's normal day: write a query, press F5, read the results, look something up, change a row. It keeps the shortcuts and habits of SQL Server Management Studio (SSMS), and it starts in a fifth of a second.
+
+> **Status: before the first release.** Everything under [What it does](#what-it-does) is built and tested, but there is no installer to download yet, so you have to [build it](#build-it). *SqlStudio* is a working name and will change.
+
+## How it compares
+
+Measured on one computer with the same scripts and a local server. How, and what these numbers do not say, is in [docs/COMPARISON.md](docs/COMPARISON.md).
+
+| | SSMS 22 | SqlStudio |
+|---|---|---|
+| Start until connected | 1.92 s | 0.18 s |
+| Memory, connected and idle | 535 to 541 MB | 67 to 75 MB |
+| Memory with 1,000,000 rows shown | 779 to 832 MB | 166 to 168 MB |
+| 1,000,000 rows of 8 columns, F5 to the end | 4.4 s | 0.35 s |
+| Size on disk | 2,009 MB | 26 MB |
+
+SSMS does far more, and part of its size is what that needs. SqlStudio does not replace it for running a server: there is no Agent, no backup dialog, no designer and no user management. The full list is in [docs/PRODUCT.md](docs/PRODUCT.md).
+
+## What it does
+
+- **Connect** with Windows or SQL sign-in, to LocalDB, named instances or a pasted connection string. Saved connections have names, groups and colours, and can be imported from SSMS, Azure Data Studio and Visual Studio Code. Passwords are kept in Windows Credential Manager.
+- **Write** with completion that knows tables, columns, aliases, CTEs, temp tables and parameters, suggests whole `JOIN`s from foreign keys, and keeps working when other SQL in the file is broken. There is a formatter, snippets, folding, parameter help and go to definition. Mistakes are underlined while you type.
+- **Run** everything, the selection or the statement at the caret, with `GO` and `GO n`. Stop works at once. Open transactions are always visible, and unsaved text survives a crash.
+- **Read results** without a row limit. Sort, filter, search and total them, copy them as text, CSV, JSON, Markdown, `INSERT` or an `IN` list, and export to CSV, JSON or Excel.
+- **Look at execution plans**, estimated or actual, with the time of each operator by itself, the slowest ones first, warnings and missing indexes. `.sqlplan` files can be opened and saved.
+- **Find and script objects**: a tree, instant search over every name, and scripts for one object or many, in the right order and with data if you want.
+- **Edit rows** in the grid. You see the exact SQL before anything is sent, it runs in one transaction, and a row that somebody else changed in the meantime stops it.
+- **Stay safe**: `UPDATE` or `DELETE` without `WHERE` asks first, production servers are shown in red, and nothing is sent a second time by itself after a lost connection.
+
+Nothing about you or your queries is sent anywhere. The app talks to the servers you connect to, and looks for a new version only when you ask it to.
+
+The [user guide](docs/USER_GUIDE.md) is two minutes of reading. [Settings](docs/SETTINGS.md) lists every command and shortcut.
+
+## Supported servers
+
+| Server | |
+|---|---|
+| SQL Server 2025, with Express and LocalDB | All tests run against LocalDB 2025 |
+| Older versions | Meant to work, but not tested yet. Reports are welcome |
+| Azure SQL, Managed Instance, Fabric and Entra sign-in | Not supported for now |
+
+## Build it
+
+You need 64-bit Windows and:
+
+- [Rust](https://rustup.rs). The version comes from `rust-toolchain`, with the GNU toolchain. Visual Studio and the Windows SDK are not needed.
+- A MinGW-w64 GCC on the `PATH`, for example from [WinLibs](https://winlibs.com), because some libraries contain C code.
+
+```sh
+cargo xtask setup             # once: checks Rust, builds a stand-in for the shader compiler
+cargo run --release -p app
+```
+
+It takes the same switches as SSMS: `app.exe -S server -d database file.sql`.
+
+## Work on it
+
+| Command | What it does |
+|---|---|
+| `cargo xtask check` | Everything that has to pass: layers, format, libraries, clippy and all tests |
+| `cargo xtask deny` | Only the libraries: known holes, licenses and where they come from ([deny.toml](deny.toml)) |
+| `cargo xtask seed` | Makes the large test databases. Existing ones stay, unless you add `again` |
+| `cargo xtask bench` | Launch time, memory and size, added to [docs/bench.csv](docs/bench.csv) |
+| `cargo xtask measure` | Every other budget, in the real window |
+| `cargo xtask package` | The installer, in `target/installer` |
+
+The tests need a SQL Server they may create databases on: the LocalDB instance `SqlStudioDev` (`sqllocaldb create SqlStudioDev`), or the server named in `TEST_SQL_SERVER`.
+
+The code is a set of small crates, and only `app` knows about the window:
+
+| Crate | |
+|---|---|
+| `app` | The window: editor, grid, tree, plans and dialogs, with [GPUI](https://www.gpui.rs) |
+| `session` | One connection for each tab: run, cancel, messages |
+| `tds` | The only crate that names the driver, Microsoft's `mssql-tds` with [small changes](THIRD_PARTY_NOTICES.md) |
+| `results` | Rows by column, kept in memory or on disk; copy and export |
+| `tsql` | Lexer, statements, scopes and formatter |
+| `meta` | What is in a database: names, search, completion and scripts |
+| `plan` | Execution plans: reading, layout and findings |
+| `edit` | Changes to rows: checks, SQL and conflicts |
+| `local`, `profiles`, `markup` | Settings and history; saved connections; a small XML reader |
+
+Speed is a feature with a budget: a change that breaks one of the budgets in [docs/PRODUCT.md](docs/PRODUCT.md) is a bug. How everything fits together, what is done and what is open is in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md), and the way to a release in [docs/RELEASE.md](docs/RELEASE.md).
+
+## License
+
+[MIT](LICENSE). Code from others is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+SQL Server and SQL Server Management Studio are products of Microsoft, which has nothing to do with this project.

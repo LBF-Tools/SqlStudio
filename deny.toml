@@ -1,0 +1,60 @@
+# Which libraries may be used: `cargo xtask deny`, also a part of `cargo xtask check`.
+
+[graph]
+targets = ["x86_64-pc-windows-gnu"]
+all-features = false
+
+[advisories]
+# Known holes always fail. Libraries that nobody looks after only matter when we
+# chose them ourselves; the others come with GPUI and change when it does.
+unmaintained = "workspace"
+yanked = "deny"
+# All of these are in `zip` 8, which only the updater `velopack` uses, and it asks
+# for that version. It unpacks single entries by itself and calls neither
+# `extract` nor the reader for streams. Passwords (`aes-crypto`) and the old ways
+# to pack (`legacy-zip`) are not built in. Look again when `velopack` is upgraded.
+ignore = [
+    { id = "RUSTSEC-2026-0367", reason = "only in extract, which is not called" },
+    { id = "RUSTSEC-2026-0368", reason = "only in extract, which is not called" },
+    { id = "RUSTSEC-2026-0369", reason = "only in extract, which is not called" },
+    { id = "RUSTSEC-2026-0429", reason = "only in extract, which is not called" },
+    { id = "RUSTSEC-2026-0545", reason = "aes-crypto is not built in" },
+    { id = "RUSTSEC-2026-0546", reason = "only in extract, which is not called" },
+    { id = "RUSTSEC-2026-0547", reason = "legacy-zip is not built in" },
+    { id = "RUSTSEC-2026-0548", reason = "only in the reader for streams, which is not used" },
+]
+
+[licenses]
+# Everything here may be shipped in a closed program. The installer brings the
+# texts, see `cargo xtask licenses`.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# Our own crates are under LICENSE and are not published.
+private = { ignore = true }
+
+[bans]
+# GPUI brings many libraries twice. That costs size, which `bench` watches.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # 13 MB, and wrong for T-SQL. See docs/M0_RESULTS.md.
+    { crate = "tree-sitter-sql" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

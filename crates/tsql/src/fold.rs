@@ -6,7 +6,11 @@ use crate::lexer::{Kind, Token, lex};
 /// from BEGIN to END, brackets and comments over several lines, and what lies
 /// between `--#region` and `--#endregion`. At most one starts on a line.
 pub fn folds(src: &str) -> Vec<(usize, usize)> {
-    let t = lex(src);
+    folds_of(src, &lex(src))
+}
+
+/// The same for a text that was cut into tokens before.
+pub fn folds_of(src: &str, t: &[Token]) -> Vec<(usize, usize)> {
     let mut lines = Lines { src, at: 0, line: 0 };
     let mut out: Vec<(usize, usize)> = vec![];
     let (mut blocks, mut brackets, mut regions, mut cases) = (vec![], vec![], vec![], 0usize);

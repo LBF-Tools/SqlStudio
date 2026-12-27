@@ -9,7 +9,7 @@ use crate::connect::{ConnectForm, FormEvent, Login, shade};
 use crate::explorer::{Explorer, ExplorerEvent, What};
 use crate::picker::{self, Item};
 use crate::query::{QueryTab, Status, TabEvent};
-use crate::shared::Shared;
+use crate::shared::{Shared, kept};
 use crate::{Start, viewer};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::AppMenuBar;
@@ -1023,14 +1023,14 @@ fn history_item(e: Entry, now: u64) -> Item<Entry> {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.current() {
             Some(t) => t.clone().into_any_element(),
             None => self.form.clone().into_any_element(),
         };
         let content = if Shared::settings(cx).object_explorer {
             h_resizable("main")
-                .child(resizable_panel().size(px(280.0)).size_range(px(160.0)..px(900.0)).child(self.explorer.clone()))
+                .child(resizable_panel().size(px(280.0)).size_range(px(160.0)..px(900.0)).child(kept(&self.explorer, window)))
                 .child(resizable_panel().child(content))
                 .into_any_element()
         } else {
@@ -2724,6 +2724,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn typing_draws_only_what_changes(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 1 AS a", true, cx);
+        wait(&w, cx, idle);
+        quiet(&w, cx);
+        let drawn = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            w.read_with(cx, |w, cx| (w.explorer.read(cx).drawn, w.tabs[w.active].read(cx).grid_drawn(cx)))
+        };
+        let start = drawn(cx);
+        assert!(start.0 > 0 && start.1 > 0, "{start:?}");
+        press("ctrl-end", cx);
+        let start = drawn(cx);
+        type_text(" b, c", cx);
+        assert_eq!(text(&w, cx), "SELECT 1 AS a b, c");
+        assert_eq!(drawn(cx), start, "neither the tree nor the rows");
+        // The search box is a part of the tree: its text and its caret show.
+        press("ctrl-shift-o", cx);
+        let before = drawn(cx);
+        type_text("ab", cx);
+        let typed = drawn(cx);
+        assert!(typed.0 >= before.0 + 2 && typed.1 == before.1, "{before:?} {typed:?}");
+        press("left", cx);
+        assert!(drawn(cx).0 > typed.0, "the caret moved");
+        // The same for the search above the rows.
+        press("f6", cx);
+        let area = cx.debug_bounds("grid-cells").unwrap().center();
+        cx.simulate_click(area, Modifiers::none());
+        press("ctrl-f", cx);
+        let before = drawn(cx);
+        type_text("1", cx);
+        let typed = drawn(cx);
+        assert!(typed.1 > before.1 && typed.0 == before.0, "{before:?} {typed:?}");
+        press("left", cx);
+        assert!(drawn(cx).1 > typed.1, "the caret moved");
+    }
+
+    #[gpui::test]
     fn a_name_can_be_dragged_into_the_editor(cx: &mut TestAppContext) {
         let (name, w, cx) = shop(cx);
         set_text(&w, "SELECT * FROM ", cx);
@@ -2769,7 +2806,7 @@ mod tests {
         assert!(cx.update(|_, cx| Shared::settings(cx).object_explorer), "searching shows it again");
     }
 
-    /// Needs the database of `cargo run -p meta --example seed`, so it does
+    /// Needs the database of `cargo xtask seed`, so it does
     /// nothing elsewhere. The times are those of a debug build.
     #[gpui::test]
     fn fifty_thousand_objects_do_not_stop_the_window(cx: &mut TestAppContext) {

@@ -69,3 +69,19 @@ pub fn spoken(id: &'static str, role: gpui_kit::Role, text: String, at: gpui_kit
     let it = gpui_kit::div().id(id).absolute().left(at.origin.x).top(at.origin.y).w(at.size.width).h(at.size.height);
     it.role(role).aria_label(text).aria_active_descendant()
 }
+
+/// A part of the window that is only drawn again when it says that it changed,
+/// so that typing beside it costs nothing. It fills its place. Whoever uses this
+/// has to `notify` for every change, also for one in a field inside of it: see
+/// `with_field`. A screen reader would lose what is kept, so with one of them
+/// everything is drawn every time.
+pub fn kept<T: gpui_kit::Render>(part: &gpui_kit::Entity<T>, window: &gpui_kit::Window) -> gpui_kit::AnyElement {
+    use gpui_kit::Styled as _;
+    let whole = gpui_kit::StyleRefinement::default().size_full();
+    gpui_kit::base::cached_unless_a11y(part.clone().into(), whole, window)
+}
+
+/// Draws a part again when a field in it changes, such as its caret.
+pub fn with_field<T: 'static, F: 'static>(field: &gpui_kit::Entity<F>, cx: &mut gpui_kit::Context<T>) -> gpui_kit::Subscription {
+    cx.observe(field, |_, _, cx| cx.notify())
+}

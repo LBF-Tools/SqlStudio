@@ -249,6 +249,13 @@ async fn all(w: &mut Work, out: &mut String) -> Result<(), String> {
     first.write(out);
     whole.write(out);
 
+    // Typing while the rows of the last query are on the screen.
+    stage(w, "typing beside results");
+    for c in " where object_id > 5 and name like 'a' ".repeat(4).chars() {
+        send(w, if c == ' ' { "space" } else { "a" }, Some(c));
+        timer(w, Duration::from_millis(30)).await;
+    }
+
     stage(w, "cancelling");
     let mut stop = Times::new("Cancel to cancelled", 250.0);
     write(w, "SELECT COUNT_BIG(*) FROM sys.all_columns a CROSS JOIN sys.all_columns b CROSS JOIN sys.all_columns c".into());

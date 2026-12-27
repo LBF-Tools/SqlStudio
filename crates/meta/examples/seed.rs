@@ -1,5 +1,6 @@
-//! Makes the test database `SqlStudioMany` with 50,000 objects.
-//! Run with `cargo run --release -p meta --example seed -- <server> [again]`,
+//! Makes a test database with 50,000 objects.
+//! Run with `cargo xtask seed`, or
+//! `cargo run --release -p meta --example seed -- <server> <database> [again]`,
 //! where `again` drops the database from an earlier run first.
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,17 +11,26 @@ async fn main() {
     const TABLES: usize = 30_000;
     const PROCEDURES: usize = 15_000;
     const VIEWS: usize = 5_000;
-    let mut o = Options::new(std::env::args().nth(1).expect("a server"));
-    o.encryption = Encryption::Optional;
+    let a: Vec<String> = std::env::args().collect();
+    let (Some(server), Some(name)) = (a.get(1), a.get(2)) else { panic!("usage: seed <server> <database> [again]") };
+    assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "a plain name for the database");
+    let mut o = Options::new(server);
+    (o.encryption, o.connect_timeout) = (Encryption::Optional, 60);
     let start = Instant::now();
     let mut c = Connection::connect(&o, &Cancel::default(), |_| {}).await.unwrap();
-    if std::env::args().nth(2).as_deref() == Some("again") {
-        c.run_quietly("DROP DATABASE IF EXISTS SqlStudioMany", &Cancel::default()).await.unwrap();
+    if a.get(3).map(String::as_str) == Some("again") {
+        c.run_quietly(&format!("DROP DATABASE IF EXISTS {name}"), &Cancel::default()).await.unwrap();
     }
-    let make = "IF DB_ID('SqlStudioMany') IS NOT NULL THROW 50000, 'SqlStudioMany exists already. Drop it first.', 1; \
-        CREATE DATABASE SqlStudioMany; ALTER DATABASE SqlStudioMany SET RECOVERY SIMPLE, DELAYED_DURABILITY = FORCED;";
-    c.run_quietly(make, &Cancel::default()).await.unwrap();
-    o.database = "SqlStudioMany".into();
+    let make = format!(
+        "IF DB_ID('{name}') IS NOT NULL THROW 50000, 'exists already', 1; \
+         CREATE DATABASE {name}; ALTER DATABASE {name} SET RECOVERY SIMPLE, DELAYED_DURABILITY = FORCED;"
+    );
+    if let Err(e) = c.run_quietly(&make, &Cancel::default()).await {
+        let text = e.to_string();
+        assert!(text.contains("exists already"), "{text}");
+        return println!("{name} exists already and stays as it is. Say \"again\" to make it anew.");
+    }
+    o.database = name.clone();
     let words = ["Order", "Customer", "Invoice", "Product", "Stock", "Payment", "Ledger", "Shipment", "Contract", "Employee"];
     let one = Arc::new(move |i: usize| {
         let (a, b) = (words[i % 10], words[i / 10 % 10]);
@@ -52,5 +62,5 @@ async fn main() {
     for t in all {
         t.await.unwrap();
     }
-    println!("{} objects in {:?}", TABLES + PROCEDURES + VIEWS, start.elapsed());
+    println!("{name}: {} objects in {:?}", TABLES + PROCEDURES + VIEWS, start.elapsed());
 }

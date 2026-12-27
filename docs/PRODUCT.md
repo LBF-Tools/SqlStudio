@@ -27,17 +27,17 @@ These are targets. "Today" is the M7 app on the development machine.
 
 | Budget | Target | Today |
 |---|---|---|
-| Launch to first usable frame (warm, median) | 250 ms or less | 173 ms |
+| Launch to first usable frame (warm, median) | 250 ms or less | 207 ms. It was 173 ms on 2026-12-24, but that program is as slow today |
 | Private memory, one connection, idle | 100 MB or less | 63 MB; 77 MB with 50,000 objects known (M4) |
-| Installer download | 20 MB or less | **21.0 MB, over.** 7.2 MB of that is the installer framework |
-| Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | 5.1 ms |
-| Key press to painted character, p99 | 16 ms or less | 12.9 ms |
-| Completion popup with 50,000 objects cached | 16 ms or less | 11.3 ms at worst |
-| First rows on screen after they reach the client | 50 ms or less | 11 ms in the middle, 20 ms at worst |
-| Cancel click to cancelled query, local server | 250 ms or less | 5 ms at worst |
-| Longest UI-thread task in normal use | 8 ms or less | **10 ms, narrowly over.** Typing; everything else stays below 8 ms. Opening the first script of 50 kB takes 25 ms once |
+| Installer download | 20 MB or less | 19.2 MB. 7.2 MB of that is the installer framework |
+| Grid scroll, 1M rows x 200 columns, p99 frame | 7 ms or less | 3.5 ms |
+| Key press to painted character, p99 | 16 ms or less | 7.5 ms; 8.1 ms with 30% of the CPU busy |
+| Completion popup with 50,000 objects cached | 16 ms or less | 6.6 ms at worst |
+| First rows on screen after they reach the client | 50 ms or less | 11 ms in the middle, 22 ms at worst |
+| Cancel click to cancelled query, local server | 250 ms or less | 9 ms at worst |
+| Longest UI-thread task in normal use | 8 ms or less | 6.9 ms at worst in 8 runs, while typing. Opening the first script of 50 kB takes 20 ms once |
 
-Launch, memory and installer were measured on 2026-12-24 at `3fd710a`, the rest at `e35e28a` as the worse of two runs, with other programs using 16% and 39% of the CPU. Drawing times are those of the UI thread, without the graphics card.
+Measured on 2026-12-27 with the changes after `c3c92e1`, each as the worst of all runs. Drawing times are those of the UI thread, without the graphics card.
 
 With a large build beside it, the window can still stand still for 100 ms and more. That comes from a lock in Windows' window system that all programs share: a program that only posts messages to itself sees such pauses too. `cargo xtask measure` shows for every long wait how much of it the app worked itself.
 

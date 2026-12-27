@@ -8,7 +8,7 @@ use crate::commands::*;
 use crate::connect::Login;
 use crate::generate;
 use crate::grid::grouped;
-use crate::shared::Shared;
+use crate::shared::{Shared, with_field};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
@@ -169,7 +169,10 @@ pub struct Explorer {
     searching: Option<Task<()>>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
-    _events: Subscription,
+    _events: [Subscription; 2],
+    /// How often it was drawn.
+    #[cfg(test)]
+    pub drawn: usize,
 }
 
 impl EventEmitter<ExplorerEvent> for Explorer {}
@@ -204,6 +207,7 @@ impl Explorer {
             }
             _ => {}
         });
+        let caret = with_field(&search, cx);
         Self {
             engine,
             servers: vec![],
@@ -218,7 +222,9 @@ impl Explorer {
             searching: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
-            _events: events,
+            _events: [events, caret],
+            #[cfg(test)]
+            drawn: 0,
         }
     }
 
@@ -1244,6 +1250,10 @@ fn spoken_kind(k: Kind) -> &'static str {
 
 impl Render for Explorer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.drawn += 1;
+        }
         let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
         let count = self.count();
         let list = uniform_list(

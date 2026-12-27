@@ -78,7 +78,7 @@ struct Finder {
     only: bool,
     /// Matching rows as shown, while the others are not hidden.
     matches: Vec<u32>,
-    _events: Subscription,
+    _events: [Subscription; 2],
 }
 
 pub struct Grid {
@@ -104,6 +104,9 @@ pub struct Grid {
     focus: FocusHandle,
     /// Only when the rows can be edited.
     edits: Option<editing::Edits>,
+    /// How often it was drawn.
+    #[cfg(test)]
+    pub drawn: usize,
 }
 
 impl Grid {
@@ -129,6 +132,8 @@ impl Grid {
             bounds: Rc::default(),
             focus: cx.focus_handle(),
             edits: None,
+            #[cfg(test)]
+            drawn: 0,
         }
     }
 
@@ -457,8 +462,15 @@ impl Grid {
                 InputEvent::PressEnter { shift, .. } => g.next_match(!shift, cx),
                 _ => {}
             });
-            self.finder =
-                Some(Finder { input, needle: Needle::new(""), text: String::new(), only: false, matches: vec![], _events: events });
+            let caret = crate::shared::with_field(&input, cx);
+            self.finder = Some(Finder {
+                input,
+                needle: Needle::new(""),
+                text: String::new(),
+                only: false,
+                matches: vec![],
+                _events: [events, caret],
+            });
         }
         if let Some(f) = &self.finder {
             f.input.update(cx, |i, cx| i.focus(window, cx));
@@ -869,6 +881,10 @@ pub fn grouped(n: u64) -> String {
 
 impl Render for Grid {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.drawn += 1;
+        }
         let glyphs = glyphs(window);
         self.measure(&glyphs);
         self.clamp();

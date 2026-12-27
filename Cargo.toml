@@ -20,6 +20,8 @@ needless_range_loop = "allow"
 # Microsoft's driver with live server messages. See docs/M0_RESULTS.md.
 [patch.crates-io]
 mssql-tds = { path = "vendor/mssql-tds" }
+# Says that JPEG is not supported, which saves 740 KB. See its src/lib.rs.
+zune-jpeg = { path = "vendor/zune-jpeg-none" }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -34,10 +36,42 @@ debug = false
 # them apart and strips the program.
 [profile.ship]
 inherits = "release"
+# 3 makes everything larger and only these faster: reading rows and SQL.
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 strip = false
 debug = "line-tables-only"
+
+[profile.ship.package.mssql-tds]
+opt-level = 3
+[profile.ship.package.tds]
+opt-level = 3
+[profile.ship.package.results]
+opt-level = 3
+[profile.ship.package.tsql]
+opt-level = 3
+[profile.ship.package.meta]
+opt-level = 3
+
+# Buttons, menus and dialogs, settings and files: a few at a time. What the
+# window paints by itself calls GPUI for nearly everything.
+[profile.ship.package.app]
+opt-level = "s"
+[profile.ship.package.edit]
+opt-level = "s"
+[profile.ship.package.gpui-component]
+opt-level = "s"
+[profile.ship.package.local]
+opt-level = "s"
+[profile.ship.package.plan]
+opt-level = "s"
+[profile.ship.package.profiles]
+opt-level = "s"
+[profile.ship.package.serde_json]
+opt-level = "s"
+[profile.ship.package.session]
+opt-level = "s"
 
 # Pictures, installing and the like do not have to be fast.
 [profile.ship.package.exr]
@@ -66,8 +100,6 @@ opt-level = "z"
 opt-level = "z"
 [profile.ship.package.zip]
 opt-level = "z"
-[profile.ship.package.zune-jpeg]
-opt-level = "z"
 [profile.ship.package.accesskit_consumer]
 opt-level = "z"
 [profile.ship.package.accesskit_windows]
@@ -87,4 +119,20 @@ opt-level = "z"
 [profile.ship.package.unicode-linebreak]
 opt-level = "z"
 [profile.ship.package.zune-inflate]
+opt-level = "z"
+[profile.ship.package.aho-corasick]
+opt-level = "z"
+[profile.ship.package.jiff-core]
+opt-level = "z"
+[profile.ship.package.markup5ever]
+opt-level = "z"
+[profile.ship.package.regex-automata]
+opt-level = "z"
+[profile.ship.package.regex-syntax]
+opt-level = "z"
+[profile.ship.package.roxmltree]
+opt-level = "z"
+[profile.ship.package.svgtypes]
+opt-level = "z"
+[profile.ship.package.x509-parser]
 opt-level = "z"

@@ -1,0 +1,22 @@
+[package]
+name = "zune-jpeg"
+# The version it stands in for.
+version = "0.5.17"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Stands in for the JPEG decoder, which is not needed. See src/lib.rs."
+
+[features]
+default = ["std"]
+arith = []
+log = []
+neon = []
+portable_simd = []
+std = []
+x86 = []
+
+[dependencies]
+zune-core = { version = "0.5.4", features = ["std"] }
+
+[workspace]

@@ -19,7 +19,11 @@ pub enum Class {
 
 /// Tokens worth colouring, in order. Plain ones are left out.
 pub fn classify(src: &str) -> Vec<(Token, Class)> {
-    let t = lex(src);
+    classify_tokens(src, &lex(src))
+}
+
+/// The same for a text that was cut into tokens before.
+pub fn classify_tokens(src: &str, t: &[Token]) -> Vec<(Token, Class)> {
     let mut out = Vec::with_capacity(t.len());
     for (i, k) in t.iter().enumerate() {
         let class = match k.kind {

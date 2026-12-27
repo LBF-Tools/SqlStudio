@@ -51,7 +51,7 @@ app            GPUI shell, editor host, grid, tree, plan view, dialogs
  ├─ plan       showplan parser, layout, analysis rules
  ├─ edit       changes to rows: checking, SQL, conflicts, applying
  └─ tsql       lexer, batches, statements, scope, completion, formatter
-xtask          check, bench, seed, package
+xtask          check, deny, seed, bench, measure, package
 ```
 
 Rules:
@@ -153,12 +153,12 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 
 **Setup**
 - [x] `git init`, workspace, toolchain pin, `xtask setup` and `xtask check`
-- [ ] `cargo deny`
+- [x] `cargo deny`: known holes, licenses and origins, with `deny.toml`. A part of `cargo xtask check`
 - [x] Turn `spikes/fxc-shim` into a build tool so GPUI builds from a clean checkout
 - [x] Install LocalDB 2025 CU3 or later (**needs user approval and admin rights**; the original 2025 build crashes on vector and regex)
-- [ ] `xtask seed`: a 50,000-object database, a table with every data type, and a 5-million-row table
+- [x] `xtask seed`: a 50,000-object database, a table with every data type, and a 5-million-row table. A database that exists is left alone
 - [x] `xtask bench`: launch time, memory and exe size, appended to `docs/bench.csv`
-- [ ] Extend it to grid scrolling, typing and completion
+- [x] Extend it to grid scrolling, typing and completion: `cargo xtask measure`
 - [x] Find out what fills the 34.5 MB GPUI exe: the bundled SQL grammar was 13 MB of it. Without it, 21.2 MB
 
 **Spike A: driver**
@@ -209,7 +209,7 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 
 - [ ] Alt+Break checked by hand; tests cannot press it
 - [x] Launch 183 ms (budget 250 ms), 61 MB private, exe 29.2 MB; 5 million rows read in 1.7-1.9 s
-- [ ] Grid scrolling measured in the real app, not only in the M0 spike
+- [x] Grid scrolling measured in the real app, not only in the M0 spike: `cargo xtask measure`
 - [ ] Tried against the user's older server
 
 **Exit:** connect to LocalDB, run a multi-batch script with errors, scroll 5 million rows, cancel midway. Launch, memory and grid budgets pass.
@@ -248,7 +248,7 @@ Not checked yet:
 - [x] Generate scripts for many objects in dependency order, with optional data
 - [x] Side panel that can be resized and hidden (F8). Free docking is dropped: one panel has nothing to dock with
 
-Measured with `cargo run --release -p meta --example seed` and `--example measure`, 50,000 objects and 250,000 columns on LocalDB:
+Measured with `cargo xtask seed` and `cargo run --release -p meta --example measure`, 50,000 objects and 250,000 columns on LocalDB:
 
 | | |
 |---|---|
@@ -364,7 +364,7 @@ Left out on purpose:
 
 **Exit:** every budget in PRODUCT.md passes on a clean Windows install. No known data-loss bug.
 
-**State on 2026-12-24:** not released. No data-loss bug is known. Two budgets are missed: the installer by 1 MB, and the longest UI-thread task by 2 ms. Nothing was tried on a clean Windows yet.
+**State on 2026-12-27:** not released. No data-loss bug is known, and every budget is met on the development machine. Nothing was tried on a clean Windows yet. What is open needs a decision or a person at the screen.
 
 After 1.0, follow the list in PRODUCT.md.
 
@@ -391,13 +391,19 @@ After 1.0, follow the list in PRODUCT.md.
 | Install MSVC Build Tools | Optional, before M7 | Yes, before the first release |
 | Which older SQL Server versions to support | M0 | Test the oldest one early; it decides protocol and encryption settings |
 | Public name | M7 | Decide early, it affects the app ID |
-| Open source or commercial, and which licence | Before publishing any code | none yet |
+| Open source or commercial, and which licence | Decided: MIT, see `LICENSE` | |
 | Code signing certificate | M7 | Needed for a smooth install |
 
 ## 7. Decision log
 
 | Date | Decision |
 |---|---|
+| 2026-12-27 | The shipped program is built with level 2, and with "s" or "z" where little runs. Reading rows and SQL keep level 3. Drawing the grid takes about 0.1 ms longer, nothing else changed |
+| 2026-12-27 | `panic = "abort"` would make it smaller still, but a failure in one tab would close them all |
+| 2026-12-27 | GPUI brings a JPEG decoder four times, 740 KB. `vendor/zune-jpeg-none` stands in for it and says that JPEG is not supported. The app only has SVG icons |
+| 2026-12-27 | The tree and finished results are only drawn again when they change. Whatever is kept must watch the fields inside it, and nothing is kept while a screen reader is connected: it would hear nothing of it |
+| 2026-12-27 | One run says little about the longest wait: the same program had 5 to 17 ms. Old and new are compared in turns, several times |
+| 2026-12-27 | `zip` 8 has eight known holes and comes with the updater, which calls none of that code. `deny.toml` has the reason for each. Look again with every new `velopack` |
 | 2026-12-24 | Fourth driver patch: the login names the real process. The driver sent 0, so `sys.dm_exec_sessions` could not say which program a session belongs to. The comparison with SSMS brought it up |
 | 2026-12-24 | The pause of 89 ms while typing was not typing. The measurement blamed it on the wrong step and could not tell our work from waits inside Windows. It now counts the processor cycles of the UI thread and notes the stack of every long wait. No single task of ours came near 89 ms in over 60 runs |
 | 2026-12-23 | Administrators are not asked with `HAS_DBACCESS` whether they may enter each database. Asking goes into the database, and the server's log showed it deadlocking with people's own `ALTER DATABASE` and `DROP DATABASE`. Listing also takes half the time on a busy server |

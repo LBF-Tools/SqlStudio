@@ -33,3 +33,7 @@ SOFTWARE.
 ## Microsoft mssql-tds
 
 `vendor/mssql-tds` is Microsoft's driver with small changes marked `LOCAL PATCH`. Its license is in that folder.
+
+## JPEG
+
+`vendor/zune-jpeg-none` has the name of the library `zune-jpeg` and none of its code. It is ours, and only says that JPEG is not supported.
