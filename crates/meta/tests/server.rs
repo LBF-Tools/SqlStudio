@@ -2160,3 +2160,136 @@ async fn a_user_without_a_login_can_work() {
     let user = users.iter().find(|p| p.name == "somebody").unwrap();
     assert_eq!((user.kind.as_str(), user.orphan), ("user with password", false));
 }
+
+/// Two small jobs of its own, which only touch `tempdb`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server with a running Agent, see TEST_SQL_SERVER"]
+async fn a_job_really_runs() {
+    let mut c = Connection::connect(&options("msdb"), &Cancel::default(), |_| {}).await.unwrap();
+    let (good, bad) = (format!("meta_test_{}", std::process::id()), format!("meta_test_{} fails", std::process::id()));
+    let make = |name: &str, first: &str, second: &str| {
+        format!(
+            "DECLARE @id uniqueidentifier; EXEC dbo.sp_add_job @job_name = N'{name}', @job_id = @id OUTPUT; \
+             EXEC dbo.sp_add_jobstep @job_id = @id, @step_name = N'look', @subsystem = N'TSQL', @command = N'{first}', @database_name = N'tempdb', @on_success_action = 3; \
+             EXEC dbo.sp_add_jobstep @job_id = @id, @step_name = N'wait', @subsystem = N'TSQL', @command = N'{second}', @database_name = N'tempdb'; \
+             EXEC dbo.sp_add_jobserver @job_id = @id;"
+        )
+    };
+    let s = Server::new(options(""), None);
+    // Nothing in here may panic, because the jobs have to go away again.
+    let odd = |what: String| tds::Error::Connection(what);
+    let refusal = |r: Result<(), tds::Error>| r.err().map_or("it was allowed".to_string(), |e| e.to_string());
+    let got = async {
+        c.run_quietly(&make(&good, "SELECT 1", "WAITFOR DELAY ''00:00:06''"), &Cancel::default()).await?;
+        c.run_quietly(&make(&bad, "SELECT * FROM dbo.is_not_there", "SELECT 1"), &Cancel::default()).await?;
+        // Waits until a job is as wanted, and says what it was like all the way.
+        let until = async |name: &str, wanted: &dyn Fn(&meta::Job) -> bool| {
+            let mut seen: Vec<String> = vec![];
+            for _ in 0..150 {
+                let (agent, jobs) = s.jobs().await?;
+                let j = jobs.into_iter().find(|j| j.name == name).filter(|_| agent == meta::Agent::Runs);
+                let j = j.ok_or_else(|| odd(format!("{name} is not there, or the Agent is not: {agent:?}")))?;
+                let now = format!("{:?} {:?}", j.doing, j.last);
+                if seen.last() != Some(&now) {
+                    seen.push(now);
+                }
+                if wanted(&j) {
+                    return Ok::<_, tds::Error>((j, seen));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Err(odd(format!("{name}: {seen:?}")))
+        };
+        let new = until(&good, &|_| true).await?.0;
+        // Stopped in the second step.
+        s.start_job(&new.id).await?;
+        let running = until(&good, &|j| j.doing.as_ref().is_some_and(|d| d.contains("step 2"))).await?;
+        let again = refusal(s.start_job(&new.id).await);
+        s.stop_job(&new.id).await?;
+        let stopped = until(&good, &|j| j.doing.is_none() && j.last_run.is_some()).await?;
+        // To its end.
+        s.start_job(&new.id).await?;
+        let ended = until(&good, &|j| j.doing.is_none() && j.last == JobOutcome::Succeeded).await?;
+        let details = s.job_details(&new.id).await?;
+        // One that fails.
+        let other = until(&bad, &|_| true).await?.0;
+        s.start_job(&other.id).await?;
+        let failed = until(&bad, &|j| j.doing.is_none() && j.last_run.is_some()).await?;
+        let why = s.job_details(&other.id).await?;
+        let idle = refusal(s.stop_job(&other.id).await);
+        Ok::<_, tds::Error>((new, running, again, stopped, ended, details, failed, why, idle))
+    }
+    .await;
+    // The history goes with the job.
+    for name in [&good, &bad] {
+        let sql = format!("IF EXISTS (SELECT 1 FROM dbo.sysjobs WHERE name = N'{name}') EXEC dbo.sp_delete_job @job_name = N'{name}';");
+        c.run_quietly(&sql, &Cancel::default()).await.unwrap();
+    }
+    let (new, running, again, stopped, ended, details, failed, why, idle) = got.unwrap();
+    println!(
+        "{:?}\n{:?}\n{:?}\n{:?}\n{again}\n{idle}\n{:#?}\n{:#?}",
+        running.1, stopped.1, ended.1, failed.1, details.history, why.history
+    );
+    assert_eq!((new.doing, new.last, new.last_run), (None, JobOutcome::Unknown, None));
+    assert_eq!(running.0.doing.as_deref(), Some("Running, step 2 (wait)"));
+    assert!(again.contains("already") && idle.contains("not currently running"), "{again}\n{idle}");
+    assert_eq!((stopped.0.last, failed.0.last), (JobOutcome::Stopped, JobOutcome::Failed));
+    let line = |r: &meta::JobRun| (r.step.as_ref().map(|s| s.0), r.outcome);
+    use JobOutcome::{Failed, Stopped, Succeeded};
+    assert_eq!(
+        details.history.iter().map(line).collect::<Vec<_>>(),
+        [(None, Succeeded), (Some(1), Succeeded), (Some(2), Succeeded), (None, Stopped), (Some(1), Succeeded), (Some(2), Stopped)]
+    );
+    assert!((5..=9).contains(&details.history[0].seconds), "{:?}", details.history[0]);
+    assert_eq!(why.history.iter().map(line).collect::<Vec<_>>(), [(None, Failed), (Some(1), Failed)]);
+    assert!(why.history[1].message.contains("is_not_there"), "{:?}", why.history[1]);
+}
+
+/// One small file in the backup folder of the server, which is removed again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an edition that compresses, which LocalDB does not, see TEST_SQL_SERVER"]
+async fn a_compressed_backup_is_smaller_and_comes_back() {
+    let mut db = Db::new().await;
+    let s = Server::new(options("master"), None);
+    db.run("CREATE TABLE dbo.T (Id int IDENTITY PRIMARY KEY, Text char(4000) NOT NULL DEFAULT 'the same again'); INSERT dbo.T (Text) SELECT TOP 2000 'x' FROM sys.all_columns;").await;
+    let facts = s.backup_facts(&db.name).await.unwrap();
+    let folder = facts.folder.clone().expect("the server names no folder for backups");
+    let file = format!("{}\\{}.bak", folder.trim_end_matches('\\'), db.name);
+    let copy = format!("{}_copy", db.name);
+    let got = async {
+        let b =
+            Backup { database: db.name.clone(), file: file.clone(), compress: true, verify: true, copy_only: true, ..Default::default() };
+        s.back_up(&b, &Work::default()).await?;
+        let sets = s.backups_in(&file).await?;
+        let files = s.files_in(&file, 1).await?;
+        let places = s.places_for(&copy, &files).await?;
+        let r = Restore { file: file.clone(), sets: vec![(1, false)], database: copy.clone(), files: places, ..Default::default() };
+        s.restore(&r, &Work::default()).await?;
+        Ok::<_, tds::Error>(sets)
+    }
+    .await;
+    let rows = match &got {
+        Ok(_) => db.rows(&format!("SELECT COUNT(*) AS n FROM {copy}.dbo.T")).await,
+        Err(_) => vec![],
+    };
+    let sizes = db
+        .rows(&format!("SELECT CONVERT(int, backup_size / 1024) AS whole, CONVERT(int, compressed_backup_size / 1024) AS small FROM msdb.dbo.backupset WHERE database_name = N'{}' ORDER BY backup_set_id", db.name))
+        .await;
+    let away = format!(
+        "USE master; IF DB_ID(N'{copy}') IS NOT NULL BEGIN ALTER DATABASE {copy} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {copy} END; \
+         EXEC msdb.dbo.sp_delete_database_backuphistory @database_name = N'{0}'; EXEC msdb.dbo.sp_delete_database_backuphistory @database_name = N'{copy}'; \
+         EXEC master.sys.xp_delete_files N'{1}';",
+        db.name,
+        file.replace('\'', "''")
+    );
+    let clean = db.c.run_quietly(&away, &Cancel::default()).await.map(|_| ());
+    let left = db.rows(&format!("SELECT CONVERT(int, file_exists) AS n FROM sys.dm_os_file_exists(N'{}')", file.replace('\'', "''"))).await;
+    db.drop().await;
+    println!("{file}: {sizes:?}; {:?}", facts);
+    assert!(clean.is_ok() && left[0][0].1.as_deref() == Some("0"), "{file} is still on the server: {clean:?}");
+    assert!(facts.can_compress);
+    let sets = got.unwrap();
+    assert_eq!((sets.len(), rows[0][0].1.as_deref()), (1, Some("2000")));
+    let kilobytes: Vec<i64> = sizes[0].iter().map(|c| c.1.as_ref().unwrap().parse().unwrap()).collect();
+    assert!(kilobytes[1] * 2 < kilobytes[0], "{kilobytes:?}");
+}

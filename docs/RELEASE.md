@@ -2,7 +2,7 @@
 
 1. Set `version` in `Cargo.toml`.
 2. `cargo xtask check` has to pass, and so do `cargo xtask bench` and `cargo xtask measure` on a quiet computer.
-3. `cargo test -p app -- --ignored fifty_tabs --nocapture` (about 2 minutes; makes and removes its own LocalDB instance). `cargo test -p meta --test server -- --ignored` does the same for a user without a login, in some seconds. The variables `TEST_SQL_SERVER`, `TEST_SQL_USER` and `TEST_SQL_PASSWORD` let the tests use another server; on one that others use, only run those that stay in databases of their own.
+3. `cargo test -p app -- --ignored fifty_tabs --nocapture` (about 2 minutes; makes and removes its own LocalDB instance). `cargo test -p meta --test server -- --ignored a_user_without_a_login` does the same for a user without a login, in some seconds. The variables `TEST_SQL_SERVER`, `TEST_SQL_USER` and `TEST_SQL_PASSWORD` let the tests use another server; on one that others use, only run those that stay in databases of their own. `a_job_really_runs` and `a_compressed_backup_is_smaller_and_comes_back` need a full SQL Server with a running Agent, and clean up after themselves.
 4. `cargo xtask package` writes the installer to `target/installer`. It says so if the installer is over 20 MB. The first build takes about 15 minutes.
 5. Keep `target/symbols/<version>.exe`. Without it, crash reports of that version cannot be read: `cargo xtask where app+0x1234 app+0x5678`.
 6. Install it on a clean Windows and go through the list below.

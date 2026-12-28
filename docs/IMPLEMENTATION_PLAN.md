@@ -394,8 +394,9 @@ Not checked yet:
 
 Not checked yet:
 
-- [ ] A server on another computer, and one whose account may not write to the folder
-- [ ] Compression, because LocalDB does not have it
+- [x] A server on another computer, into its own backup folder
+- [x] Compression: 13 MB became 0.6. The backup was verified and restored
+- [ ] A server whose account may not write to the folder
 - [ ] Backups in several files, on tape, in Azure or encrypted. They need a script
 - [ ] A database that takes minutes
 
@@ -475,7 +476,7 @@ Not checked yet:
 
 Not checked yet, because LocalDB has no Agent:
 
-- [ ] A job that really runs: its state in the list, starting and stopping it. The server's refusal is shown
+- [x] A job that really runs: its state and step in the list, starting and stopping it, one that fails, and the history of all
 - [x] A history of 40,000 lines: the last 5,000 are shown after half a second
 - [ ] Jobs that a master server sends out
 
@@ -600,6 +601,7 @@ Not checked yet:
 | 2026-12-28 | The installer has an ID of its own. It had that of the data folder, so the program went into the same folder, and installing or uninstalling deleted all saved connections and the history. Found when it was run for the first time |
 | 2026-12-28 | Whoever grants something to themselves, to `sa` or to `dbo` gets no error from the server but only a message, 4624. It counts as a refusal here |
 | 2026-12-28 | The user agreed to download `SqlPackage` for building and testing this. It lies in `target/tools` and is not in the repository. Everybody who uses the app is asked for themselves |
+| 2026-12-28 | A backup file holds either compressed backups or others, never both. Adding one of the other kind is refused and changes nothing. The dialog suggests a new file with the time in its name, so this only happens when somebody picks an old one |
 | 2026-12-28 | The script of a comparison writes changed objects in the same order as missing ones, because a missing view may need a column that a changed table only gets there. Columns that a foreign key, a computed column or a bound view depends on are left alone and named |
 | 2026-12-28 | The icon is drawn from two SVG files in `assets/icon`: a simpler one for up to 32 pixels. `windres` puts it into the program, because it comes with the compiler that is needed anyway |
 | 2026-12-28 | A DACPAC is never published into a database that is there. It becomes a script that somebody reads and runs, because that can lose data |
