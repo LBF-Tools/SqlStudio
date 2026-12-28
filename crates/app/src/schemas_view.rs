@@ -306,6 +306,10 @@ impl SchemasView {
         self.work.is_none() && !self.writing
     }
     #[cfg(test)]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    #[cfg(test)]
     pub fn found(&self) -> Vec<String> {
         let all = self.done.iter().flat_map(|s| &s.differences);
         all.map(|d| format!("{:?} {} {}", d.how, d.object.kind.name(), d.object.title())).collect()

@@ -1913,3 +1913,139 @@ async fn databases_with_other_rules_for_names_are_compared() {
     assert_eq!(found(x.unwrap()), ["OnlyFirst dbo.item", "Changed dbo.ORDERS"]);
     assert_eq!(found(y.unwrap()), ["OnlySecond dbo.item", "Changed dbo.Orders"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporal_table_is_filled_and_designed() {
+    let mut db = Db::new().await;
+    db.run(
+        "CREATE TABLE dbo.Prices (Id int PRIMARY KEY, Price decimal(9, 2) NOT NULL, Since datetime2 GENERATED ALWAYS AS ROW START NOT NULL, \
+             Until datetime2 GENERATED ALWAYS AS ROW END NOT NULL, PERIOD FOR SYSTEM_TIME (Since, Until)) \
+             WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.OldPrices)); INSERT dbo.Prices (Id, Price) VALUES (1, 5);",
+    )
+    .await;
+    let s = Server::new(options("master"), None);
+    let (path, mut i) = import(&db.name, "Prices", b"Id,Price\n2,7.5\n3,8\n");
+    i.create = false;
+    // The columns of the period are not among those that can be filled.
+    let columns = s.import_columns(&db.name, "dbo", "Prices").await.unwrap().unwrap();
+    let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+    let one =
+        |c: &meta::TableColumn| Some(ImportColumn { name: c.name.clone(), ty: c.ty.clone(), nullable: c.nullable, identity: c.identity });
+    i.columns = columns.iter().take(2).map(one).collect();
+    let filled = s.import(&i, &Work::default()).await.map_err(|e| e.to_string());
+    std::fs::remove_file(path).unwrap();
+    // Another column, and one that is wider.
+    let id: i32 = db.rows("SELECT OBJECT_ID('dbo.Prices') AS id").await[0][0].1.as_ref().unwrap().parse().unwrap();
+    let old = s.details(&db.name, id).await.unwrap();
+    let mut d = Design::of(&old);
+    d.fields.push(Field { name: "Note".into(), type_name: "nvarchar(50)".into(), nullable: true, ..Default::default() });
+    d.fields.iter_mut().find(|f| f.name == "Price").unwrap().type_name = "decimal(12, 2)".into();
+    let designed = match d.changes(&old) {
+        Ok(steps) => s.apply_design(&db.name, Some((id, &old)), &steps).await.map_err(|e| e.to_string()),
+        Err(e) => Err(e.join(" ")),
+    };
+    // Its history has to follow, and it is still kept.
+    db.run("UPDATE dbo.Prices SET Price = 9 WHERE Id = 1").await;
+    let now = db
+        .rows(
+            "SELECT (SELECT COUNT(*) FROM dbo.Prices) AS n, (SELECT COUNT(*) FROM dbo.OldPrices WHERE Price = 5) AS o, COL_LENGTH('dbo.OldPrices', 'Note') AS l, \
+             (SELECT temporal_type FROM sys.tables WHERE name = 'Prices') AS t",
+        )
+        .await;
+    // A temporal table cannot be dropped with its database in use, but the database can.
+    db.drop().await;
+    assert_eq!((names, filled, designed), (vec!["Id".into(), "Price".into()], Ok(2), Ok(())));
+    assert_eq!(now[0].iter().map(|c| c.1.clone().unwrap_or("-".into())).collect::<Vec<_>>(), ["3", "1", "100", "2"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_sessions_and_long_histories_are_read() {
+    let s = Server::new(options("master"), None);
+    // Twenty at a time, because each has to sign in.
+    let mut all = vec![];
+    for _ in 0..3 {
+        let some: Vec<_> = (0..20).map(|_| tokio::spawn(called("many sessions", "tempdb"))).collect();
+        for c in some {
+            all.push(c.await.unwrap());
+        }
+    }
+    let a = s.activity().await.unwrap();
+    let mine = a.sessions.iter().filter(|x| x.program == "many sessions").count();
+    drop(all);
+    assert_eq!(mine, 60);
+
+    let mut c = Connection::connect(&options("msdb"), &Cancel::default(), |_| {}).await.unwrap();
+    let name = format!("meta_long_{}", std::process::id());
+    let make = format!(
+        "DECLARE @id uniqueidentifier; EXEC dbo.sp_add_job @job_name = N'{name}', @job_id = @id OUTPUT; EXEC dbo.sp_add_jobserver @job_id = @id; \
+         INSERT dbo.sysjobhistory (job_id, step_id, step_name, sql_message_id, sql_severity, message, run_status, run_date, run_time, run_duration, \
+             operator_id_emailed, operator_id_netsent, operator_id_paged, retries_attempted, server) \
+         SELECT TOP (6000) @id, 0, N'(Job outcome)', 0, 0, N'The job succeeded.', 1, 20260101, 0, 5, 0, 0, 0, 0, @@SERVERNAME FROM sys.all_columns a CROSS JOIN sys.all_columns b"
+    );
+    c.run_quietly(&make, &Cancel::default()).await.unwrap();
+    let id = s.jobs().await.unwrap().1.into_iter().find(|j| j.name == name).map(|j| j.id);
+    let details = s.job_details(&id.unwrap_or_default()).await;
+    c.run_quietly(&format!("EXEC dbo.sp_delete_job @job_name = N'{name}'"), &Cancel::default()).await.unwrap();
+    let d = details.unwrap();
+    assert_eq!((d.history.len(), d.cut), (5000, true));
+}
+
+#[tokio::test]
+async fn a_row_of_another_database_leads_on_there() {
+    let (mut here, mut there) = (Db::new().await, Db::new().await);
+    there
+        .run("CREATE TABLE dbo.People (Id int PRIMARY KEY); CREATE TABLE dbo.Pets (Id int PRIMARY KEY, OwnerId int REFERENCES dbo.People)")
+        .await;
+    // The same names here must not get in the way.
+    here.run("CREATE TABLE dbo.Pets (Id int, OwnerId int)").await;
+    let s = Server::new(options(""), None);
+    let script = format!("SELECT * FROM {}.dbo.Pets", there.name);
+    let found = s.jumps(&here.name, &script, &["Id".to_string(), "OwnerId".into()]).await.unwrap().unwrap();
+    let want = (there.name.clone(), "dbo.People".to_string(), true);
+    here.drop().await;
+    there.drop().await;
+    assert_eq!(found.iter().map(|j| (j.database.clone(), j.title(), j.outward)).collect::<Vec<_>>(), [want]);
+}
+
+/// Makes and removes a LocalDB instance of its own, because a user without a login
+/// needs a setting of the whole server.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "makes its own LocalDB instance, about 20 seconds"]
+async fn a_user_without_a_login_can_work() {
+    let instance = format!("SqlStudioTest{}", std::process::id());
+    let local = |words: &[&str]| std::process::Command::new("sqllocaldb").args(words).output().unwrap().status.success();
+    assert!(local(&["create", &instance, "-s"]));
+    let server = format!(r"(localdb)\{instance}");
+    let folder = std::env::temp_dir().join(&instance);
+    std::fs::create_dir_all(&folder).unwrap();
+    let work = tokio::spawn(async move {
+        let mut c = Connection::connect(&Options { server: server.clone(), ..options("master") }, &Cancel::default(), |_| {}).await?;
+        for sql in [
+            "EXEC sp_configure 'contained database authentication', 1; RECONFIGURE".to_string(),
+            format!("CREATE DATABASE own CONTAINMENT = PARTIAL ON (NAME = own, FILENAME = '{}')", folder.join("own.mdf").display()),
+            "USE own; CREATE TABLE dbo.T (Id int PRIMARY KEY); CREATE USER somebody WITH PASSWORD = N'aA1!xyz987'; ALTER ROLE db_owner ADD MEMBER somebody".into(),
+        ] {
+            c.run_quietly(&sql, &Cancel::default()).await?;
+        }
+        let auth = tds::Auth::Sql { user: "somebody".into(), password: "aA1!xyz987".into() };
+        let s = Server::new(Options { server, auth, ..options("own") }, None);
+        let (names, system, users) = (s.catalog("own", None).await?, s.system().await?, s.principals(Some("own")).await?);
+        // What belongs to the server is not for them.
+        Ok::<_, tds::Error>((names, system, users, s.principals(None).await.is_err()))
+    })
+    .await;
+    // Whatever happened, the instance goes away again.
+    local(&["stop", &instance, "-k"]);
+    let gone = local(&["delete", &instance]);
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(&instance));
+    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+        let _ =
+            std::fs::remove_dir_all(std::path::Path::new(&p).join(r"Microsoft\Microsoft SQL Server Local DB\Instances").join(&instance));
+    }
+    let (names, system, users, refused) = work.unwrap().unwrap();
+    assert!(gone && refused);
+    assert_eq!(names.objects().iter().map(|o| o.title()).collect::<Vec<_>>(), ["dbo.T"]);
+    assert!(system.objects().iter().any(|o| o.title() == "sys.dm_exec_requests"));
+    let user = users.iter().find(|p| p.name == "somebody").unwrap();
+    assert_eq!((user.kind.as_str(), user.orphan), ("user with password", false));
+}

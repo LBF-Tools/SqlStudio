@@ -381,7 +381,7 @@ Begun before the release, because what is open in 1.0 waits for the user.
 Not checked yet:
 
 - [x] A login without the permissions. A SQL login that may do nothing sees only itself and is told so (LocalDB lets SQL logins in after all)
-- [ ] A server with hundreds of sessions
+- [x] A server with 300 sessions: read in 64 ms
 
 ### After 1.0: backup and restore
 
@@ -411,8 +411,9 @@ Not checked yet:
 
 Not checked yet:
 
-- [ ] A table with many millions of rows
-- [ ] Temporal and memory-optimized tables. The server refuses what it cannot do, and all stays as it was
+- [x] A table with 5 million rows: 3 to 5 s to count what would be lost, 5 s for fewer decimals, 33 s for a key that becomes `bigint`
+- [x] Temporal tables. Their history follows and is still kept
+- [ ] Memory-optimized tables. This LocalDB (17.0.5075) falls over when one is made, with an assertion of its own in `hkhost.cpp`, also without this program
 
 ### After 1.0: live plans, plan comparison and Query Store
 
@@ -441,7 +442,8 @@ Not checked yet:
 
 - [x] A file of 2 GB with 19 million rows: 5 s to read it for the types and 57 s to import it, 23 MB of memory, a log of 200 MB
 - [ ] A server on another computer
-- [ ] Always Encrypted, memory-optimized and temporal tables
+- [x] Temporal tables
+- [ ] Always Encrypted and memory-optimized tables
 - [ ] The file dialog. The test gives it the path
 
 ### After 1.0: SQLCMD mode, several servers and statistics
@@ -460,7 +462,7 @@ Not checked yet:
 
 - [ ] Really different servers. The tests use several databases of one LocalDB
 - [ ] A comparison with `sqlcmd` itself
-- [ ] An installation with the smaller, 32-bit setup. The portable version with the same programs starts
+- [x] An installation with the smaller, 32-bit setup: installed twice, started, and uninstalled
 
 ### After 1.0: jobs of SQL Server Agent
 
@@ -473,7 +475,8 @@ Not checked yet:
 Not checked yet, because LocalDB has no Agent:
 
 - [ ] A job that really runs: its state in the list, starting and stopping it. The server's refusal is shown
-- [ ] A history of many thousands of lines, and jobs that a master server sends out
+- [x] A history of 40,000 lines: the last 5,000 are shown after half a second
+- [ ] Jobs that a master server sends out
 
 ### After 1.0: live trace
 
@@ -515,7 +518,7 @@ Not checked yet:
 Not checked yet:
 
 - [x] Two results of 5 million rows: 0.8 s and at most 290 MB more memory (`cargo run --release -p results --example compare`)
-- [ ] Following keys into another database
+- [x] Rows that a query reads from another database lead on there
 
 ### After 1.0: comparing databases
 
@@ -563,7 +566,7 @@ Not checked yet:
 
 - [ ] Real people and groups of a domain
 - [x] A login that may change nothing. What the server refuses is shown as it says it, also where it only mentions it
-- [ ] Contained databases with passwords of their own
+- [x] A user with a password in a contained database. What belongs to the server is refused with its reason; suggestions for `sys` come from the user's own database
 
 ---
 

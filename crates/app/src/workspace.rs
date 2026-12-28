@@ -3523,13 +3523,16 @@ mod tests {
         assert_eq!(view.read_with(cx, |v, cx| v.shown_sql(cx)), mark);
         cx.simulate_keystrokes("shift-escape");
         wait(&w, cx, |_, cx| view.read(cx).is_off());
-        assert_eq!((view.read_with(cx, |v, _| v.error().map(str::to_string)), crate::trace_view::count()), (None, 0));
+        assert_eq!(view.read_with(cx, |v, _| v.error().map(str::to_string)), None);
+        // The view hears of it a moment before it is counted as gone.
+        wait(&w, cx, |_, _| crate::trace_view::count() == 0);
         assert!(grid.read_with(cx, |g, _| g.set().is_finished()));
         // Closing the window waits until the server has none any more.
         cx.simulate_keystrokes("f5");
         wait(&w, cx, |_, cx| view.read(cx).is_on());
         crate::trace_view::end_all();
-        assert_eq!(crate::trace_view::count(), 0);
+        // It does not wait for long, and with all tests at once the server is slow.
+        wait(&w, cx, |_, _| crate::trace_view::count() == 0);
         w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
         run(&w, "SELECT COUNT(*) FROM sys.server_event_sessions WHERE name LIKE 'MsSqlDevClient trace %'", cx);
         assert_eq!(answer(&w, cx), "0");
@@ -3678,20 +3681,18 @@ mod tests {
         assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(&w, cx));
         // The tree has to know the new one before it can be chosen.
         w.update_in(cx, |w, _, cx| w.explorer.update(cx, |e, cx| e.refresh(cx)));
-        let begun = Instant::now();
-        while !tree(&w, cx).iter().any(|r| r.contains(&other)) {
-            assert!(begun.elapsed() < Duration::from_secs(30), "the tree does not show it");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait(&w, cx, |w, cx| w.explorer.read(cx).shown_rows().iter().any(|r| r.contains(&other)));
         click(&w, &name, false, cx);
         cx.dispatch_action(CompareSchemas);
         assert!(dialog(cx));
-        type_text("_copy", cx);
+        // All of it, because other tests have databases here as well.
+        type_text(&other, cx);
         cx.run_until_parked();
         press("enter", cx);
         let view = tab(&w, cx).read_with(cx, |t, _| t.schemas().cloned().expect("no comparison"));
         wait(&w, cx, |_, cx| view.read(cx).is_ready());
-        let found = view.read_with(cx, |v, _| v.found());
+        let (found, error) = view.read_with(cx, |v, _| (v.found(), v.error().map(str::to_string)));
+        assert_eq!(error, None);
         assert_eq!(found, ["Changed table dbo.Orders", "OnlyFirst view dbo.Names", "OnlyFirst procedure dbo.GetOrders"]);
         // The two scripts of the table differ in one line.
         view.read_with(cx, |v, _| v.grid().cloned().unwrap()).update(cx, |g, cx| g.choose_row(0, cx));

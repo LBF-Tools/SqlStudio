@@ -2,7 +2,7 @@
 
 1. Set `version` in `Cargo.toml`.
 2. `cargo xtask check` has to pass, and so do `cargo xtask bench` and `cargo xtask measure` on a quiet computer.
-3. `cargo test -p app -- --ignored fifty_tabs --nocapture` (about 2 minutes; makes and removes its own LocalDB instance).
+3. `cargo test -p app -- --ignored fifty_tabs --nocapture` (about 2 minutes; makes and removes its own LocalDB instance). `cargo test -p meta --test server -- --ignored` does the same for a user without a login, in some seconds.
 4. `cargo xtask package` writes the installer to `target/installer`. It says so if the installer is over 20 MB. The first build takes about 15 minutes.
 5. Keep `target/symbols/<version>.exe`. Without it, crash reports of that version cannot be read: `cargo xtask where app+0x1234 app+0x5678`.
 6. Install it on a clean Windows and go through the list below.

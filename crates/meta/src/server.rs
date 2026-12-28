@@ -230,7 +230,12 @@ impl Server {
     /// the server's version, so they are read once and kept.
     pub async fn system(&self) -> Result<Catalog, Error> {
         const VERSION: &str = "SELECT CONVERT(nvarchar(50), SERVERPROPERTY('ProductVersion')) AS version";
-        let mut lease = self.lease("master").await?;
+        // `master` knows some more names than others. Whoever is a user of one
+        // database only, without a login, may not enter it.
+        let mut lease = match self.lease("master").await {
+            Err(Error::Server(_)) if !self.options.database.is_empty() => self.lease(&self.options.database).await?,
+            l => l?,
+        };
         let version = lease.query(VERSION).await?.first().and_then(Table::first).map(|r| r.text("version")).unwrap_or_default();
         // Not the name of any database.
         let file = self.snapshot("\0system");
