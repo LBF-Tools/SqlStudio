@@ -3811,6 +3811,75 @@ mod tests {
         drop_shop(&name, &w, cx);
     }
 
+    /// docs/CHECKLIST.md promises what people will see, so that is tried here.
+    #[gpui::test]
+    fn the_files_of_the_checklist_do_what_it_says(cx: &mut TestAppContext) {
+        use crate::import::testing::form;
+        let (name, w, cx) = shop(cx);
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/checklist");
+        let done = |w: &Workspace, cx: &App| idle(w, cx) && w.tabs[w.active].read(cx).outcome() == Some(Outcome::Completed);
+        // Its database under a name of our own, because tests run at the same time.
+        let check = format!("{name}_check");
+        let start = std::fs::read_to_string(from.join("start.sql")).unwrap().replace("SqlStudioCheck", &check);
+        run(&w, &start, cx);
+        let said = messages(&w, cx);
+        assert_eq!(said.last(), Some(&format!("Ready: the database {check} has 2 customers and 4 orders.")), "{said:?}");
+        quiet(&w, cx);
+
+        w.update_in(cx, |w, window, cx| w.open_file(&from.join("try.sql"), window, cx));
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.title.to_string()), "try.sql");
+        wait(&w, cx, |w, cx| w.tabs[1].read(cx).status == Status::Ready);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.database.clone()), check);
+        let query = text(&w, cx);
+        cx.simulate_keystrokes("f5");
+        wait(&w, cx, done);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.row_count(cx)), Some(4));
+        let view = results::View::new(tab(&w, cx).read_with(cx, |t, cx| t.first_result(cx).unwrap()));
+        let all = results::Area::all(&view).unwrap();
+        let notes = results::write_excel(&view, &all, std::io::sink(), &results::Job::default()).unwrap();
+        assert_eq!(notes, results::Notes { sheets: 1, numbers_as_text: 1, ..Default::default() });
+        known(&w, cx);
+        // The name in the second line, where the list sends the caret and the mouse.
+        press("ctrl-home down", cx);
+        "from dbo.Or".chars().for_each(|_| press("right", cx));
+        press("ctrl-k ctrl-i", cx);
+        assert!(tab(&w, cx).read_with(cx, |t, cx| t.editor.read(cx).hover_popover().is_some()));
+        press("alt-f1", cx);
+        wait(&w, cx, done);
+        assert_eq!(answer(&w, cx), "Orders");
+        press("ctrl-a ctrl-k ctrl-c", cx);
+        assert!(text(&w, cx).lines().all(|l| l.starts_with("--")), "{}", text(&w, cx));
+        press("ctrl-k ctrl-u", cx);
+        assert_eq!(text(&w, cx), query);
+        press("ctrl-k ctrl-d", cx);
+        assert!(text(&w, cx).contains("\nJOIN dbo.Customers") && text(&w, cx).contains("\nORDER BY"), "{}", text(&w, cx));
+        press("ctrl-l", cx);
+        wait(&w, cx, |w, cx| w.tabs[1].read(cx).shows_plan());
+
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        cx.run_until_parked();
+        w.read_with(cx, |w, _| w.explorer.clone()).update(cx, |e, cx| e.click(&check, false, cx));
+        w.update_in(cx, |w, window, cx| w.explorer.update(cx, |e, cx| e.import_file(&from.join("cities.csv"), window, cx)));
+        wait(&w, cx, |_, cx| form().read(cx).is_ready());
+        assert_eq!(form().read_with(cx, |f, cx| (f.table(cx), f.problem(cx))), ("dbo.cities".into(), None));
+        assert_eq!(
+            form().read_with(cx, |f, cx| f.shown(cx)),
+            ["Code nvarchar(50)", "City nvarchar(50)", "Opened date", "Area decimal(18, 2)"]
+        );
+        press("escape", cx);
+        assert!(!dialog(cx));
+
+        // Its last lines take it away again.
+        let editor = tab(&w, cx).read_with(cx, |t, _| t.editor.clone());
+        editor.update_in(cx, |e, window, cx| e.focus(window, cx));
+        press("ctrl-end shift-up shift-up ctrl-k ctrl-u", cx);
+        press("f5", cx);
+        wait(&w, cx, done);
+        run(&w, &format!("SELECT DB_ID(N'{check}')"), cx);
+        assert_eq!(answer(&w, cx), "NULL");
+        drop_shop(&name, &w, cx);
+    }
+
     #[gpui::test]
     fn a_file_is_imported(cx: &mut TestAppContext) {
         use crate::backup::is_running;

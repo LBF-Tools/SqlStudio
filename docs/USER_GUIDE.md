@@ -87,7 +87,7 @@ Drag to move, Ctrl and the wheel to zoom, **Fit** for all of it. Click a table t
 
 Right-click a database, choose **Compare with another database...** and then the other one, from any server in the tree. The list shows every table, view, procedure, function, type, sequence and synonym that only one of them has or that is not the same. Choose one to see both of its scripts beside each other. Names of keys and constraints that a server made up are no difference.
 
-**Script for the second one...** opens a script that makes what is missing there and replaces views, procedures, functions and triggers of the database that have changed. It never changes or removes a table: those are named at its end, for you to change in the designer. Read it before you run it. **Swap** turns the direction around.
+**Script for the second one...** opens a script that makes what is missing there and replaces views, procedures, functions and triggers of the database that have changed. Tables are changed in place. It never deletes a table, a column or a row: whatever would lose data is left alone and named at its end, for you to decide. Read it before you run it. **Swap** turns the direction around.
 
 Not compared are rows, permissions, users, .NET objects, database settings and the inside of XML schema collections.
 

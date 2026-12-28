@@ -230,6 +230,8 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 
 Not checked yet:
 
+docs/CHECKLIST.md has these, step by step:
+
 - [ ] An exported workbook opened in Excel itself. Microsoft's Open XML validator finds no errors, but Excel is not installed here
 - [ ] The Windows file dialogs, used by hand
 - [ ] Ctrl+K chords, Ctrl+F5 and Alt+F1 pressed on a real keyboard. The tests simulate them
