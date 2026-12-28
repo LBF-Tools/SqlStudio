@@ -462,6 +462,19 @@ Not checked yet:
 - [ ] A comparison with `sqlcmd` itself
 - [ ] An installation with the smaller, 32-bit setup. The portable version with the same programs starts
 
+### After 1.0: jobs of SQL Server Agent
+
+- [x] A list with what each job does now, its last outcome and its next run
+- [x] The history of a job, each run with its steps in order
+- [x] Its steps, and its schedules in words of the server
+- [x] Start and stop, after a question that names the server
+- [x] The role `SQLAgentReaderRole` is enough to see everything
+
+Not checked yet, because LocalDB has no Agent:
+
+- [ ] A job that really runs: its state in the list, starting and stopping it. The server's refusal is shown
+- [ ] A history of many thousands of lines, and jobs that a master server sends out
+
 ---
 
 ## 5. Risks
@@ -492,6 +505,7 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | Jobs are read with the procedures of `msdb`, not from its tables: the roles of the Agent may only call those. They answer on LocalDB too, so everything but a running job can be tested |
 | 2026-12-28 | The installer uses the 32-bit programs of the packer: 16.6 MB instead of 19.7. The app in it stays 64-bit. On a 32-bit Windows it would install and then not start, instead of saying so at once |
 | 2026-12-28 | A script for `sqlcmd` is worked out as a whole before it runs, because nothing in it depends on the answers of the server. `sqlcmd` finds out in the middle that a file is missing |
 | 2026-12-28 | `:connect` takes the encryption of the saved connection to the same server, but never who signs in. For an unknown server the certificate has to be trusted by Windows |

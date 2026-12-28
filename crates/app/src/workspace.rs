@@ -414,9 +414,9 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Shows what a server is doing: the one chosen in the tree if the keyboard is
+    /// Shows what a server is doing, or its jobs: the one chosen in the tree if the keyboard is
     /// there, or that of the current tab. There is one such tab for each server.
-    fn show_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_server(&mut self, jobs: bool, window: &mut Window, cx: &mut Context<Self>) {
         let login = self.explorer.read(cx).server_at_hand(window, cx).or_else(|| self.current().and_then(|t| t.read(cx).login.clone()));
         let Some(login) = login else {
             notice("Connect to a server first.".into(), false, window, cx);
@@ -424,7 +424,8 @@ impl Workspace {
         };
         let same = |t: &Entity<QueryTab>| {
             let t = t.read(cx);
-            let there = t.login.as_ref().filter(|_| t.activity().is_some()).map(|l| &l.profile);
+            let kind = if jobs { t.jobs().is_some() } else { t.activity().is_some() };
+            let there = t.login.as_ref().filter(|_| kind).map(|l| &l.profile);
             there.is_some_and(|p| p.server.eq_ignore_ascii_case(&login.profile.server) && p.user == login.profile.user)
         };
         if let Some(i) = self.tabs.iter().position(same) {
@@ -437,10 +438,10 @@ impl Workspace {
         }
         let tab = self.make_tab(String::new(), window, cx);
         tab.update(cx, |t, cx| {
-            t.title = format!("Activity of {}", login.profile.server).into();
+            t.title = format!("{} {}", if jobs { "Jobs of" } else { "Activity of" }, login.profile.server).into();
             let server = Server::new(login.options(""), None);
             t.set_login(login);
-            t.show_activity(server, window, cx);
+            if jobs { t.show_jobs(server, window, cx) } else { t.show_activity(server, window, cx) }
         });
         self.tabs.push(tab);
         self.activate(self.tabs.len() - 1, window, cx);
@@ -1065,6 +1066,7 @@ impl Workspace {
         let exporting = exporting.or_else(|| t.activity().map(|a| a.read(cx).status(cx)));
         let exporting = exporting.or_else(|| t.design().map(|d| d.read(cx).status(cx)));
         let exporting = exporting.or_else(|| t.store().map(|s| s.read(cx).status()));
+        let exporting = exporting.or_else(|| t.jobs().map(|j| j.read(cx).status()));
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -1102,7 +1104,7 @@ impl Workspace {
 fn belongs(t: &QueryTab) -> &'static str {
     if t.store().is_some() {
         "This tab belongs to one database. Open another one from the tree."
-    } else if t.activity().is_none() {
+    } else if t.activity().is_none() && t.jobs().is_none() {
         "This tab belongs to one table. Open another one from the tree."
     } else {
         "This tab is about the whole server. Open another one from the tree."
@@ -1231,7 +1233,8 @@ impl Render for Workspace {
                 let on = !Shared::settings(cx).object_explorer;
                 w.show_explorer(on, window, cx);
             }))
-            .on_action(cx.listener(|w, _: &ShowActivity, window, cx| w.show_activity(window, cx)))
+            .on_action(cx.listener(|w, _: &ShowActivity, window, cx| w.show_server(false, window, cx)))
+            .on_action(cx.listener(|w, _: &ShowJobs, window, cx| w.show_server(true, window, cx)))
             .on_action(cx.listener(|w, _: &FindObject, window, cx| {
                 if !Shared::settings(cx).object_explorer {
                     w.show_explorer(true, window, cx);
@@ -3251,6 +3254,57 @@ mod tests {
         assert_ne!(measure("Bytes received", cx)[0], "0");
         cx.simulate_keystrokes("alt-shift-s");
         assert!(tab(&w, cx).read_with(cx, |t, _| t.cost_grid().is_none() && !t.with_statistics()));
+    }
+
+    #[gpui::test]
+    fn jobs_are_listed_and_asked_about(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        let name = format!("app_test_{}", std::process::id());
+        let make = format!(
+            "DECLARE @id uniqueidentifier; EXEC msdb.dbo.sp_add_job @job_name = N'{name}', @description = N'Loads', @job_id = @id OUTPUT; \
+             EXEC msdb.dbo.sp_add_jobstep @job_id = @id, @step_name = N'load', @command = N'SELECT 1'; EXEC msdb.dbo.sp_add_jobserver @job_id = @id; \
+             INSERT msdb.dbo.sysjobhistory (job_id, step_id, step_name, sql_message_id, sql_severity, message, run_status, run_date, run_time, run_duration, \
+             operator_id_emailed, operator_id_netsent, operator_id_paged, retries_attempted, server) \
+             VALUES (@id, 0, N'(Job outcome)', 0, 0, N'Fine.', 1, 20261227, 23000, 5, 0, 0, 0, 0, @@SERVERNAME)"
+        );
+        run(&w, &make, cx);
+        assert_eq!(messages(&w, cx).iter().filter(|l| l.starts_with("Msg ")).count(), 0, "{:?}", messages(&w, cx));
+        cx.dispatch_action(ShowJobs);
+        let view = tab(&w, cx).read_with(cx, |t, _| t.jobs().cloned().expect("no jobs"));
+        let ready = |w: &Workspace, cx: &App| w.tabs[1].read(cx).jobs().is_some_and(|j| !j.read(cx).is_reading());
+        wait(&w, cx, ready);
+        let row = view.read_with(cx, |v, _| v.jobs().iter().position(|j| j.name == name).unwrap());
+        // The job goes away whatever happens next.
+        let seen = {
+            let grid = view.read_with(cx, |v, _| v.grid().cloned().unwrap());
+            grid.update(cx, |g, cx| g.choose_row(row as u64, cx));
+            cx.run_until_parked();
+            wait(&w, cx, |w, cx| {
+                ready(w, cx) && w.tabs[1].read(cx).jobs().unwrap().read(cx).details().is_some_and(|d| !d.steps.is_empty())
+            });
+            let history = view.read_with(cx, |v, cx| v.part_rows(cx));
+            view.update_in(cx, |v, window, cx| v.show_steps(window, cx));
+            let steps = view.read_with(cx, |v, cx| v.part_rows(cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let button = cx.debug_bounds("job-start").map(|b| b.center());
+            (history, steps, button)
+        };
+        if let Some(button) = seen.2 {
+            cx.simulate_click(button, Modifiers::none());
+        }
+        let asked = dialog(cx);
+        press("escape", cx);
+        // The same tab is used again.
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        cx.dispatch_action(ShowJobs);
+        let tabs = w.read_with(cx, |w, _| (w.tabs.len(), w.active));
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        run(&w, &format!("EXEC msdb.dbo.sp_delete_job @job_name = N'{name}'"), cx);
+        assert_eq!((seen.0, seen.1, asked, tabs), (Some(1), Some(1), true, (2, 1)));
+        // It is gone from the list as well.
+        w.update_in(cx, |w, window, cx| w.activate(1, window, cx));
+        cx.simulate_keystrokes("f5");
+        wait(&w, cx, |w, cx| ready(w, cx) && w.tabs[1].read(cx).jobs().unwrap().read(cx).jobs().iter().all(|j| j.name != name));
     }
 
     #[gpui::test]

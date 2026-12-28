@@ -10,6 +10,7 @@ use crate::edit::{self, Edit, Stops};
 use crate::explorer::Dragged;
 use crate::grid::{Grid, GridEvent, grouped};
 use crate::highlight;
+use crate::jobs_view::{JobsEvent, JobsView};
 use crate::plan_view::{Moment, PlanEvent, PlanView};
 use crate::row_editor::{RowEditor, RowsEvent};
 use crate::servers::{self, Target};
@@ -279,6 +280,8 @@ pub struct QueryTab {
     rows: Option<(Entity<RowEditor>, Subscription)>,
     /// Shows what a server is doing instead of SQL.
     activity: Option<(Entity<ActivityView>, Subscription)>,
+    /// Shows the jobs of a server instead.
+    jobs: Option<(Entity<JobsView>, Subscription)>,
     /// Designs a table instead.
     design: Option<(Entity<Designer>, Subscription)>,
     /// Shows which queries took the most time instead.
@@ -369,6 +372,7 @@ impl QueryTab {
             messages_focus: cx.focus_handle(),
             rows: None,
             activity: None,
+            jobs: None,
             design: None,
             store: None,
             _changes: [changes, moves],
@@ -420,6 +424,24 @@ impl QueryTab {
             });
         });
         self.activity = Some((view, events));
+    }
+
+    /// Makes this a tab for the jobs of a server.
+    pub fn show_jobs(&mut self, server: Arc<Server>, window: &mut Window, cx: &mut Context<Self>) {
+        let (engine, production) = (self.engine.clone(), self.is_production());
+        let view = cx.new(|cx| JobsView::new(engine, server, production, window, cx));
+        let events = cx.subscribe(&view, |_, _, e: &JobsEvent, cx| {
+            cx.emit(match e {
+                JobsEvent::Changed => TabEvent::Changed,
+                JobsEvent::Value { title, text } => TabEvent::OpenValue { title: title.clone(), text: text.clone() },
+                JobsEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
+            });
+        });
+        self.jobs = Some((view, events));
+    }
+
+    pub fn jobs(&self) -> Option<&Entity<JobsView>> {
+        self.jobs.as_ref().map(|j| &j.0)
     }
 
     /// Makes this a tab for the design of a table.
@@ -484,12 +506,16 @@ impl QueryTab {
 
     /// Whether this is an ordinary tab, with SQL in it.
     pub fn has_text(&self) -> bool {
-        self.rows.is_none() && self.activity.is_none() && self.design.is_none() && self.store.is_none()
+        self.rows.is_none() && self.activity.is_none() && self.jobs.is_none() && self.design.is_none() && self.store.is_none()
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
         if let Some(s) = self.store().cloned() {
             s.update(cx, |s, cx| s.focus(window, cx));
+            return;
+        }
+        if let Some(j) = self.jobs().cloned() {
+            j.update(cx, |j, cx| j.focus(window, cx));
             return;
         }
         if let Some(d) = self.design().cloned() {
@@ -924,6 +950,9 @@ impl QueryTab {
         }
         if let Some(s) = self.store().cloned() {
             return s.update(cx, |s, cx| s.read(window, cx));
+        }
+        if let Some(j) = self.jobs().cloned() {
+            return j.update(cx, |j, cx| j.read(window, cx));
         }
         if self.design.is_some() {
             return;
@@ -2019,6 +2048,15 @@ impl Render for QueryTab {
                 .key_context("Query")
                 .on_action(move |_: &Execute, window, cx| read.update(cx, |s, cx| s.read(window, cx)))
                 .child(s)
+                .into_any_element();
+        }
+        if let Some(j) = self.jobs().cloned() {
+            let read = j.clone();
+            return div()
+                .size_full()
+                .key_context("Query")
+                .on_action(move |_: &Execute, window, cx| read.update(cx, |j, cx| j.read(window, cx)))
+                .child(j)
                 .into_any_element();
         }
         if let Some(d) = self.design().cloned() {

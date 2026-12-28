@@ -846,6 +846,7 @@ impl Explorer {
         if let Node::Server(_) = node {
             return menu
                 .menu("Activity", Box::new(ShowActivity))
+                .menu("Jobs of SQL Server Agent", Box::new(ShowJobs))
                 .menu("Restore a database...", Box::new(RestoreBackup))
                 .separator()
                 .menu("Refresh", Box::new(RefreshExplorer))

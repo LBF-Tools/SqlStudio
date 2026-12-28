@@ -186,6 +186,15 @@ impl Grid {
         &self.view
     }
 
+    /// Goes to a row of the set, as a click would.
+    #[cfg(test)]
+    pub fn choose_row(&mut self, row: u64, cx: &mut Context<Self>) {
+        let at = (0..self.view.rows()).find(|i| self.view.row(*i) == row).unwrap();
+        (self.anchor, self.head) = (Some((at, 0)), (at, 0));
+        cx.emit(GridEvent::Moved);
+        cx.notify();
+    }
+
     /// The chosen row, as counted in the result set.
     pub fn chosen(&self) -> Option<u64> {
         self.anchor.map(|_| self.head.0).filter(|r| *r < self.view.rows()).map(|r| self.view.row(r))

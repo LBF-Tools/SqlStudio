@@ -1,7 +1,7 @@
 //! Runs against a real server: `TEST_SQL_SERVER`, or the project's LocalDB.
 use meta::{
-    Activity, Backup, BackupKind, Catalog, CheckPart, Design, Field, ForeignPart, Generate, How, Import, ImportColumn, IndexPart, Kind,
-    Object, Progress, Restore, Server, Session, SessionText, StoreState, Work, chain,
+    Activity, Agent, Backup, BackupKind, Catalog, CheckPart, Design, Field, ForeignPart, Generate, How, Import, ImportColumn, IndexPart,
+    JobOutcome, Kind, Object, Progress, Restore, Server, Session, SessionText, StoreState, Work, chain,
 };
 use results::ResultSet;
 use std::sync::Arc;
@@ -1284,4 +1284,65 @@ async fn a_stopped_import_is_never_half_done() {
     assert!(stopped > 0);
     std::fs::remove_file(path).unwrap();
     db.drop().await;
+}
+
+/// Makes a job with two steps, a schedule, and a history of a good and a bad run.
+/// No Agent is needed for any of it.
+const JOB: &str = "
+USE msdb;
+DECLARE @id uniqueidentifier, @s sysname = @@SERVERNAME;
+EXEC dbo.sp_add_job @job_name = N'$name', @description = N'It''s for tests', @enabled = 0, @job_id = @id OUTPUT;
+EXEC dbo.sp_add_jobstep @job_id = @id, @step_name = N'load', @subsystem = N'TSQL', @command = N'SELECT 1', @database_name = N'tempdb', @on_success_action = 3;
+EXEC dbo.sp_add_jobstep @job_id = @id, @step_name = N'clean', @subsystem = N'CmdExec', @command = N'dir', @on_fail_action = 4, @on_fail_step_id = 1;
+EXEC dbo.sp_add_jobschedule @job_id = @id, @name = N'nightly', @freq_type = 4, @freq_interval = 1, @active_start_time = 23000;
+EXEC dbo.sp_add_jobserver @job_id = @id;
+INSERT dbo.sysjobhistory (job_id, step_id, step_name, sql_message_id, sql_severity, message, run_status, run_date, run_time, run_duration,
+    operator_id_emailed, operator_id_netsent, operator_id_paged, retries_attempted, server)
+VALUES (@id, 1, N'load', 0, 0, N'One.', 1, 20261227, 23000, 5, 0, 0, 0, 0, @s), (@id, 2, N'clean', 0, 0, N'Two.', 1, 20261227, 23005, 10, 0, 0, 0, 0, @s),
+    (@id, 0, N'(Job outcome)', 0, 0, N'The job succeeded.', 1, 20261227, 23000, 15, 0, 0, 0, 0, @s),
+    (@id, 1, N'load', 208, 16, N'Invalid object name.', 0, 20261228, 23000, 13005, 0, 0, 0, 0, @s),
+    (@id, 0, N'(Job outcome)', 0, 0, N'The job failed.', 0, 20261228, 23000, 13005, 0, 0, 0, 0, @s);
+UPDATE dbo.sysjobservers SET last_run_outcome = 0, last_run_date = 20261228, last_run_time = 23000 WHERE job_id = @id;";
+
+#[tokio::test]
+async fn jobs_say_what_they_do_and_how_they_went() {
+    let mut c = Connection::connect(&options("msdb"), &Cancel::default(), |_| {}).await.unwrap();
+    let name = format!("meta_test_{}", std::process::id());
+    let never = format!("{name} it''s new");
+    let make = format!("{}\nEXEC dbo.sp_add_job @job_name = N'{never}';", JOB.replace("$name", &name));
+    let remove = format!("EXEC dbo.sp_delete_job @job_name = N'{name}'; EXEC dbo.sp_delete_job @job_name = N'{never}';");
+    c.run_quietly(&make, &Cancel::default()).await.unwrap();
+    let s = Server::new(options(""), None);
+    let got = async {
+        let (agent, jobs) = s.jobs().await?;
+        let job = jobs.iter().find(|j| j.name == name).cloned().unwrap();
+        let new = jobs.iter().find(|j| j.name.ends_with("it's new")).cloned().unwrap();
+        let (details, nothing) = (s.job_details(&job.id).await?, s.job_details(&new.id).await?);
+        let refused = s.start_job(&job.id).await;
+        Ok::<_, tds::Error>((agent, job, new, details, refused, nothing))
+    }
+    .await;
+    c.run_quietly(&remove, &Cancel::default()).await.unwrap();
+    let (agent, job, new, d, refused, nothing) = got.unwrap();
+    assert_eq!((job.enabled, job.description.as_str(), job.doing), (false, "It's for tests", None));
+    assert_eq!((job.last, job.last_run.as_deref()), (JobOutcome::Failed, Some("2026-12-28 02:30:00")));
+    assert_eq!((new.enabled, new.last, new.last_run, new.next_run), (true, JobOutcome::Unknown, None, None));
+    assert_eq!(nothing, Default::default());
+    let step = |i: usize| (d.steps[i].name.as_str(), d.steps[i].kind.as_str(), d.steps[i].then.as_str(), d.steps[i].otherwise.as_str());
+    assert_eq!((step(0), step(1)), (("load", "TSQL", "Next step", "End, failed"), ("clean", "CmdExec", "End, succeeded", "Step 1")));
+    assert!(
+        d.schedules.len() == 1 && d.schedules[0].starts_with("nightly: ") && !d.schedules[0].contains("not requested"),
+        "{:?}",
+        d.schedules
+    );
+    let line = |r: &meta::JobRun| format!("{} {} {}", r.step.as_ref().map_or("job", |s| &s.1), r.outcome.name(), r.seconds);
+    assert_eq!(
+        d.history.iter().map(line).collect::<Vec<_>>(),
+        ["job Failed 5405", "load Failed 5405", "job Succeeded 15", "load Succeeded 5", "clean Succeeded 10"]
+    );
+    assert_eq!(d.history[1].message, "Invalid object name.");
+    // An edition without the Agent says so, and nothing pretends to have started.
+    if agent == Agent::Missing {
+        assert!(refused.unwrap_err().to_string().contains("not currently running"));
+    }
 }

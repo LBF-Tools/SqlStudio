@@ -16,7 +16,7 @@ Measured on one computer with the same scripts and a local server. How, and what
 | 1,000,000 rows of 8 columns, F5 to the end | 4.4 s | 0.35 s |
 | Size on disk | 2,009 MB | 26 MB |
 
-SSMS does far more, and part of its size is what that needs. SqlStudio does not replace it for running a server: there is no Agent, no user management, no diagram and no plan for regular backups. The full list is in [docs/PRODUCT.md](docs/PRODUCT.md).
+SSMS does far more, and part of its size is what that needs. SqlStudio does not replace it for running a server: jobs can be started but not changed, and there is no user management, no diagram and no plan for regular backups. The full list is in [docs/PRODUCT.md](docs/PRODUCT.md).
 
 ## What it does
 
@@ -31,6 +31,7 @@ SSMS does far more, and part of its size is what that needs. SqlStudio does not 
 - **Import text files** such as CSV into a new or an existing table. Types are found from every row, not from a sample, and either all rows are imported or none.
 - **Find out why a query is slow**: watch its plan while it runs, list the queries of a database that took the most time (from Query Store), and compare two plans of a query.
 - **See what a server is doing**: its sessions, who holds up whom, their SQL, and a way to end one.
+- **Look after jobs** of SQL Server Agent: which one failed, every run with its steps and messages, and a way to start or stop one.
 - **Design tables**: columns, keys, indexes, foreign keys and checks, always changed in place. It counts the rows that would lose something before anything happens.
 - **Back up and restore** a database. A backup never overwrites a file, and a restore makes a new database unless you say otherwise.
 - **Stay safe**: `UPDATE` or `DELETE` without `WHERE` asks first, production servers are shown in red, and nothing is sent a second time by itself after a lost connection.

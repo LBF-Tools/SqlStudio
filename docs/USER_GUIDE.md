@@ -97,6 +97,14 @@ The list is read every 5 seconds while you can see it, and waits while several c
 
 **Its plan so far** opens the plan of what a session runs, with the rows counted up to now. That needs SQL Server 2016 SP1 or later. Before 2019 the server counts nothing unless it was told to, and then there may be no plan.
 
+## Look at jobs
+
+**View > Jobs of SQL Server Agent**, or a right-click on a server in the tree, lists its jobs: what each does now, how it went the last time and when it runs next. While one runs, the list is read again every three seconds.
+
+For the chosen job, **History** has every run, the latest first, with its steps below it. Enter shows a whole message. **Steps** has the commands and the schedule. **Start job...** and **Stop job...** ask first. Jobs cannot be changed here.
+
+The role `SQLAgentReaderRole` in `msdb` is enough to see all jobs. Starting one that belongs to somebody else needs `SQLAgentOperatorRole`. Express editions have no Agent, so there no job ever runs.
+
 ## Find out why a query is slow
 
 **Show the plan while it runs**, in the Query menu or in the list of Ctrl+Shift+P, shows the plan of a long query and counts its rows every second. Each operator says how much of the expected rows have come. More than expected still says 100%, because the expectation was wrong. Looking needs the permission VIEW SERVER STATE. Ctrl+M shows the times afterwards.

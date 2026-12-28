@@ -17,6 +17,7 @@ mod generate;
 mod grid;
 mod highlight;
 mod import;
+mod jobs_view;
 mod picker;
 mod plan_view;
 mod query;
