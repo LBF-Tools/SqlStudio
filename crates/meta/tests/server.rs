@@ -1574,10 +1574,10 @@ async fn two_databases_are_compared_and_brought_together() {
 
     // The script does what can be done without losing anything, and says the rest.
     let script = one.script(&first, &second).await.unwrap();
-    assert!(script.contains("-- The table dbo.Orders is different.") && script.contains("left alone: the table dbo.Old"), "{script}");
+    assert!(script.contains("ALTER COLUMN [Note] nvarchar(50)") && script.contains("left alone: the table dbo.Old"), "{script}");
     assert!(!script.contains("DROP") && !script.contains(&format!("USE [{}]", a.name)), "{script}");
     b.run(&script).await;
-    assert_eq!(found(&compare().await), ["OnlySecond dbo.Old", "Changed dbo.Orders"], "{script}");
+    assert_eq!(found(&compare().await), ["OnlySecond dbo.Old"], "{script}");
 
     // Against itself, and stopped.
     let itself = compare_schemas(&first, &first, &Progress::default()).await.unwrap().unwrap();
@@ -1585,6 +1585,113 @@ async fn two_databases_are_compared_and_brought_together() {
     let stop = Progress::default();
     stop.stop.store(true, Ordering::Relaxed);
     assert!(compare_schemas(&first, &second, &stop).await.unwrap().is_none());
+    a.drop().await;
+    b.drop().await;
+}
+
+/// Runs the script that brings `b` nearer to `a`, and says what is different then.
+async fn bring_nearer(a: &Db, b: &mut Db) -> (String, Vec<String>) {
+    use meta::schemas::{Place, compare_schemas};
+    let s = Server::new(options(""), None);
+    let (first, second) = (Place { server: s.clone(), database: a.name.clone() }, Place { server: s.clone(), database: b.name.clone() });
+    let compare = async || compare_schemas(&first, &second, &Progress::default()).await.unwrap().unwrap();
+    let script = compare().await.script(&first, &second).await.unwrap();
+    b.run(&script).await;
+    let left =
+        compare().await.differences.iter().map(|d| format!("{:?} {}\n{}\n---\n{}", d.how, d.object.title(), d.first, d.second)).collect();
+    (script, left)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_table_is_brought_nearer_in_place() {
+    let (mut a, mut b) = (Db::new().await, Db::new().await);
+    // The view needs a column that the table only gets from the script, a new table
+    // points to the changed one, and the changed one to a new one.
+    a.run(
+        "CREATE SCHEMA shop\nGO\nCREATE TABLE shop.Cities (Id int NOT NULL CONSTRAINT PK_Cities PRIMARY KEY);\nGO\n\
+         CREATE FUNCTION shop.Twice (@i int) RETURNS int AS BEGIN RETURN @i * 2 END\nGO\n\
+         CREATE TABLE shop.Orders (\n Id int IDENTITY(5, 5) NOT NULL CONSTRAINT PK_Orders PRIMARY KEY,\n Note nvarchar(80) COLLATE Latin1_General_BIN NULL,\n \
+         Price decimal(18, 4) NOT NULL CONSTRAINT DF_Price DEFAULT 1,\n Number bigint NOT NULL,\n CityId int NULL CONSTRAINT FK_City REFERENCES shop.Cities,\n \
+         Made datetime2(3) NOT NULL CONSTRAINT DF_Made DEFAULT SYSUTCDATETIME(),\n Twice AS (shop.Twice(Id)),\n Total AS (Price * Number) PERSISTED,\n \
+         CONSTRAINT CK_Price CHECK (Price >= 0),\n CONSTRAINT CK_City CHECK (CityId > 0));\nGO\n\
+         CREATE INDEX IX_Number ON shop.Orders (Number DESC) INCLUDE (Note, Made);\nCREATE INDEX IX_Total ON shop.Orders (Total);\nCREATE UNIQUE INDEX IX_City ON shop.Orders (CityId, Id) WHERE CityId IS NOT NULL;\nGO\n\
+         EXEC sys.sp_addextendedproperty N'MS_Description', N'what it cost', N'SCHEMA', N'shop', N'TABLE', N'Orders', N'COLUMN', N'Price';\n\
+         EXEC sys.sp_addextendedproperty N'MS_Description', N'new', N'SCHEMA', N'shop', N'TABLE', N'Orders';\nGO\n\
+         CREATE TRIGGER shop.Watch ON shop.Orders AFTER INSERT AS SET NOCOUNT ON;\nGO\nCREATE TRIGGER shop.Other ON shop.Orders AFTER DELETE AS SELECT 'new' AS v;\nGO\n\
+         CREATE TABLE shop.Lines (Id int NOT NULL PRIMARY KEY, OrderId int REFERENCES shop.Orders);\nGO\n\
+         CREATE VIEW shop.Changed AS SELECT Id, CityId FROM shop.Orders;\nGO\nCREATE VIEW dbo.Added AS SELECT CityId, Made FROM shop.Changed c JOIN shop.Orders o ON o.Id = c.Id;"
+            .replace("SELECT CityId, Made", "SELECT c.CityId, o.Made")
+            .as_str(),
+    )
+    .await;
+    b.run(
+        "CREATE SCHEMA shop\nGO\nCREATE TABLE shop.Orders (\n Id int IDENTITY(5, 5) NOT NULL CONSTRAINT PK_Orders PRIMARY KEY,\n Note nvarchar(20) COLLATE Latin1_General_BIN NULL,\n \
+         Price decimal(9, 2) NULL CONSTRAINT DF_Price DEFAULT 0,\n Number int NOT NULL,\n CONSTRAINT CK_Price CHECK (Price > 0));\nGO\n\
+         CREATE INDEX IX_Number ON shop.Orders (Number);\nCREATE INDEX IX_Total ON shop.Orders (Price);\nGO\n\
+         EXEC sys.sp_addextendedproperty N'MS_Description', N'old', N'SCHEMA', N'shop', N'TABLE', N'Orders';\nGO\n\
+         CREATE TRIGGER shop.Other ON shop.Orders AFTER DELETE AS SELECT 'old' AS v;\nGO\nCREATE VIEW shop.Changed AS SELECT Id FROM shop.Orders;\nGO\n\
+         INSERT shop.Orders (Note, Price, Number) VALUES (N'one', 1.5, 7), (NULL, 2.25, 8);",
+    )
+    .await;
+    let (script, left) = bring_nearer(&a, &mut b).await;
+    assert!(left.is_empty(), "{}\n\n{script}", left.join("\n"));
+    assert!(!script.contains("does not do"), "{script}");
+    let rows =
+        b.c.run_quietly(
+            &format!("USE [{}]; SELECT COUNT(*) AS n FROM shop.Orders WHERE Price IN (1.5, 2.25) AND Total = Price * Number", b.name),
+            &Cancel::default(),
+        )
+        .await;
+    let rows = rows.unwrap();
+    let set = rows.iter().find_map(|e| if let tds::Event::Results(s) = e { Some(s.clone()) } else { None }).unwrap();
+    assert_eq!(results::View::new(set).full_text(0, 0).unwrap().as_deref(), Some("2"));
+    a.drop().await;
+    b.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_would_lose_something_stays_and_is_named() {
+    let (mut a, mut b) = (Db::new().await, Db::new().await);
+    a.run(
+        "CREATE TABLE dbo.Parents (Id bigint NOT NULL CONSTRAINT PK_P PRIMARY KEY);\nGO\n\
+         CREATE TABLE dbo.T (Id int NOT NULL, Short nvarchar(3) NULL, Price decimal(9, 1) NULL, Always int NOT NULL, Must int NOT NULL,\n \
+         Fits varchar(10) NULL, Bound bigint NULL, Base bigint NULL, Twice AS (Base * 2), CONSTRAINT PK_T PRIMARY KEY (Id));\nGO\nCREATE INDEX IX_Must ON dbo.T (Must);",
+    )
+    .await;
+    b.run(
+        "CREATE TABLE dbo.Parents (Id int NOT NULL CONSTRAINT PK_P PRIMARY KEY);\nGO\nCREATE TABLE dbo.Kids (P int REFERENCES dbo.Parents);\nGO\n\
+         CREATE TABLE dbo.T (Id int NOT NULL, Short nvarchar(9) NULL, Price decimal(9, 3) NULL, Always int NULL,\n \
+         Fits varchar(50) NULL, Bound int NULL, Base int NULL, Twice AS (Base * 2), Own int NULL CONSTRAINT DF_Own DEFAULT 5, CONSTRAINT CK_Own CHECK (Own > 0));\nGO\n\
+         CREATE INDEX IX_Own ON dbo.T (Own);\nGO\nCREATE VIEW dbo.Holds WITH SCHEMABINDING AS SELECT Bound FROM dbo.T;\nGO\n\
+         INSERT dbo.T (Id, Short, Price, Always, Fits) VALUES (1, N'too long', 1.234, 1, 'fits'), (2, N'ok', 1.5, NULL, 'too');",
+    )
+    .await;
+    let (script, left) = bring_nearer(&a, &mut b).await;
+    for want in [
+        "Short loses something in 1 row",
+        "Price loses something in 1 row",
+        "Always is NULL in 1 row",
+        "need a value in Must",
+        "the index IX_Must is missing, because Must is",
+        "Bound stays int, because Holds needs it",
+        "Base stays int, because a computed column needs it",
+        "the column Own is only here",
+        "the check CK_Own is only here",
+        "the index IX_Own is only here",
+        "In the table dbo.Parents: Id stays int NOT NULL, because the foreign key",
+        "left alone: the table dbo.Kids",
+    ] {
+        assert!(script.contains(want), "{want} is not in\n{script}");
+    }
+    // What can be done is done: the text that fits, and the key.
+    assert!(
+        script.contains("ALTER COLUMN [Fits] varchar(10)") && script.contains("[PK_T] PRIMARY KEY") && !script.contains("DROP"),
+        "{script}"
+    );
+    assert_eq!(
+        left.iter().map(|l| l.lines().next().unwrap()).collect::<Vec<_>>(),
+        ["OnlySecond dbo.Kids", "Changed dbo.Parents", "Changed dbo.T", "OnlySecond dbo.Holds"]
+    );
     a.drop().await;
     b.drop().await;
 }

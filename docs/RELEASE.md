@@ -13,7 +13,7 @@
 |---|---|
 | Name | `APP_NAME` in `crates/app/src/main.rs`; window, menus, installer and program file follow |
 | App ID | `APP_ID` in `crates/profiles/src/lib.rs`; data folder and stored passwords follow, and the installer with `App` behind it. After the first release it cannot be changed without moving people's data |
-| Icon | `assets/app.ico` is used by the installer when it is there |
+| Icon | `assets/app.ico`, for the program and the installer. `node assets/icon/make.js` draws it from the two SVG files beside it |
 | Certificate | `APP_SIGN`: the parameters for `signtool.exe` |
 | Where new versions are published | `APP_UPDATES`: an https address with the content of `target/installer`. Without it, "Check for updates" says that it cannot look |
 

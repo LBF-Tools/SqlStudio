@@ -19,6 +19,7 @@ mod follow;
 mod generate;
 mod import;
 mod jobs;
+mod nearer;
 mod rows;
 pub mod schemas;
 mod script;

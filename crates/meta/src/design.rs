@@ -94,10 +94,10 @@ pub struct Steps {
     pub converted: Vec<(String, String, String)>,
     /// New columns that need a table without rows, because they have no value for
     /// those that are there.
-    needs_no_rows: Vec<String>,
+    pub(crate) needs_no_rows: Vec<String>,
     /// Columns that cannot be NULL any more: the name now.
-    not_null: Vec<String>,
-    renames: bool,
+    pub(crate) not_null: Vec<String>,
+    pub(crate) renames: bool,
 }
 
 impl Design {
@@ -628,7 +628,7 @@ impl Design {
 }
 
 /// All of it or nothing. A failing `sp_rename` does not end a batch by itself.
-fn wrap(steps: &[String]) -> String {
+pub(crate) fn wrap(steps: &[String]) -> String {
     let renames = steps.iter().any(|s| s.contains("@failed"));
     let declare = if renames { "DECLARE @failed int;\n" } else { "" };
     format!("SET XACT_ABORT ON;\nSET LOCK_TIMEOUT 10000;\n{declare}BEGIN TRANSACTION;\n{}\nCOMMIT;\n", steps.join("\n"))
@@ -644,7 +644,7 @@ fn rename(what: &str, to: &str, kind: &str) -> String {
 
 /// The server looks up the columns in a formula when it reads the batch, before
 /// anything in it has run. So a formula gets a batch of its own.
-fn apart(sql: &str) -> String {
+pub(crate) fn apart(sql: &str) -> String {
     format!("EXEC({});", text_literal(sql))
 }
 
@@ -744,7 +744,7 @@ fn uses(i: &Index, column: &str) -> bool {
 }
 
 /// The same type in other words, such as `Decimal(18,2)`.
-fn same_type(a: &str, b: &str) -> bool {
+pub(crate) fn same_type(a: &str, b: &str) -> bool {
     let plain = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
     plain(a) == plain(b)
 }

@@ -4,8 +4,7 @@
 //! They leave out names that a server made up, so a table is the same as its copy.
 
 use crate::catalog::{Catalog, Kind, Object};
-use crate::generate::{Generate, Progress};
-use crate::script::How;
+use crate::generate::{Generate, Instead, Progress};
 use crate::server::Server;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,6 +32,8 @@ pub struct Difference {
     pub how: Differs,
     /// As the first database has it, or the second if only that does.
     pub object: Object,
+    /// Its number in the second database, when both have it.
+    other: Option<i32>,
     /// Its script in each, empty where it is not.
     pub first: String,
     pub second: String,
@@ -138,8 +139,9 @@ pub async fn compare_schemas(first: &Place, second: &Place, progress: &Progress)
             (None, _) => Differs::OnlySecond,
             _ => Differs::Changed,
         };
+        let other = x.as_ref().and(y.as_ref()).map(|o| o.id);
         let Some(object) = x.or(y) else { continue };
-        out.differences.push(Difference { how, object, first: s, second: t });
+        out.differences.push(Difference { how, object, other, first: s, second: t });
     }
     Ok(Some(out))
 }
@@ -162,52 +164,118 @@ fn same(a: &str, b: &str) -> bool {
 
 impl Schemas {
     /// A script that brings the second database nearer to the first: it makes what is
-    /// missing and replaces what has a text of its own, such as views and procedures.
-    /// What could lose data is only named.
+    /// missing, replaces what has a text of its own, such as views and procedures, and
+    /// changes tables in place. What could lose data is only named.
     pub async fn script(&self, first: &Place, second: &Place) -> Result<String, Error> {
         let mut out = format!(
-            "-- Brings {} on {} nearer to {} on {}.\n-- Read it before you run it. Nothing in it removes anything.\n\nUSE {};\nGO\n",
+            "-- Brings {} on {} nearer to {} on {}.\n\
+             -- Read it before you run it. Nothing in it deletes a table, a column or a row. What the\n\
+             -- changes would do to the rows was looked at when this was written, not when it runs.\n\
+             -- Each part is done as a whole or not at all, so compare again afterwards.\n\nUSE {};\nGO\n",
             line(&second.database),
             line(&second.server.options().server),
             line(&first.database),
             line(&first.server.options().server),
             crate::quote(&second.database)
         );
-        let mut missing: Vec<Object> = self.differences.iter().filter(|d| d.how == Differs::OnlyFirst).map(|d| d.object.clone()).collect();
+        let of = |how: Differs| self.differences.iter().filter(move |d| d.how == how);
+        let mut picked: Vec<Object> = of(Differs::OnlyFirst).map(|d| d.object.clone()).collect();
         // Those of the tables come after everything they may need.
         let triggers = self
             .first
             .objects()
             .iter()
-            .filter(|t| t.kind == Kind::Trigger && missing.iter().any(|o| o.id == t.parent && o.kind != Kind::Type));
+            .filter(|t| t.kind == Kind::Trigger && picked.iter().any(|o| o.id == t.parent && o.kind != Kind::Type));
         let triggers: Vec<Object> = triggers.cloned().collect();
-        missing.extend(triggers);
-        if !missing.is_empty() {
+        picked.extend(triggers);
+
+        let (mut instead, mut notes) = (HashMap::new(), vec![]);
+        for d in of(Differs::Changed) {
+            let name = format!("the {} {}", d.object.kind.name(), line(&d.object.title()));
+            if d.object.kind == Kind::Table
+                && let Some(id) = d.other
+            {
+                let left = Box::pin(self.table(first, second, &d.object, id, &mut picked, &mut instead)).await?;
+                notes.extend(left.iter().map(|l| format!("-- In {name}: {}.", line(l))));
+            } else if d.object.kind.is_module() {
+                instead.insert(d.object.id, Instead::Alter);
+                picked.push(d.object.clone());
+            } else {
+                notes.push(format!("-- Different, and left alone: {name}"));
+            }
+        }
+        if !picked.is_empty() {
             let mut text = vec![];
             // In an order in which they can be made.
             let progress = Progress::default();
-            Box::pin(first.server.generate(&first.database, &self.first, &missing, Generate::default(), &mut text, &progress)).await?;
-            out += "\n-- What is missing\n";
+            let all =
+                first.server.generate_with(&first.database, &self.first, &picked, Generate::default(), &instead, &mut text, &progress);
+            Box::pin(all).await?;
+            out += "\n";
             out += without_use(String::from_utf8_lossy(&text).trim_start_matches('\u{feff}'));
         }
-        let changed =
-            |module: bool| self.differences.iter().filter(move |d| d.how == Differs::Changed && d.object.kind.is_module() == module);
-        if changed(true).next().is_some() {
-            out += "\n-- What has changed\n";
+        if out.contains("\nSET LOCK_TIMEOUT 10000;\n") {
+            // Whatever is run in the same tab later should not be surprised.
+            out += "\nSET XACT_ABORT OFF;\nSET LOCK_TIMEOUT -1;\nGO\n";
         }
-        for d in changed(true) {
-            out += without_use(&Box::pin(first.server.script(&first.database, &d.object, How::Alter)).await?);
-        }
-        let mut notes = vec![];
-        notes.extend(changed(false).map(|d| {
-            format!("-- The {} {} is different. Change it with the designer or by hand.", d.object.kind.name(), line(&d.object.title()))
-        }));
-        let gone = self.differences.iter().filter(|d| d.how == Differs::OnlySecond);
-        notes.extend(gone.map(|d| format!("-- Only here, and left alone: the {} {}", d.object.kind.name(), line(&d.object.title()))));
+        notes.extend(
+            of(Differs::OnlySecond)
+                .map(|d| format!("-- Only here, and left alone: the {} {}", d.object.kind.name(), line(&d.object.title()))),
+        );
         if !notes.is_empty() {
             out += &format!("\n-- What this script does not do\n{}\n", notes.join("\n"));
         }
         Ok(out)
+    }
+
+    /// Adds what a table and its triggers need. Returns what stays different.
+    async fn table(
+        &self,
+        first: &Place,
+        second: &Place,
+        o: &Object,
+        id: i32,
+        picked: &mut Vec<Object>,
+        instead: &mut HashMap<i32, Instead>,
+    ) -> Result<Vec<String>, Error> {
+        let wanted = first.server.details(&first.database, o.id).await?;
+        let mut nearer = second.server.nearer(&second.database, id, &wanted).await?;
+        let had = second.server.details(&second.database, id).await?.triggers;
+        let trigger = |of: &Object, t: &crate::Trigger| Object {
+            id: t.id,
+            name: t.name.as_str().into(),
+            kind: Kind::Trigger,
+            parent: of.id,
+            ..of.clone()
+        };
+        for t in &wanted.triggers {
+            let new = trigger(o, t);
+            if let Some(old) = had.iter().find(|h| h.name.to_lowercase() == t.name.to_lowercase()) {
+                let there = trigger(&Object { id, ..o.clone() }, old);
+                if old.disabled && !t.disabled {
+                    nearer.left.push(format!("the trigger {} is switched off here", t.name));
+                }
+                let (a, b) = (first.server.script_alone(&first.database, &new), second.server.script_alone(&second.database, &there));
+                let (a, b) = tokio::try_join!(Box::pin(a), Box::pin(b))?;
+                if same(&a, &b) || old.disabled && !t.disabled && same(&a, b.split("\nDISABLE TRIGGER").next().unwrap_or("")) {
+                    continue;
+                }
+                instead.insert(new.id, Instead::Alter);
+            }
+            picked.push(new);
+        }
+        let gone = had.iter().filter(|h| !wanted.triggers.iter().any(|t| t.name.to_lowercase() == h.name.to_lowercase()));
+        nearer.left.extend(gone.map(|t| format!("the trigger {} is only here", t.name)));
+        if nearer.left.is_empty()
+            && nearer.now.is_empty()
+            && nearer.keys.is_empty()
+            && !picked.iter().any(|p| p.parent == o.id && p.kind == Kind::Trigger)
+        {
+            nearer.left.push("something small is different, and this script does not know how to change it".into());
+        }
+        picked.push(o.clone());
+        instead.insert(o.id, Instead::Table { now: nearer.now, keys: nearer.keys });
+        Ok(nearer.left)
     }
 }
 

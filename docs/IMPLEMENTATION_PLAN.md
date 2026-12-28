@@ -347,7 +347,8 @@ Left out on purpose:
 
 ### M7: release 1.0
 
-- [ ] Final name, icon and app ID (**user decision**; each has one place, see docs/RELEASE.md)
+- [x] An icon, in the program, the window, the taskbar and the installer
+- [ ] Final name and app ID (**user decision**; each has one place, see docs/RELEASE.md)
 - [x] Import connections from `.regsrvr`, Azure Data Studio and VS Code, without passwords
 - [x] Velopack installer and updates (`cargo xtask package`)
 - [ ] Code signing (**user decision**, needs a certificate; unsigned installers trigger SmartScreen) and a place to publish updates
@@ -527,10 +528,7 @@ Not checked yet:
 - [x] Both scripts beside each other, with equal lines on the same height
 - [x] A script that makes what is missing and replaces what has a text. A test runs it and compares again
 - [x] About 270 objects a second against LocalDB, for a database with 50,000
-
-Open:
-
-- [ ] A script that changes tables. The designer does that for one table at a time
+- [x] The script also changes tables in place: columns, indexes, constraints, descriptions and triggers. It looks at the rows first, and names what would lose something. A test runs it on a table with rows and finds no difference afterwards
 
 Not checked yet:
 
@@ -601,6 +599,8 @@ Not checked yet:
 | 2026-12-28 | The installer has an ID of its own. It had that of the data folder, so the program went into the same folder, and installing or uninstalling deleted all saved connections and the history. Found when it was run for the first time |
 | 2026-12-28 | Whoever grants something to themselves, to `sa` or to `dbo` gets no error from the server but only a message, 4624. It counts as a refusal here |
 | 2026-12-28 | The user agreed to download `SqlPackage` for building and testing this. It lies in `target/tools` and is not in the repository. Everybody who uses the app is asked for themselves |
+| 2026-12-28 | The script of a comparison writes changed objects in the same order as missing ones, because a missing view may need a column that a changed table only gets there. Columns that a foreign key, a computed column or a bound view depends on are left alone and named |
+| 2026-12-28 | The icon is drawn from two SVG files in `assets/icon`: a simpler one for up to 32 pixels. `windres` puts it into the program, because it comes with the compiler that is needed anyway |
 | 2026-12-28 | A DACPAC is never published into a database that is there. It becomes a script that somebody reads and runs, because that can lose data |
 | 2026-12-28 | `SqlPackage` has a way to read its parameters from a file, but no way to write a double quote in it. Such a password is refused with a reason |
 | 2026-12-28 | Changes to users and permissions run one at a time after a question, not collected as in the table designer. Each is one statement, and somebody who gets a role should not wait for the rest |

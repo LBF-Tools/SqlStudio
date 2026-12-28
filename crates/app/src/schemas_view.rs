@@ -355,7 +355,7 @@ impl Render for SchemasView {
             .child(
                 Button::new("schemas-script")
                     .label("Script for the second one...")
-                    .tooltip("Makes what is missing there and replaces views, procedures and the like. It is only opened, not run.")
+                    .tooltip("Makes what is missing there, changes tables in place, and replaces views, procedures and the like. It is only opened, not run.")
                     .small()
                     .ghost()
                     .disabled(busy || nothing || self.writing)

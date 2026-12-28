@@ -28,7 +28,7 @@ SSMS does far more, and part of its size is what that needs. SqlStudio does not 
 - **Look at execution plans**, estimated or actual, with the time of each operator by itself, the slowest ones first, warnings and missing indexes. `.sqlplan` files can be opened and saved.
 - **Find and script objects**: a tree, instant search over every name, and scripts for one object or many, in the right order and with data if you want.
 - **See how tables belong together** in a diagram that arranges itself: all of a database, or one table and its neighbours. It can be saved as SVG.
-- **Compare two databases**, also on different servers: which objects are missing, new or changed, with both scripts beside each other, and a script that brings one nearer to the other without removing anything.
+- **Compare two databases**, also on different servers: which objects are missing, new or changed, with both scripts beside each other, and a script that brings one nearer to the other. It changes tables in place, and names whatever would lose data instead of doing it.
 - **Edit rows** in the grid. You see the exact SQL before anything is sent, it runs in one transaction, and a row that somebody else changed in the meantime stops it.
 - **Run one script on many servers** at once and read the answers in one grid. Scripts written for `sqlcmd` run too, with `:setvar`, `:r`, `:connect` and `:on error`. Statistics show beside each other what the last ten runs cost.
 - **Import text files** such as CSV into a new or an existing table. Types are found from every row, not from a sample, and either all rows are imported or none.

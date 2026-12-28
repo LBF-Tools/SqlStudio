@@ -29,6 +29,14 @@ pub struct Progress {
     pub stop: AtomicBool,
 }
 
+/// How to write an object that the other database has already.
+pub(crate) enum Instead {
+    /// It keeps its text, so it is altered.
+    Alter,
+    /// What to do in its place, and with its foreign keys at the end.
+    Table { now: String, keys: String },
+}
+
 impl Server {
     /// One object as CREATE, ALTER or CREATE OR ALTER. Only objects with a
     /// stored text can be altered; others are always created.
@@ -291,6 +299,22 @@ impl Server {
         out: &mut (dyn Write + Send),
         progress: &Progress,
     ) -> Result<(), Error> {
+        self.generate_with(database, catalog, picked, options, &HashMap::new(), out, progress).await
+    }
+
+    /// The same, with some of them written in another way, by their numbers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn generate_with(
+        &self,
+        database: &str,
+        catalog: &Catalog,
+        picked: &[Object],
+        options: Generate,
+        instead: &HashMap<i32, Instead>,
+        out: &mut (dyn Write + Send),
+        progress: &Progress,
+    ) -> Result<(), Error> {
+        let instead = |o: &Object| instead.get(&o.id).filter(|_| o.kind != Kind::Type);
         progress.total.store(picked.len(), Relaxed);
         let disk = Error::Disk;
         let stopped = || if progress.stop.load(Relaxed) { Err(Error::Cancelled) } else { Ok(()) };
@@ -329,14 +353,23 @@ impl Server {
                 text_literal(&c.text)
             ));
         }
-        self.partitions_to(database, &order, &mut head).await?;
+        let new: Vec<Object> = order.iter().filter(|o| instead(o).is_none()).cloned().collect();
+        self.partitions_to(database, &new, &mut head).await?;
         out.write_all(head.0.as_bytes()).map_err(disk)?;
 
         let mut last = Script::default();
         for o in order.iter().filter(|o| o.kind != Kind::Trigger) {
             stopped()?;
-            let mut one = Script(format!("\n-- {} {}\n", o.kind.name(), o.title()), WithData(options.data));
-            let table = self.object_to(database, o, How::Create, &mut one).await?;
+            if let Some(Instead::Table { now, keys }) = instead(o) {
+                if !now.is_empty() {
+                    out.write_all(format!("\n-- {} {}, changed\n{now}", o.kind.name(), o.title()).as_bytes()).map_err(disk)?;
+                }
+                last.0.push_str(keys);
+                continue;
+            }
+            let (how, what) = if instead(o).is_some() { (How::Alter, ", changed") } else { (How::Create, "") };
+            let mut one = Script(format!("\n-- {} {}{what}\n", o.kind.name(), o.title()), WithData(options.data));
+            let table = self.object_to(database, o, how, &mut one).await?;
             out.write_all(one.0.as_bytes()).map_err(disk)?;
             if let Some(d) = table {
                 if options.data {
@@ -351,8 +384,9 @@ impl Server {
         }
         for o in order.iter().filter(|o| o.kind == Kind::Trigger) {
             stopped()?;
-            let mut one = Script(format!("\n-- {} {}\n", o.kind.name(), o.title()), WithData(options.data));
-            self.object_to(database, o, How::Create, &mut one).await?;
+            let (how, what) = if instead(o).is_some() { (How::Alter, ", changed") } else { (How::Create, "") };
+            let mut one = Script(format!("\n-- {} {}{what}\n", o.kind.name(), o.title()), WithData(options.data));
+            self.object_to(database, o, how, &mut one).await?;
             out.write_all(one.0.as_bytes()).map_err(disk)?;
             progress.done.fetch_add(1, Relaxed);
         }

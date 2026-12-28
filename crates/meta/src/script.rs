@@ -144,7 +144,7 @@ impl Details {
         format!("{}.{}", quote(&self.schema), quote(&self.name))
     }
 
-    fn column_lines(&self, in_type: bool) -> Vec<String> {
+    pub(crate) fn column_lines(&self, in_type: bool) -> Vec<String> {
         let one = |c: &crate::details::Column| {
             let mut l = quote(&c.name);
             if let Some(formula) = &c.computed {

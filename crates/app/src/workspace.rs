@@ -3702,7 +3702,9 @@ mod tests {
         wait(&w, cx, |w, _| w.tabs.len() == 3);
         let script = text(&w, cx);
         assert!(
-            script.contains(&format!("USE [{other}]")) && script.contains("CREATE PROC") && script.contains("dbo.Orders is different"),
+            script.contains(&format!("USE [{other}]"))
+                && script.contains("CREATE PROC")
+                && script.contains("ALTER TABLE [dbo].[Orders] ALTER COLUMN [Customer]"),
             "{script}"
         );
         // Tabs that are connected would keep the databases in use.

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2F6BFF"/>
+      <stop offset="1" stop-color="#1F33A3"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="32" height="32" rx="7" fill="url(#tile)"/>
+  <!-- Two parts are enough at this size -->
+  <g fill="#FFFFFF">
+    <path d="M5 8 V14 C5 16.4 9 18 14 18 S23 16.4 23 14 V8 Z"/>
+    <path d="M5 17 C6.6 19.2 10 20.2 14 20.2 S21.4 19.2 23 17 V22 C23 24.4 19 26 14 26 S5 24.4 5 22 Z"/>
+    <ellipse cx="14" cy="8" rx="9" ry="4"/>
+  </g>
+  <ellipse cx="14" cy="8" rx="5.4" ry="1.8" fill="#8FAEFF"/>
+  <path d="M15.4 13.6 L30.6 22.4 L15.4 31.2 Z" fill="#1F33A3"/>
+  <path d="M17.6 17 L27.2 22.5 L17.6 28 Z" fill="#FFB52E" stroke="#FFB52E" stroke-width="1.6" stroke-linejoin="round"/>
+</svg>
