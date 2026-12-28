@@ -19,7 +19,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Them
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use local::{Draft, Drafts, Entry, Script as File};
-use meta::Server;
+use meta::{Object, Server};
 use plan::Plan;
 use profiles::Profile;
 use session::{Engine, Outcome};
@@ -360,6 +360,19 @@ impl Workspace {
                     t.title = format!("Queries of {database}").into();
                     t.set_login(login);
                     t.show_top_queries(server.clone(), database.clone(), window, cx);
+                });
+                self.tabs.push(tab);
+                self.activate(self.tabs.len() - 1, window, cx);
+                return;
+            }
+            ExplorerEvent::Diagram { login, server, database, table } => {
+                let tab = self.make_tab(String::new(), window, cx);
+                let mut login = Login::clone(login);
+                login.profile.database.clone_from(database);
+                tab.update(cx, |t, cx| {
+                    t.title = format!("Diagram of {}", table.as_ref().map_or(database.clone(), Object::title)).into();
+                    t.set_login(login);
+                    t.show_diagram(server.clone(), database.clone(), table.as_ref().map(|o| o.id), window, cx);
                 });
                 self.tabs.push(tab);
                 self.activate(self.tabs.len() - 1, window, cx);
@@ -1085,6 +1098,7 @@ impl Workspace {
         let exporting = exporting.or_else(|| t.store().map(|s| s.read(cx).status()));
         let exporting = exporting.or_else(|| t.jobs().map(|j| j.read(cx).status()));
         let exporting = exporting.or_else(|| t.trace().map(|v| v.read(cx).status(cx)));
+        let exporting = exporting.or_else(|| t.diagram().map(|d| d.read(cx).status()));
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -1129,7 +1143,7 @@ enum OfServer {
 
 /// Why a tab without SQL cannot have another connection or database.
 fn belongs(t: &QueryTab) -> &'static str {
-    if t.store().is_some() {
+    if t.store().is_some() || t.diagram().is_some() {
         "This tab belongs to one database. Open another one from the tree."
     } else if t.activity().is_none() && t.jobs().is_none() && t.trace().is_none() {
         "This tab belongs to one table. Open another one from the tree."
@@ -1282,6 +1296,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &GenerateScripts, window, cx| w.explorer.update(cx, |e, cx| e.generate(window, cx))))
             .on_action(cx.listener(|w, _: &DesignTable, window, cx| w.explorer.update(cx, |e, cx| e.design(false, window, cx))))
             .on_action(cx.listener(|w, _: &NewTable, window, cx| w.explorer.update(cx, |e, cx| e.design(true, window, cx))))
+            .on_action(cx.listener(|w, _: &ShowDiagram, window, cx| w.explorer.update(cx, |e, cx| e.diagram(window, cx))))
             .on_action(cx.listener(|w, _: &TopQueries, window, cx| w.explorer.update(cx, |e, cx| e.top_queries(window, cx))))
             .on_action(cx.listener(|w, _: &ImportFile, window, cx| w.explorer.update(cx, |e, cx| e.import(window, cx))))
             .on_action(cx.listener(|w, _: &BackUp, window, cx| w.explorer.update(cx, |e, cx| e.back_up(window, cx))))
@@ -3375,6 +3390,55 @@ mod tests {
         w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
         run(&w, "SELECT COUNT(*) FROM sys.server_event_sessions WHERE name LIKE 'MsSqlDevClient trace %'", cx);
         assert_eq!(answer(&w, cx), "0");
+    }
+
+    #[gpui::test]
+    fn tables_are_shown_as_a_picture(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        let script = "CREATE TABLE dbo.Countries (Id int PRIMARY KEY); \
+             CREATE TABLE dbo.People (Id int PRIMARY KEY, CountryId int NOT NULL REFERENCES dbo.Countries, BossId int NULL REFERENCES dbo.People); \
+             CREATE TABLE dbo.Pets (Id int PRIMARY KEY, OwnerId int NOT NULL REFERENCES dbo.People);";
+        run(&w, script, cx);
+        quiet(&w, cx);
+        click(&w, &name, false, cx);
+        cx.dispatch_action(ShowDiagram);
+        let view = tab(&w, cx).read_with(cx, |t, _| t.diagram().cloned().expect("no diagram"));
+        let settle = |cx: &mut VisualTestContext| {
+            wait(&w, cx, |_, cx| {
+                let v = view.read(cx);
+                v.is_ready()
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let titles = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.titles());
+        settle(cx);
+        // Orders has no foreign keys.
+        assert_eq!(titles(cx), ["dbo.Countries", "dbo.People", "dbo.Pets"]);
+        let middle = view.read_with(cx, |v, _| v.middle(1));
+        cx.simulate_click(middle, Modifiers::none());
+        assert_eq!(titles(cx)[1], "dbo.People*");
+        let words = view.read_with(cx, |v, _| v.chosen_words());
+        assert_eq!(words, "Refers to dbo.Countries (CountryId = Id), dbo.People (BossId = Id). Is referred to by dbo.Pets (OwnerId = Id).");
+        // The arrows go to the neighbours, and Enter shows only those of one.
+        cx.simulate_keystrokes("left");
+        assert_eq!(titles(cx)[0], "dbo.Countries*");
+        cx.simulate_keystrokes("enter");
+        wait(&w, cx, |_, cx| view.read(cx).titles().len() == 2);
+        settle(cx);
+        assert_eq!(titles(cx), ["dbo.Countries*", "dbo.People"]);
+        // Once more goes a step further.
+        cx.simulate_keystrokes("enter");
+        wait(&w, cx, |_, cx| view.read(cx).titles().len() == 3);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(titles(cx)[0], "dbo.Countries");
+        // F5 finds a table that somebody has added.
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        run(&w, "CREATE TABLE dbo.Cities (Id int PRIMARY KEY, CountryId int NOT NULL REFERENCES dbo.Countries)", cx);
+        w.update_in(cx, |w, window, cx| w.activate(1, window, cx));
+        cx.simulate_keystrokes("f5");
+        wait(&w, cx, |_, cx| view.read(cx).titles().contains(&"dbo.Cities".into()));
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
     }
 
     #[gpui::test]

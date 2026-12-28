@@ -63,6 +63,14 @@ Exports to CSV, JSON and Excel are in the Results menu.
 
 Ctrl+Shift+O searches tables, columns, procedures and everything else in the databases that are open. Right-click an object for scripts, its first rows, or to edit rows.
 
+## See how tables belong together
+
+Right-click a database or a table and choose **Diagram**. For a database it shows every table with a foreign key, for a table those right beside it. Whatever others refer to stands on the left, and a line ends with a dot at the table it refers to. Names of key columns are bold, foreign keys have a colour.
+
+Drag to move, Ctrl and the wheel to zoom, **Fit** for all of it. Click a table to see its foreign keys in words. A double-click or Enter shows only that table and its neighbours, and once more goes a step further. The arrow keys move between tables, and the field in the corner finds one by name.
+
+**Save as SVG...** makes a picture for a document or a wiki. Nothing is changed in a diagram; that is what the designer is for.
+
 ## Edit rows
 
 Choose **Edit rows...** on a table. Type into a cell, or press F2 to change what is there. Ctrl+0 sets NULL, Ctrl+Delete marks rows for deletion, and the last line makes a new row.

@@ -16,7 +16,7 @@ Measured on one computer with the same scripts and a local server. How, and what
 | 1,000,000 rows of 8 columns, F5 to the end | 4.4 s | 0.35 s |
 | Size on disk | 2,009 MB | 26 MB |
 
-SSMS does far more, and part of its size is what that needs. SqlStudio does not replace it for running a server: jobs can be started but not changed, and there is no user management, no diagram and no plan for regular backups. The full list is in [docs/PRODUCT.md](docs/PRODUCT.md).
+SSMS does far more, and part of its size is what that needs. SqlStudio does not replace it for running a server: jobs can be started but not changed, and there is no user management and no plan for regular backups. The full list is in [docs/PRODUCT.md](docs/PRODUCT.md).
 
 ## What it does
 
@@ -26,6 +26,7 @@ SSMS does far more, and part of its size is what that needs. SqlStudio does not 
 - **Read results** without a row limit. Sort, filter, search and total them, copy them as text, CSV, JSON, Markdown, `INSERT` or an `IN` list, and export to CSV, JSON or Excel.
 - **Look at execution plans**, estimated or actual, with the time of each operator by itself, the slowest ones first, warnings and missing indexes. `.sqlplan` files can be opened and saved.
 - **Find and script objects**: a tree, instant search over every name, and scripts for one object or many, in the right order and with data if you want.
+- **See how tables belong together** in a diagram that arranges itself: all of a database, or one table and its neighbours. It can be saved as SVG.
 - **Edit rows** in the grid. You see the exact SQL before anything is sent, it runs in one transaction, and a row that somebody else changed in the meantime stops it.
 - **Run one script on many servers** at once and read the answers in one grid. Scripts written for `sqlcmd` run too, with `:setvar`, `:r`, `:connect` and `:on error`. Statistics show beside each other what the last ten runs cost.
 - **Import text files** such as CSV into a new or an existing table. Types are found from every row, not from a sample, and either all rows are imported or none.

@@ -12,6 +12,7 @@ mod complete;
 mod describe;
 mod design;
 mod details;
+pub mod diagram;
 mod generate;
 mod import;
 mod jobs;

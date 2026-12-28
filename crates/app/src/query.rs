@@ -6,6 +6,7 @@ use crate::assist::Assist;
 use crate::commands::*;
 use crate::connect::Login;
 use crate::designer::{DesignEvent, Designer};
+use crate::diagram_view::{DiagramEvent, DiagramView};
 use crate::edit::{self, Edit, Stops};
 use crate::explorer::Dragged;
 use crate::grid::{Grid, GridEvent, grouped};
@@ -285,6 +286,8 @@ pub struct QueryTab {
     jobs: Option<(Entity<JobsView>, Subscription)>,
     /// Shows what the server is asked instead.
     trace: Option<(Entity<TraceView>, Subscription)>,
+    /// Shows how tables belong together instead.
+    diagram: Option<(Entity<DiagramView>, Subscription)>,
     /// Designs a table instead.
     design: Option<(Entity<Designer>, Subscription)>,
     /// Shows which queries took the most time instead.
@@ -377,6 +380,7 @@ impl QueryTab {
             activity: None,
             jobs: None,
             trace: None,
+            diagram: None,
             design: None,
             store: None,
             _changes: [changes, moves],
@@ -459,6 +463,26 @@ impl QueryTab {
         self.trace = Some((view, events));
     }
 
+    /// Makes this a tab for the tables of a database as a picture.
+    pub fn show_diagram(&mut self, server: Arc<Server>, database: String, table: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        self.database.clone_from(&database);
+        let view = cx.new(|cx| DiagramView::new(engine, server, database, table, window, cx));
+        let events = cx.subscribe(&view, |t, _, e: &DiagramEvent, cx| {
+            let database = t.database.clone();
+            cx.emit(match e {
+                DiagramEvent::Changed => TabEvent::Changed,
+                DiagramEvent::Script(o) => TabEvent::ShowObject { database, object: o.clone() },
+                DiagramEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
+            });
+        });
+        self.diagram = Some((view, events));
+    }
+
+    pub fn diagram(&self) -> Option<&Entity<DiagramView>> {
+        self.diagram.as_ref().map(|d| &d.0)
+    }
+
     pub fn trace(&self) -> Option<&Entity<TraceView>> {
         self.trace.as_ref().map(|t| &t.0)
     }
@@ -533,6 +557,7 @@ impl QueryTab {
             && self.activity.is_none()
             && self.jobs.is_none()
             && self.trace.is_none()
+            && self.diagram.is_none()
             && self.design.is_none()
             && self.store.is_none()
     }
@@ -548,6 +573,10 @@ impl QueryTab {
         }
         if let Some(t) = self.trace().cloned() {
             t.update(cx, |t, cx| t.focus(window, cx));
+            return;
+        }
+        if let Some(d) = self.diagram().cloned() {
+            d.update(cx, |d, cx| d.focus(window, cx));
             return;
         }
         if let Some(d) = self.design().cloned() {
@@ -988,6 +1017,9 @@ impl QueryTab {
         }
         if let Some(t) = self.trace().cloned() {
             return t.update(cx, |t, cx| t.start(window, cx));
+        }
+        if let Some(d) = self.diagram().cloned() {
+            return d.update(cx, |d, cx| d.read(cx));
         }
         if self.design.is_some() {
             return;
@@ -2083,6 +2115,15 @@ impl Render for QueryTab {
                 .key_context("Query")
                 .on_action(move |_: &Execute, window, cx| read.update(cx, |s, cx| s.read(window, cx)))
                 .child(s)
+                .into_any_element();
+        }
+        if let Some(d) = self.diagram().cloned() {
+            let read = d.clone();
+            return div()
+                .size_full()
+                .key_context("Query")
+                .on_action(move |_: &Execute, _, cx| read.update(cx, |d, cx| d.read(cx)))
+                .child(d)
                 .into_any_element();
         }
         if let Some(t) = self.trace().cloned() {

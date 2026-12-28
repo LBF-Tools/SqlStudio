@@ -2,12 +2,12 @@
 //! zoomed, and beside it what is worth knowing.
 
 use crate::grid::{clip, rect};
+use crate::picture::{Camera, Picture, READABLE};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use plan::{Difference, Finding, Layout, Node, Plan, Property, Severity, Statement, count};
-use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -15,9 +15,6 @@ use std::sync::Arc;
 const PLACE: (f32, f32) = (236.0, 104.0);
 const CARD: (f32, f32) = (196.0, 84.0);
 const MARGIN: f32 = 20.0;
-const ZOOM: (f32, f32) = (0.05, 2.0);
-/// Text smaller than this cannot be read, so it is not drawn.
-const READABLE: f32 = 0.6;
 /// From here on only the name is drawn, and below it nothing but the shares.
 const NAMED: f32 = 0.3;
 const SIDE: f32 = 340.0;
@@ -35,13 +32,6 @@ pub enum PlanEvent {
 struct Place {
     plan: usize,
     statement: usize,
-}
-
-#[derive(Clone, Copy)]
-struct Drag {
-    mouse: Point<Pixels>,
-    from: (f32, f32),
-    moved: bool,
 }
 
 /// What a plan is of.
@@ -66,11 +56,7 @@ pub struct PlanView {
     /// The selected operator, with all its details.
     selected: Option<usize>,
     details: Vec<Property>,
-    zoom: f32,
-    /// Where the picture starts inside of its area.
-    at: (f32, f32),
-    drag: Option<Drag>,
-    area: Rc<Cell<Bounds<Pixels>>>,
+    camera: Camera,
     focus: FocusHandle,
 }
 
@@ -92,10 +78,7 @@ impl PlanView {
             layout: Rc::default(),
             selected: None,
             details: vec![],
-            zoom: 1.0,
-            at: (0.0, 0.0),
-            drag: None,
-            area: Rc::default(),
+            camera: Camera::default(),
             focus: cx.focus_handle(),
         };
         // The one that took longest is the one people look for.
@@ -124,7 +107,7 @@ impl PlanView {
     pub fn compare_with(&mut self, name: String, plan: Arc<Plan>, cx: &mut Context<Self>) {
         let mut all: Vec<(String, Arc<Plan>)> = self.plans.iter().enumerate().map(|(i, p)| (self.name(i), p.clone())).collect();
         all.push((name, plan));
-        *self = Self { focus: self.focus.clone(), area: self.area.clone(), ..Self::compare(all, cx) };
+        *self = Self { focus: self.focus.clone(), ..Self::compare(all, cx) };
         // The new one is what somebody wants to see.
         self.show(self.places.len().saturating_sub(1), cx);
     }
@@ -154,7 +137,7 @@ impl PlanView {
         let shape = |s: &Statement| s.nodes.iter().map(|n| (n.id, n.parent)).collect::<Vec<_>>();
         let same = self.statement().zip(plan.statements.iter().find(|s| !s.nodes.is_empty())).is_some_and(|(a, b)| shape(a) == shape(b));
         if !same {
-            *self = Self { focus: self.focus.clone(), area: self.area.clone(), ..Self::running(plan, cx) };
+            *self = Self { focus: self.focus.clone(), ..Self::running(plan, cx) };
             cx.notify();
             return;
         }
@@ -207,8 +190,7 @@ impl PlanView {
     fn show(&mut self, i: usize, cx: &mut Context<Self>) {
         self.shown = i;
         self.layout = Rc::new(self.statement().map(Statement::layout).unwrap_or_default());
-        self.at = (0.0, 0.0);
-        self.zoom = 1.0;
+        self.camera.reset();
         self.select(None, cx);
     }
 
@@ -225,84 +207,17 @@ impl PlanView {
 
     // ---- The picture -------------------------------------------------------------
 
-    fn size(&self) -> (f32, f32) {
-        let area = self.area.get().size;
-        (f32::from(area.width), f32::from(area.height))
-    }
-
-    /// Where a node's card is, inside of the area.
+    /// Where a node's card is in the picture.
     fn card(&self, i: usize) -> (f32, f32) {
         let (c, r) = self.layout.cells[i];
-        (self.at.0 + (MARGIN + c as f32 * PLACE.0) * self.zoom, self.at.1 + (MARGIN + r as f32 * PLACE.1) * self.zoom)
-    }
-
-    fn node_under(&self, p: Point<Pixels>) -> Option<usize> {
-        let o = self.area.get().origin;
-        let (x, y) = (f32::from(p.x - o.x), f32::from(p.y - o.y));
-        (0..self.layout.cells.len()).find(|i| {
-            let (cx, cy) = self.card(*i);
-            x >= cx && y >= cy && x < cx + CARD.0 * self.zoom && y < cy + CARD.1 * self.zoom
-        })
-    }
-
-    fn move_to(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
-        // Some of it always stays in sight.
-        let (w, h) = self.size();
-        let (all_w, all_h) = self.whole();
-        let keep = 80.0;
-        let limit = |at: f32, all: f32, area: f32| at.clamp((keep - all).min(0.0), (area - keep).max(0.0));
-        self.at = (limit(x, all_w, w), limit(y, all_h, h));
-        cx.notify();
-    }
-
-    /// How large the picture is now.
-    fn whole(&self) -> (f32, f32) {
-        let l = &self.layout;
-        ((MARGIN * 2.0 + l.columns as f32 * PLACE.0) * self.zoom, (MARGIN * 2.0 + l.rows as f32 * PLACE.1) * self.zoom)
-    }
-
-    /// Zooms while the point `x, y` of the area stays where it is.
-    fn zoom_to(&mut self, zoom: f32, x: f32, y: f32, cx: &mut Context<Self>) {
-        let new = zoom.clamp(ZOOM.0, ZOOM.1);
-        let by = new / self.zoom;
-        self.zoom = new;
-        self.move_to(x - (x - self.at.0) * by, y - (y - self.at.1) * by, cx);
-    }
-
-    fn zoom_by(&mut self, by: f32, cx: &mut Context<Self>) {
-        let (w, h) = self.size();
-        self.zoom_to(self.zoom * by, w / 2.0, h / 2.0, cx);
-    }
-
-    /// Shows all of it at once.
-    fn fit(&mut self, cx: &mut Context<Self>) {
-        let ((w, h), (all_w, all_h)) = (self.size(), self.whole());
-        if all_w > 0.0 && all_h > 0.0 {
-            self.zoom = (self.zoom * (w / all_w).min(h / all_h)).clamp(ZOOM.0, 1.0);
-            self.at = (0.0, 0.0);
-            cx.notify();
-        }
+        (MARGIN + c as f32 * PLACE.0, MARGIN + r as f32 * PLACE.1)
     }
 
     /// Selects a node and moves the picture until it can be seen.
     fn reveal(&mut self, i: usize, cx: &mut Context<Self>) {
         self.select(Some(i), cx);
-        if self.zoom < READABLE {
-            let (w, h) = self.size();
-            self.zoom_to(1.0, w / 2.0, h / 2.0, cx);
-        }
-        let ((x, y), (w, h)) = (self.card(i), self.size());
-        let (cw, ch, gap) = (CARD.0 * self.zoom, CARD.1 * self.zoom, MARGIN * self.zoom);
-        let into = |at: f32, size: f32, area: f32| {
-            if at < gap {
-                gap - at
-            } else if at + size + gap > area {
-                area - size - gap - at
-            } else {
-                0.0
-            }
-        };
-        self.move_to(self.at.0 + into(x, cw, w), self.at.1 + into(y, ch, h), cx);
+        let (x, y) = self.card(i);
+        self.bring((x, y, CARD.0, CARD.1), MARGIN, cx);
     }
 
     fn key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -330,10 +245,10 @@ impl PlanView {
                 cx.stop_propagation();
                 return;
             }
-            "+" | "=" => return self.zoom_by(1.25, cx),
-            "-" => return self.zoom_by(0.8, cx),
-            "0" => return self.zoom_to(1.0, 0.0, 0.0, cx),
-            _ => return,
+            key => {
+                self.zoom_key(key, cx);
+                return;
+            }
         };
         cx.stop_propagation();
         // Without a selection, any arrow starts at the root.
@@ -601,9 +516,8 @@ impl PlanView {
         for f in &n.findings {
             text += &format!(". {}", f.title);
         }
-        let (c, r) = self.layout.cells[i];
-        let (x, y) = (self.at.0 + (MARGIN + c as f32 * PLACE.0) * self.zoom, self.at.1 + (MARGIN + r as f32 * PLACE.1) * self.zoom);
-        Some(crate::shared::spoken("current-operator", Role::TreeItem, text, rect(x, y, CARD.0 * self.zoom, CARD.1 * self.zoom)))
+        let ((x, y), z) = (self.camera.seen(self.card(i)), self.camera.zoom);
+        Some(crate::shared::spoken("current-operator", Role::TreeItem, text, rect(x, y, CARD.0 * z, CARD.1 * z)))
     }
 
     fn picture(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -612,75 +526,13 @@ impl PlanView {
             plan: self.plans[p.plan].clone(),
             statement: p.statement,
             layout: self.layout.clone(),
-            at: self.at,
-            zoom: self.zoom,
+            at: self.camera.at,
+            zoom: self.camera.zoom,
             selected: self.selected,
             counting: self.moment != Moment::Whole,
-            dragging: self.drag.is_some_and(|d| d.moved),
+            dragging: self.camera.is_dragged(),
         };
-        let area = self.area.clone();
-        div()
-            .id("plan-picture")
-            .relative()
-            .debug_selector(|| "plan-picture".into())
-            .size_full()
-            .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|v, e: &MouseDownEvent, window, cx| {
-                    window.focus(&v.focus, cx);
-                    v.drag = Some(Drag { mouse: e.position, from: v.at, moved: false });
-                }),
-            )
-            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
-                if e.pressed_button != Some(MouseButton::Left) {
-                    v.drag = None;
-                }
-                let Some(d) = &mut v.drag else { return };
-                let (dx, dy) = (f32::from(e.position.x - d.mouse.x), f32::from(e.position.y - d.mouse.y));
-                d.moved |= dx.abs() + dy.abs() > 4.0;
-                if d.moved {
-                    let from = d.from;
-                    v.move_to(from.0 + dx, from.1 + dy, cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|v, e: &MouseUpEvent, _, cx| {
-                    if v.drag.take().is_some_and(|d| !d.moved) {
-                        v.select(v.node_under(e.position), cx);
-                    }
-                    cx.notify();
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|v, _: &MouseUpEvent, _, cx| {
-                    v.drag = None;
-                    cx.notify();
-                }),
-            )
-            .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
-                let d = e.delta.pixel_delta(px(60.0));
-                let (dx, dy) = (f32::from(d.x), f32::from(d.y));
-                if e.modifiers.control {
-                    let o = v.area.get().origin;
-                    v.zoom_to(
-                        v.zoom * if dy > 0.0 { 1.15 } else { 1.0 / 1.15 },
-                        f32::from(e.position.x - o.x),
-                        f32::from(e.position.y - o.y),
-                        cx,
-                    );
-                } else if e.modifiers.shift && dx == 0.0 {
-                    v.move_to(v.at.0 + dy, v.at.1, cx);
-                } else {
-                    v.move_to(v.at.0 + dx, v.at.1 + dy, cx);
-                }
-                cx.stop_propagation();
-            }))
-            .child(canvas(move |b, _, _| area.set(b), move |b, (), window, cx| painter.paint(b, window, cx)).size_full())
-            .children(self.spoken())
-            .into_any_element()
+        self.surface("plan-picture", move |b, window, cx| painter.paint(b, window, cx), cx).children(self.spoken()).into_any_element()
     }
 
     /// The names of the operators, and what is selected. For tests.
@@ -708,13 +560,36 @@ impl PlanView {
     }
     #[cfg(test)]
     pub fn view(&self) -> ((f32, f32), f32) {
-        (self.at, self.zoom)
+        (self.camera.at, self.camera.zoom)
     }
     /// The middle of a card in the window.
     #[cfg(test)]
     pub fn middle(&self, i: usize) -> Point<Pixels> {
-        let ((x, y), o) = (self.card(i), self.area.get().origin);
-        point(o.x + px(x + CARD.0 * self.zoom / 2.0), o.y + px(y + CARD.1 * self.zoom / 2.0))
+        let (x, y) = self.card(i);
+        self.camera.in_window((x + CARD.0 / 2.0, y + CARD.1 / 2.0))
+    }
+}
+
+impl Picture for PlanView {
+    fn camera(&self) -> &Camera {
+        &self.camera
+    }
+    fn camera_mut(&mut self) -> &mut Camera {
+        &mut self.camera
+    }
+    fn whole(&self) -> (f32, f32) {
+        let l = &self.layout;
+        (MARGIN * 2.0 + l.columns as f32 * PLACE.0, MARGIN * 2.0 + l.rows as f32 * PLACE.1)
+    }
+    fn handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+    fn clicked(&mut self, (x, y): (f32, f32), _: bool, _: &mut Window, cx: &mut Context<Self>) {
+        let hit = (0..self.layout.cells.len()).find(|i| {
+            let (cx, cy) = self.card(*i);
+            x >= cx && y >= cy && x < cx + CARD.0 && y < cy + CARD.1
+        });
+        self.select(hit, cx);
     }
 }
 
@@ -725,25 +600,7 @@ impl Render for PlanView {
             return div().p_3().text_color(cx.theme().muted_foreground).child("These statements have no plan.").into_any_element();
         }
         let broken = self.plan().is_some_and(|p| p.broken);
-        let button = |id: &'static str, label: &'static str| Button::new(id).label(label).small().ghost();
-        let zoom = div()
-            .occlude()
-            .absolute()
-            .bottom_2()
-            .left_2()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_1()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(border)
-            .bg(cx.theme().background)
-            .text_xs()
-            .child(button("zoom-out", "-").on_click(cx.listener(|v, _, _, cx| v.zoom_by(0.8, cx))))
-            .child(format!("{:.0}%", self.zoom * 100.0))
-            .child(button("zoom-in", "+").on_click(cx.listener(|v, _, _, cx| v.zoom_by(1.25, cx))))
-            .child(button("fit", "Fit").on_click(cx.listener(|v, _, _, cx| v.fit(cx))));
+        let zoom = self.zoom_bar(cx);
         let say = match self.moment {
             _ if broken => "This plan is not complete. What could be read is shown.",
             Moment::Whole => "",

@@ -37,6 +37,8 @@ pub enum ExplorerEvent {
     Design { login: Box<Login>, server: Arc<Server>, database: String, object: Option<Object> },
     /// Which queries of a database took the most time.
     TopQueries { login: Box<Login>, server: Arc<Server>, database: String },
+    /// The tables of a database as a picture, or one and its neighbours.
+    Diagram { login: Box<Login>, server: Arc<Server>, database: String, table: Option<Object> },
     /// More is known about a server than before.
     Names,
 }
@@ -861,6 +863,7 @@ impl Explorer {
                 menu = menu.menu("Select top 1000 rows", Box::new(SelectTop));
                 if o.kind == Kind::Table {
                     menu = menu.menu("Edit rows...", Box::new(EditRows)).menu("Design...", Box::new(DesignTable));
+                    menu = menu.menu("Diagram", Box::new(ShowDiagram));
                     menu = menu.menu("Import a text file (CSV)...", Box::new(ImportFile));
                 }
                 menu = menu.separator();
@@ -883,6 +886,7 @@ impl Explorer {
         } else {
             menu = menu.menu("New query", Box::new(QueryHere)).menu("Script many objects...", Box::new(GenerateScripts)).separator();
             if let Some(Node::Database(_) | Node::Folder(_, Folder::Tables)) = &self.selected {
+                menu = menu.menu("Diagram", Box::new(ShowDiagram));
                 menu = menu.menu("New table...", Box::new(NewTable)).menu("Import a text file (CSV)...", Box::new(ImportFile));
             }
             if let Some(Node::Database(_)) = &self.selected {
@@ -1022,6 +1026,20 @@ impl Explorer {
         let Some((p, _)) = self.target() else { return nothing(window, cx) };
         if let Some(k) = self.known(p.0) {
             cx.emit(ExplorerEvent::TopQueries { login: Box::new(k.login.clone()), server: k.server.clone(), database: p.1.to_string() });
+        }
+    }
+
+    /// Shows the tables around the chosen one, or all of the database.
+    pub fn diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, object)) = self.target() else { return nothing(window, cx) };
+        let table = object.filter(|o| o.kind == Kind::Table);
+        if let Some(k) = self.known(p.0) {
+            cx.emit(ExplorerEvent::Diagram {
+                login: Box::new(k.login.clone()),
+                server: k.server.clone(),
+                database: p.1.to_string(),
+                table,
+            });
         }
     }
 

@@ -487,6 +487,22 @@ Not checked yet:
 - [ ] What it costs a busy server
 - [ ] Servers before SQL Server 2025, and a login with only the two permissions
 
+### After 1.0: diagram
+
+- [x] Tables arrange themselves in columns, with what others refer to on the left
+- [x] A whole database, or a table and its neighbours, step by step
+- [x] Names only, keys, or all columns
+- [x] Find, move with the keyboard, read out by a screen reader
+- [x] Saved as SVG
+- [x] 5,000 tables with keys all over the place are arranged in a tenth of a second
+
+Left out: moving tables by hand and saving that. Nothing is written into the database, unlike the diagrams of SSMS.
+
+Not checked yet:
+
+- [ ] Real databases with hundreds of related tables. The large one in the tests is made up
+- [ ] The file dialog of the picture
+
 ---
 
 ## 5. Risks
@@ -517,6 +533,8 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | The diagram is made from the names that are read for completion anyway, so it asks the server nothing more |
+| 2026-12-28 | Moving and zooming a picture is in `picture.rs`, for plans and diagrams alike |
 | 2026-12-28 | The trace reads the memory of an Extended Events session (`ring_buffer`) every second, faster when much happens. What SSMS uses for its live view is not documented, and a file would have to lie on the server |
 | 2026-12-28 | A trace is named after its connection: number and login time. So a new one can tell which others nobody owns any more, and never takes away one that is in use |
 | 2026-12-28 | Jobs are read with the procedures of `msdb`, not from its tables: the roles of the Agent may only call those. They answer on LocalDB too, so everything but a running job can be tested |
