@@ -12,14 +12,14 @@
 | What | Where it goes |
 |---|---|
 | Name | `APP_NAME` in `crates/app/src/main.rs`; window, menus, installer and program file follow |
-| App ID | `APP_ID` in `crates/profiles/src/lib.rs`; data folder, stored passwords and installer follow. After the first release it cannot be changed without moving people's data |
+| App ID | `APP_ID` in `crates/profiles/src/lib.rs`; data folder and stored passwords follow, and the installer with `App` behind it. After the first release it cannot be changed without moving people's data |
 | Icon | `assets/app.ico` is used by the installer when it is there |
 | Certificate | `APP_SIGN`: the parameters for `signtool.exe` |
 | Where new versions are published | `APP_UPDATES`: an https address with the content of `target/installer`. Without it, "Check for updates" says that it cannot look |
 
 ## By hand, on a clean Windows
 
-- Installs without administrator rights, starts, connects, and is gone after uninstalling (the data folder stays on purpose).
+- Installs without administrator rights, starts, connects, and is gone after uninstalling. Saved connections and the history are still there after installing, installing again and uninstalling: they are in `%LocalAppData%\MsSqlDevClient`, the program in `%LocalAppData%\MsSqlDevClientApp`.
 - Narrator: read the connection screen, the tree, a result grid and a plan.
 - Everything can be done without a mouse.
 - A contrast theme of Windows is followed.

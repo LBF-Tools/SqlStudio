@@ -399,7 +399,10 @@ fn build() -> Result<PathBuf, String> {
 fn package() -> Res {
     const PACKER: &str = "1.2.161";
     let name = read_const("crates/app/src/main.rs", "APP_NAME: &str = \"")?;
-    let id = read_const("crates/profiles/src/lib.rs", "APP_ID: &str = \"")?;
+    // The program goes into a folder with this name in `%LocalAppData%`. Installing
+    // empties that folder and uninstalling removes it, so it must never be the one
+    // with the connections and the history, which is called `APP_ID` alone.
+    let id = format!("{}App", read_const("crates/profiles/src/lib.rs", "APP_ID: &str = \"")?);
     let version = read_const("Cargo.toml", "version = \"")?;
     let vpk = root().join("target/tools/vpk");
     if !vpk.join("vpk.exe").is_file() {

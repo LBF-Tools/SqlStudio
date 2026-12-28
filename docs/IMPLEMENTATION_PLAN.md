@@ -595,6 +595,7 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | The installer has an ID of its own. It had that of the data folder, so the program went into the same folder, and installing or uninstalling deleted all saved connections and the history. Found when it was run for the first time |
 | 2026-12-28 | Whoever grants something to themselves, to `sa` or to `dbo` gets no error from the server but only a message, 4624. It counts as a refusal here |
 | 2026-12-28 | The user agreed to download `SqlPackage` for building and testing this. It lies in `target/tools` and is not in the repository. Everybody who uses the app is asked for themselves |
 | 2026-12-28 | A DACPAC is never published into a database that is there. It becomes a script that somebody reads and runs, because that can lose data |
