@@ -75,6 +75,8 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `results-to-text` | Results to text | `ctrl-t` |
 | `toggle-results` | Show or hide results | `ctrl-r` |
 | `switch-pane` | Switch between editor and results | `f6` |
+| `follow-key` | Rows that belong to this one | `ctrl-shift-g` |
+| `compare-results` | Compare with another result |  |
 | `export-csv` | Export to CSV | `ctrl-shift-f` |
 | `export-excel` | Export to Excel |  |
 | `export-json` | Export to JSON |  |

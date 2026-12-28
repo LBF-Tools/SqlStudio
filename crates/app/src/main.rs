@@ -7,6 +7,7 @@ mod assist;
 mod backup;
 mod bench;
 mod commands;
+mod compare_view;
 mod connect;
 mod contrast;
 mod crash;

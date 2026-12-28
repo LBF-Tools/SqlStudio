@@ -1495,3 +1495,40 @@ async fn a_deadlock_is_seen() {
     assert_eq!(ours.len(), 1, "{seen:?}");
     assert!(ours[0].kind == "Deadlock" && ours[0].sql.starts_with("<deadlock>") && ours[0].sql.ends_with("</deadlock>"), "{:?}", ours[0]);
 }
+
+#[tokio::test]
+async fn a_row_leads_to_the_rows_that_belong_to_it() {
+    let mut db = Db::new().await;
+    let make = "CREATE SCHEMA shop\nGO\n\
+        CREATE TABLE shop.Customers (Id int PRIMARY KEY, Name nvarchar(20));\n\
+        CREATE TABLE shop.Orders (Year int, Number int, CustomerId int REFERENCES shop.Customers, PRIMARY KEY (Year, Number));\n\
+        CREATE TABLE dbo.Lines (Id int PRIMARY KEY, Year int, Number int, FOREIGN KEY (Year, Number) REFERENCES shop.Orders);\nGO\n\
+        CREATE VIEW dbo.Names AS SELECT Id AS Customer, Name FROM shop.Customers;\nGO\n\
+        CREATE PROC dbo.Get @y int AS SELECT Number, Year FROM shop.Orders WHERE Year = @y;";
+    db.run(make).await;
+    let s = Server::new(options(""), None);
+    let jumps = async |script: &str, columns: &[&str]| {
+        let columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+        let found = s.jumps(&db.name, script, &columns).await.unwrap()?;
+        let one = |j: &meta::Jump| {
+            let on: Vec<String> = j.on.iter().map(|(c, i)| format!("{c}={i}")).collect();
+            format!("{} {} {}", if j.outward { "to" } else { "from" }, j.title(), on.join(","))
+        };
+        Some(found.iter().map(one).collect::<Vec<_>>())
+    };
+    // Both ways, and with a key of two columns.
+    let all = jumps("SELECT * FROM shop.Orders", &["Year", "Number", "CustomerId"]).await.unwrap();
+    assert_eq!(all, ["to shop.Customers Id=2", "from dbo.Lines Year=0,Number=1"]);
+    // Half of a key leads nowhere.
+    assert_eq!(jumps("SELECT Year, CustomerId AS c FROM shop.Orders", &["Year", "c"]).await.unwrap(), ["to shop.Customers Id=1"]);
+    // Through a join, a view, a procedure and with variables, among other statements.
+    let script = "DECLARE @y int = 1; SELECT 1 AS other; SELECT n.Name, o.CustomerId, n.Customer FROM shop.Orders o JOIN dbo.Names n ON n.Customer = o.CustomerId WHERE Year = @y";
+    let all = jumps(script, &["Name", "CustomerId", "Customer"]).await.unwrap();
+    assert_eq!(all, ["to shop.Customers Id=1", "from shop.Orders CustomerId=2"]);
+    assert_eq!(jumps("EXEC dbo.Get 5", &["Number", "Year"]).await.unwrap(), ["from dbo.Lines Year=1,Number=0"]);
+    // Nothing to say about these.
+    assert_eq!(jumps("CREATE TABLE #t (i int); SELECT i FROM #t", &["i"]).await, None);
+    assert_eq!(jumps("SELECT 1 AS a", &["a"]).await, None);
+    assert_eq!(jumps("SELECT Id FROM shop.Customers", &["other"]).await, None);
+    db.drop().await;
+}

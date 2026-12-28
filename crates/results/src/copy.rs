@@ -388,7 +388,7 @@ fn iso(ty: Type, s: &str) -> String {
 
 /// A value as T-SQL. Text gets an `N` only when it needs one, because comparing
 /// a `varchar` column with `N'...'` can stop SQL Server from using its index.
-pub(crate) fn literal(c: &Column, value: &str) -> String {
+pub fn literal(c: &Column, value: &str) -> String {
     if c.ty.is_number() || matches!(c.ty, Type::Bit | Type::Binary) {
         return value.into();
     }

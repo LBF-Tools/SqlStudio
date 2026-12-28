@@ -24,6 +24,7 @@ SSMS does far more, and part of its size is what that needs. SqlStudio does not 
 - **Write** with completion that knows tables, columns, aliases, CTEs, temp tables and parameters, suggests whole `JOIN`s from foreign keys, and keeps working when other SQL in the file is broken. There is a formatter, snippets, folding, parameter help and go to definition. Mistakes are underlined while you type.
 - **Run** everything, the selection or the statement at the caret, with `GO` and `GO n`. Stop works at once. Open transactions are always visible, and unsaved text survives a crash.
 - **Read results** without a row limit. Sort, filter, search and total them, copy them as text, CSV, JSON, Markdown, `INSERT` or an `IN` list, and export to CSV, JSON or Excel.
+- **Go from a row to what belongs to it**: the customer of an order, or its lines, through the foreign keys. And compare two results to see which rows are new, gone or changed.
 - **Look at execution plans**, estimated or actual, with the time of each operator by itself, the slowest ones first, warnings and missing indexes. `.sqlplan` files can be opened and saved.
 - **Find and script objects**: a tree, instant search over every name, and scripts for one object or many, in the right order and with data if you want.
 - **See how tables belong together** in a diagram that arranges itself: all of a database, or one table and its neighbours. It can be saved as SVG.

@@ -59,6 +59,18 @@ Drag over cells to select them; totals appear at the bottom. Ctrl+C copies, and 
 
 Exports to CSV, JSON and Excel are in the Results menu.
 
+### Rows that belong to a row
+
+Choose a row and press Ctrl+Shift+G, or right-click it and choose **Rows that belong to this one...**. If the row has a foreign key, the row it refers to opens in a new tab. Tables that refer to this row are offered as well, and with more than one way to go you choose.
+
+This also works for columns with other names and for results of joins, views and procedures, because the server says where a column comes from. It does not know that for temporary tables and calculated values.
+
+### Compare two results
+
+Right-click a result and choose **Compare with another result...**. With two results in all tabs, those are compared; otherwise you choose the other one. A new tab lists the rows that differ, with `old → new` where a value changed.
+
+Rows belong together by the first column that never repeats. That is a guess: click the names at the top to choose others. Without any, only whole rows are compared. Values are compared as they are shown, so `1` and `1.0` are different. Both results stay in memory or in the temp file until the tab is closed.
+
 ## Find objects
 
 Ctrl+Shift+O searches tables, columns, procedures and everything else in the databases that are open. Right-click an object for scripts, its first rows, or to edit rows.

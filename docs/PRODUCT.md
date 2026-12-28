@@ -72,7 +72,7 @@ No usage survey of SSMS features was found. This tiering is a judgement based on
 7. SQL Agent: view jobs, start a job, read its history. **Built** on 2026-12-28
 8. Live trace through Extended Events. **Built** on 2026-12-28
 9. Read-only relationship diagram. **Built** on 2026-12-28
-10. Compare two result sets; follow foreign keys from the grid
+10. Compare two result sets; follow foreign keys from the grid. **Built** on 2026-12-28
 11. Schema compare and DACPAC/BACPAC, through an optional download of Microsoft's `SqlPackage`
 12. Users, roles and permissions editing
 

@@ -5,6 +5,7 @@ mod measure;
 
 use crate::ask::{ask, notice};
 use crate::commands::*;
+use crate::compare_view::Side;
 use crate::connect::{ConnectForm, FormEvent, Login, shade};
 use crate::explorer::{Explorer, ExplorerEvent, What};
 use crate::picker::{self, Item};
@@ -273,6 +274,12 @@ impl Workspace {
             TabEvent::OpenScript(text) => {
                 self.add_tab(text.clone(), window, cx);
             }
+            TabEvent::OpenRows { database, sql } => {
+                if let Some(login) = tab.read(cx).login.clone() {
+                    self.open_script(&login, database, sql, true, window, cx);
+                }
+            }
+            TabEvent::CompareResults => self.compare_results(tab, window, cx),
             TabEvent::OpenValue { title, text } => viewer::open(title.clone(), text.clone(), window, cx),
         }
         cx.notify();
@@ -383,13 +390,59 @@ impl Workspace {
                 return;
             }
         };
-        let tab = self.make_tab(text.clone(), window, cx);
-        let mut login = Login::clone(login);
-        login.profile.database.clone_from(database);
+        self.open_script(login, database, text, *run, window, cx);
+    }
+
+    /// A tab with a script of ours in a database, which may run at once.
+    fn open_script(&mut self, login: &Login, database: &str, text: &str, run: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.make_tab(text.to_string(), window, cx);
+        let mut login = login.clone();
+        login.profile.database = database.into();
         tab.update(cx, |t, cx| {
             // Only what has more than a SELECT in it is worth a question.
             t.edited = !run && !text.is_empty();
-            if *run { t.connect_and_run(login, cx) } else { t.connect(login, cx) }
+            if run { t.connect_and_run(login, cx) } else { t.connect(login, cx) }
+        });
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    /// Compares the current result of a tab with another one, from any tab.
+    fn compare_results(&mut self, tab: &Entity<QueryTab>, window: &mut Window, cx: &mut Context<Self>) {
+        let (mine, now) = tab.read(cx).all_results(cx);
+        let Some(first) = mine.get(now).cloned() else {
+            return notice("There is no finished result to compare. Run a query first.".into(), false, window, cx);
+        };
+        let name = |t: &QueryTab, n: usize, of: usize| if of > 1 { format!("{}, result {}", t.title, n + 1) } else { t.title.to_string() };
+        let first = (name(tab.read(cx), now, mine.len()), first);
+        let mut others: Vec<Item<Side>> = vec![];
+        for t in &self.tabs {
+            let all = t.read(cx).all_results(cx).0;
+            for (n, set) in all.iter().enumerate().filter(|(_, s)| !Arc::ptr_eq(s, &first.1)) {
+                let label = name(t.read(cx), n, all.len());
+                let columns: Vec<&str> = set.columns().iter().map(|c| c.name.as_str()).take(6).collect();
+                let detail = format!("{} rows: {}", crate::grid::grouped(set.rows()), columns.join(", "));
+                others.push(Item { label: label.clone().into(), detail: detail.into(), value: (label, set.clone()) });
+            }
+        }
+        match others.len() {
+            0 => notice("There is no other result. Run the second query as well, in this tab or another one.".into(), false, window, cx),
+            1 => self.show_comparison([first, others.remove(0).value], window, cx),
+            _ => {
+                let me = cx.entity().downgrade();
+                let choose = move |other: Side, window: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |w, cx| w.show_comparison([first.clone(), other], window, cx));
+                };
+                picker::open("Compare with", others, None, choose, window, cx);
+            }
+        }
+    }
+
+    fn show_comparison(&mut self, sides: [Side; 2], window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.make_tab(String::new(), window, cx);
+        tab.update(cx, |t, cx| {
+            t.title = format!("{} / {}", sides[0].0, sides[1].0).into();
+            t.show_comparison(sides, window, cx);
         });
         self.tabs.push(tab);
         self.activate(self.tabs.len() - 1, window, cx);
@@ -1099,6 +1152,7 @@ impl Workspace {
         let exporting = exporting.or_else(|| t.jobs().map(|j| j.read(cx).status()));
         let exporting = exporting.or_else(|| t.trace().map(|v| v.read(cx).status(cx)));
         let exporting = exporting.or_else(|| t.diagram().map(|d| d.read(cx).status()));
+        let exporting = exporting.or_else(|| t.comparison().map(|c| c.read(cx).status()));
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -1143,7 +1197,9 @@ enum OfServer {
 
 /// Why a tab without SQL cannot have another connection or database.
 fn belongs(t: &QueryTab) -> &'static str {
-    if t.store().is_some() || t.diagram().is_some() {
+    if t.comparison().is_some() {
+        "This tab only compares two results."
+    } else if t.store().is_some() || t.diagram().is_some() {
         "This tab belongs to one database. Open another one from the tree."
     } else if t.activity().is_none() && t.jobs().is_none() && t.trace().is_none() {
         "This tab belongs to one table. Open another one from the tree."
@@ -3439,6 +3495,86 @@ mod tests {
         wait(&w, cx, |_, cx| view.read(cx).titles().contains(&"dbo.Cities".into()));
         w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
         drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn a_row_leads_to_others(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        let script = "CREATE TABLE dbo.People (Id int PRIMARY KEY, Name nvarchar(20)); INSERT dbo.People VALUES (7, N'Ann'); \
+             CREATE TABLE dbo.Pets (Id int PRIMARY KEY, OwnerId int REFERENCES dbo.People); INSERT dbo.Pets VALUES (1, 7), (2, NULL), (3, 7);";
+        run(&w, script, cx);
+        let choose = |row: u64, cx: &mut VisualTestContext| {
+            tab(&w, cx).update(cx, |t, cx| t.first_grid().unwrap().update(cx, |g, cx| g.choose_row(row, cx)));
+        };
+        let answers = |w: &Workspace, cx: &App| w.tabs.len() == 2 && idle(w, cx);
+        // From a pet to its owner, whatever the columns are called.
+        run(&w, "SELECT p.Id AS Pet, p.OwnerId AS Who FROM dbo.Pets p ORDER BY 1", cx);
+        choose(0, cx);
+        cx.dispatch_action(FollowKey);
+        wait(&w, cx, answers);
+        assert_eq!(text(&w, cx).trim(), "SELECT TOP (1000) * FROM [dbo].[People] WHERE [Id] = 7;");
+        assert_eq!((answer(&w, cx).as_str(), tab(&w, cx).read_with(cx, |t, _| t.database.clone())), ("7", name.clone()));
+        // And back, from the owner to both pets.
+        choose(0, cx);
+        cx.dispatch_action(FollowKey);
+        wait(&w, cx, |w, cx| w.tabs.len() == 3 && idle(w, cx));
+        assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.row_count(cx)), Some(2));
+        // NULL refers to nothing, and there is nobody to ask about a temporary table.
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        choose(1, cx);
+        cx.dispatch_action(FollowKey);
+        run(&w, "SELECT 1 AS x INTO #t; SELECT x FROM #t", cx);
+        choose(0, cx);
+        cx.dispatch_action(FollowKey);
+        std::thread::sleep(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 3, "nothing was opened");
+        // The other tabs would keep the database in use.
+        for _ in 0..2 {
+            w.update_in(cx, |w, window, cx| w.close(1, window, cx));
+            wait(&w, cx, |w, _| w.tabs.len() < 3);
+            cx.run_until_parked();
+        }
+        wait(&w, cx, |w, _| w.tabs.len() == 1);
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn results_are_compared(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 1 AS Id", true, cx);
+        wait(&w, cx, idle);
+        cx.dispatch_action(CompareResults);
+        cx.run_until_parked();
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 1, "there is nothing to compare it with");
+        let two = "SELECT * FROM (VALUES (1, 'a', 5), (2, 'b', 6), (3, 'c', 7)) t (Id, Name, Size)\n\
+                   SELECT * FROM (VALUES (3, 'c', 7), (2, 'B', 6), (4, 'd', 8)) t (Id, Name, Size)";
+        run(&w, two, cx);
+        cx.dispatch_action(CompareResults);
+        let view = tab(&w, cx).read_with(cx, |t, _| t.comparison().cloned().expect("no comparison"));
+        wait(&w, cx, |_, cx| view.read(cx).is_ready());
+        let (summary, lines) = view.read_with(cx, |v, _| (v.summary(), v.lines()));
+        assert!(summary.starts_with("1 changed, 1 only in ") && summary.ends_with("1 the same."), "{summary}");
+        // In the order of the first one, and what it lacks at the end.
+        assert!(lines[0].starts_with("Only in ") && lines[0].contains("result 1") && lines[0].ends_with("||1|a|5"), "{lines:?}");
+        assert_eq!(lines[1], "Changed|Name|2|b → B|6");
+        assert!(lines[2].contains("result 2") && lines[2].ends_with("||4|d|8"), "{lines:?}");
+        // By another column, other rows belong together.
+        view.update_in(cx, |v, window, cx| {
+            v.press_key(0, window, cx);
+            v.press_key(2, window, cx);
+        });
+        wait(&w, cx, |_, cx| view.read(cx).is_ready());
+        assert_eq!(view.read_with(cx, |v, _| v.lines().len()), 3);
+        // With a third one somewhere, there is a choice.
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        cx.simulate_keystrokes("ctrl-n");
+        wait(&w, cx, |w, cx| w.tabs.len() == 3 && w.tabs[2].read(cx).status == Status::Ready);
+        run(&w, "SELECT 1 AS Id, 'a' AS Name", cx);
+        cx.dispatch_action(CompareResults);
+        assert!(dialog(cx));
+        press("down enter", cx);
+        wait(&w, cx, |w, cx| w.tabs.len() == 4 && w.tabs[3].read(cx).comparison().is_some_and(|c| c.read(cx).is_ready()));
+        assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.comparison().unwrap().read(cx).lines().len()), 4, "one row against three others");
     }
 
     #[gpui::test]

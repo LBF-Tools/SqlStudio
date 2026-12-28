@@ -200,6 +200,11 @@ impl Grid {
         self.anchor.map(|_| self.head.0).filter(|r| *r < self.view.rows()).map(|r| self.view.row(r))
     }
 
+    /// The column of the chosen cell.
+    pub fn chosen_column(&self) -> usize {
+        self.head.1
+    }
+
     /// More than one cell is selected, or is about to be.
     pub fn is_selecting(&self) -> bool {
         self.drag.is_some() || self.selection().is_some_and(|a| a.rows.start() != a.rows.end() || a.columns.start() != a.columns.end())
@@ -966,6 +971,9 @@ impl Grid {
             return menu;
         }
         menu.separator()
+            .menu("Rows that belong to this one...", Box::new(FollowKey))
+            .menu("Compare with another result...", Box::new(CompareResults))
+            .separator()
             .menu("Export to CSV...", Box::new(ExportCsv))
             .menu("Export to Excel...", Box::new(ExportExcel))
             .menu("Export to JSON...", Box::new(ExportJson))

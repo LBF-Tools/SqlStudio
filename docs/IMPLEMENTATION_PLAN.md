@@ -503,6 +503,19 @@ Not checked yet:
 - [ ] Real databases with hundreds of related tables. The large one in the tests is made up
 - [ ] The file dialog of the picture
 
+### After 1.0: from row to row, and comparing results
+
+- [x] From a row to the row it refers to, and to those that refer to it, also with keys of several columns
+- [x] Through joins, views, procedures and other names, because the server says where a column comes from
+- [x] Two results from any tabs: new, gone and changed rows, with the old and the new value
+- [x] The key is guessed and can be changed
+- [x] 200,000 rows are compared in a moment, also when they are on disk
+
+Not checked yet:
+
+- [ ] Results of millions of rows, and what comparing them takes in memory
+- [ ] Following keys into another database
+
 ---
 
 ## 5. Risks
@@ -533,6 +546,8 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | Where a result column comes from is asked of `sys.dm_exec_describe_first_result_set`, once for each statement of the script. Names alone would be wrong as soon as somebody writes `AS` |
+| 2026-12-28 | Two results are compared by a number for each row, so they need not be in memory. Only rows that differ are read again |
 | 2026-12-28 | The diagram is made from the names that are read for completion anyway, so it asks the server nothing more |
 | 2026-12-28 | Moving and zooming a picture is in `picture.rs`, for plans and diagrams alike |
 | 2026-12-28 | The trace reads the memory of an Extended Events session (`ring_buffer`) every second, faster when much happens. What SSMS uses for its live view is not documented, and a file would have to lie on the server |

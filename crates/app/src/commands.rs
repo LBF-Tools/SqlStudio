@@ -67,6 +67,8 @@ actions!(
         CopyInsert,
         CopyInList,
         SelectAll,
+        FollowKey,
+        CompareResults,
         ExportCsv,
         ExportExcel,
         ExportJson,
@@ -218,6 +220,8 @@ pub const COMMANDS: &[Command] = commands! {
         "results-to-text" "Results to text" ResultsToText ["ctrl-t"];
         "toggle-results" "Show or hide results" ToggleResults ["ctrl-r"];
         "switch-pane" "Switch between editor and results" SwitchPane ["f6"];
+        "follow-key" "Rows that belong to this one..." FollowKey ["ctrl-shift-g"] separate;
+        "compare-results" "Compare with another result..." CompareResults [];
         "export-csv" "Export to CSV..." ExportCsv ["ctrl-shift-f"] separate;
         "export-excel" "Export to Excel..." ExportExcel [];
         "export-json" "Export to JSON..." ExportJson [];

@@ -3,6 +3,7 @@
 //! One writer appends rows while any number of readers format cells. Pages past
 //! the memory budget go to a temp file that Windows deletes when it closes.
 
+mod compare;
 mod copy;
 mod excel;
 mod join;
@@ -14,7 +15,8 @@ mod summary;
 mod value;
 mod view;
 
-pub use copy::{Area, Format, Job, to_string, write, write_inserts};
+pub use compare::{Comparison, compare, guess_key, pair_columns};
+pub use copy::{Area, Format, Job, literal, to_string, write, write_inserts};
 pub use excel::{Notes, write_excel};
 pub use join::{fits, join};
 pub use pretty::pretty;

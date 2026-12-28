@@ -4,6 +4,7 @@ use crate::activity::{ActivityEvent, ActivityView};
 use crate::ask::ask;
 use crate::assist::Assist;
 use crate::commands::*;
+use crate::compare_view::{CompareEvent, CompareView, Side};
 use crate::connect::Login;
 use crate::designer::{DesignEvent, Designer};
 use crate::diagram_view::{DiagramEvent, DiagramView};
@@ -12,6 +13,7 @@ use crate::explorer::Dragged;
 use crate::grid::{Grid, GridEvent, grouped};
 use crate::highlight;
 use crate::jobs_view::{JobsEvent, JobsView};
+use crate::picker::{self, Item};
 use crate::plan_view::{Moment, PlanEvent, PlanView};
 use crate::row_editor::{RowEditor, RowsEvent};
 use crate::servers::{self, Target};
@@ -108,6 +110,13 @@ pub enum TabEvent {
     },
     /// A script for a new tab beside this one.
     OpenScript(String),
+    /// A query of ours for a new tab, which runs at once.
+    OpenRows {
+        database: String,
+        sql: String,
+    },
+    /// The user wants to see how a result differs from another one.
+    CompareResults,
     /// Something to tell the user outside of the results.
     Notice {
         text: String,
@@ -288,6 +297,10 @@ pub struct QueryTab {
     trace: Option<(Entity<TraceView>, Subscription)>,
     /// Shows how tables belong together instead.
     diagram: Option<(Entity<DiagramView>, Subscription)>,
+    /// Shows how two results differ instead.
+    comparison: Option<(Entity<CompareView>, Subscription)>,
+    /// What the results came out of. `None` if that was on other servers.
+    source: Option<String>,
     /// Designs a table instead.
     design: Option<(Entity<Designer>, Subscription)>,
     /// Shows which queries took the most time instead.
@@ -381,6 +394,8 @@ impl QueryTab {
             jobs: None,
             trace: None,
             diagram: None,
+            comparison: None,
+            source: None,
             design: None,
             store: None,
             _changes: [changes, moves],
@@ -479,6 +494,87 @@ impl QueryTab {
         self.diagram = Some((view, events));
     }
 
+    /// Makes this a tab for the differences of two results.
+    pub fn show_comparison(&mut self, sides: [Side; 2], window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| CompareView::new(sides, window, cx));
+        let events = cx.subscribe(&view, |_, _, e: &CompareEvent, cx| {
+            cx.emit(match e {
+                CompareEvent::Changed => TabEvent::Changed,
+                CompareEvent::Value { title, text } => TabEvent::OpenValue { title: title.clone(), text: text.clone() },
+                CompareEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
+            });
+        });
+        self.comparison = Some((view, events));
+    }
+
+    pub fn comparison(&self) -> Option<&Entity<CompareView>> {
+        self.comparison.as_ref().map(|c| &c.0)
+    }
+
+    /// Every finished result, and which of them is the current one.
+    pub fn all_results(&self, cx: &App) -> (Vec<Arc<ResultSet>>, usize) {
+        let all = self.grids.iter().map(|g| g.read(cx).set().clone()).collect::<Vec<_>>();
+        if all.iter().all(|s| s.is_finished()) { (all, self.active_grid) } else { (vec![], 0) }
+    }
+
+    /// Looks for rows of other tables that belong to the chosen row.
+    fn follow_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let say = |text: &str, cx: &mut Context<Self>| cx.emit(TabEvent::Notice { text: text.into(), error: false });
+        let chosen = self.grids.get(self.active_grid).and_then(|g| {
+            let g = g.read(cx);
+            Some((g.set().clone(), g.chosen()?, g.chosen_column()))
+        });
+        let Some((set, row, column)) = chosen else { return say("Choose a row of a result first.", cx) };
+        let (Some(script), Some(login)) = (self.source.clone(), self.login.clone()) else {
+            return say("That works only for results of this tab's own server.", cx);
+        };
+        let server = self.server.clone().unwrap_or_else(|| Server::new(login.options(""), None));
+        let names: Vec<String> = set.columns().iter().map(|c| c.name.clone()).collect();
+        let database = self.database.clone();
+        let work = self.engine.spawn(async move { server.jumps(&database, &script, &names).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(done) = work.await else { return };
+            let _ = this.update_in(cx, |t, window, cx| {
+                let jumps = match done {
+                    Ok(Some(j)) => j,
+                    Ok(None) => return say("The server does not say which table these rows come from. That is so for temporary tables and for calculated values.", cx),
+                    Err(e) => return cx.emit(TabEvent::Notice { text: format!("The foreign keys could not be read: {e}"), error: true }),
+                };
+                let nothing = jumps.is_empty();
+                // The values of the row as SQL. NULL refers to nothing.
+                let value = |c: usize| set.full_text(row, c).ok().flatten().map(|v| results::literal(&set.columns()[c], &v));
+                let mut found: Vec<(meta::Jump, Vec<String>)> =
+                    jumps.into_iter().filter_map(|j| Some((j.on.iter().map(|c| value(c.1)).collect::<Option<Vec<_>>>()?, j)).map(|(v, j)| (j, v))).collect();
+                if found.is_empty() {
+                    return say(
+                        if nothing { "No foreign key leads from these columns to another table." } else { "The row has no value there, so nothing belongs to it." },
+                        cx,
+                    );
+                }
+                // What the chosen cell is about comes first.
+                found.sort_by_key(|(j, _)| !j.on.iter().any(|c| c.1 == column));
+                if let [(j, values)] = found.as_slice() {
+                    return cx.emit(TabEvent::OpenRows { database: j.database.clone(), sql: j.sql(values) });
+                }
+                let items = found
+                    .into_iter()
+                    .map(|(j, values)| {
+                        let on: Vec<String> = j.on.iter().zip(&values).map(|(c, v)| format!("{} = {v}", c.0)).collect();
+                        let how = if j.outward { "refers to" } else { "is referred to by" };
+                        Item { label: format!("{how} {}", j.title()).into(), detail: on.join(", ").into(), value: (j.database.clone(), j.sql(&values)) }
+                    })
+                    .collect();
+                let me = cx.entity().downgrade();
+                let choose = move |(database, sql): (String, String), _: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |_, cx| cx.emit(TabEvent::OpenRows { database, sql }));
+                };
+                let _ = t;
+                picker::open("The row...", items, None, choose, window, cx);
+            });
+        })
+        .detach();
+    }
+
     pub fn diagram(&self) -> Option<&Entity<DiagramView>> {
         self.diagram.as_ref().map(|d| &d.0)
     }
@@ -558,6 +654,7 @@ impl QueryTab {
             && self.jobs.is_none()
             && self.trace.is_none()
             && self.diagram.is_none()
+            && self.comparison.is_none()
             && self.design.is_none()
             && self.store.is_none()
     }
@@ -577,6 +674,10 @@ impl QueryTab {
         }
         if let Some(d) = self.diagram().cloned() {
             d.update(cx, |d, cx| d.focus(window, cx));
+            return;
+        }
+        if let Some(c) = self.comparison().cloned() {
+            c.update(cx, |c, cx| c.focus(window, cx));
             return;
         }
         if let Some(d) = self.design().cloned() {
@@ -1021,7 +1122,7 @@ impl QueryTab {
         if let Some(d) = self.diagram().cloned() {
             return d.update(cx, |d, cx| d.read(cx));
         }
-        if self.design.is_some() {
+        if self.design.is_some() || self.comparison.is_some() {
             return;
         }
         self.request(self.selected(cx), window, cx);
@@ -1224,7 +1325,10 @@ impl QueryTab {
             sql: job.script.text.trim().into(),
         });
         // The tree shows the server of the tab, so only that one matters.
-        let changes_objects = runs && here && tsql::changes_objects(&job.sql());
+        let sql = job.sql();
+        // Of other servers nobody could ask later where the rows came from.
+        let source = (here && job.others.is_empty()).then(|| sql.clone());
+        let changes_objects = runs && here && tsql::changes_objects(&sql);
         self.needs_sqlcmd = job.script.steps.is_none() && job.script.first_line.is_some() && tsql::sqlcmd::has_commands(&job.script.text);
         if !here {
             let targets = job.servers.into_iter().map(|(name, login)| (name, login.options(""))).collect();
@@ -1236,6 +1340,7 @@ impl QueryTab {
             return;
         }
         self.forget_run();
+        self.source = source;
         self.changes_objects = changes_objects;
         self.ran = ran;
         self.estimated = estimated;
@@ -1469,6 +1574,11 @@ impl QueryTab {
     #[cfg(test)]
     pub fn is_sorted(&self, cx: &App) -> bool {
         self.grids.first().is_some_and(|g| g.read(cx).view().is_arranged())
+    }
+
+    #[cfg(test)]
+    pub fn first_grid(&self) -> Option<&Entity<Grid>> {
+        self.grids.first()
     }
 
     /// The first cell of every result.
@@ -2117,6 +2227,9 @@ impl Render for QueryTab {
                 .child(s)
                 .into_any_element();
         }
+        if let Some(c) = self.comparison().cloned() {
+            return div().size_full().key_context("Query").child(c).into_any_element();
+        }
         if let Some(d) = self.diagram().cloned() {
             let read = d.clone();
             return div()
@@ -2267,6 +2380,8 @@ impl Render for QueryTab {
             .on_action(cx.listener(|_, _: &RefreshNames, _, cx| cx.emit(TabEvent::ReadNames)))
             .on_action(cx.listener(|t, _: &ResultsToGrid, window, cx| t.show_as(false, window, cx)))
             .on_action(cx.listener(|t, _: &ResultsToText, window, cx| t.show_as(true, window, cx)))
+            .on_action(cx.listener(|t, _: &FollowKey, window, cx| t.follow_row(window, cx)))
+            .on_action(cx.listener(|_, _: &CompareResults, _, cx| cx.emit(TabEvent::CompareResults)))
             .on_action(cx.listener(|t, _: &ExportCsv, _, cx| t.save_results("csv", cx)))
             .on_action(cx.listener(|t, _: &ExportExcel, _, cx| t.save_results("xlsx", cx)))
             .on_action(cx.listener(|t, _: &ExportJson, _, cx| t.save_results("json", cx)))
