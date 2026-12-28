@@ -133,6 +133,16 @@ On a busy server, say first what you look for: a part of the name of a database,
 
 It needs the permissions `ALTER ANY EVENT SESSION` and `VIEW SERVER STATE`. While it runs, the server keeps an Extended Events session whose name begins with `MsSqlDevClient trace`. It is removed when you stop, close the tab or close the app. If the app is broken off, the next trace on that server removes it.
 
+## Users, roles and permissions
+
+Right-click a database and choose **Users, roles and permissions**, or a server and choose **Logins and server roles**. Choose somebody in the list to see their roles and what they were given by name. A role that somebody is in is marked; click a role to add them or take them out.
+
+**Grant or deny...** asks first on what, then for the permission. A denial wins over everything that a role allows. **Take back...** removes the chosen line. A user whose login is gone, for example after a restore on another server, can be connected to a login again.
+
+Each change shows the statement that will run and waits for your yes. Passwords are sent once, are never shown, and are kept nowhere.
+
+What somebody may do because of a role is not added up here. Not everything can be changed: permissions on certificates, keys and the like are only shown.
+
 ## Look at jobs
 
 **View > Jobs of SQL Server Agent**, or a right-click on a server in the tree, lists its jobs: what each does now, how it went the last time and when it runs next. While one runs, the list is read again every three seconds.

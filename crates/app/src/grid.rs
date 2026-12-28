@@ -186,6 +186,16 @@ impl Grid {
         &self.view
     }
 
+    /// Chooses a row of the set and brings it into sight.
+    pub fn go_to(&mut self, row: u64, cx: &mut Context<Self>) {
+        if let Some(at) = (0..self.view.rows()).find(|i| self.view.row(*i) == row) {
+            (self.anchor, self.head) = (Some((at, 0)), (at, 0));
+            self.reveal((at, 0));
+            cx.emit(GridEvent::Moved);
+            cx.notify();
+        }
+    }
+
     /// Goes to a row of the set, as a click would.
     #[cfg(test)]
     pub fn choose_row(&mut self, row: u64, cx: &mut Context<Self>) {

@@ -119,6 +119,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `script-delete` | Script as DELETE |  |
 | `script-execute` | Script as EXEC |  |
 | `generate-scripts` | Script many objects |  |
+| `users` | Users, roles and permissions |  |
 | `diagram` | Diagram of tables and foreign keys |  |
 | `compare-databases` | Compare with another database |  |
 | `top-queries` | Queries that took the most time |  |
@@ -131,6 +132,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `object-explorer` | Object Explorer | `f8` |
 | `activity` | Activity of the server | `ctrl-alt-a` |
 | `jobs` | Jobs of SQL Server Agent |  |
+| `logins` | Logins and server roles |  |
 | `trace` | Watch the queries of the server |  |
 | `palette` | All commands | `ctrl-shift-p` |
 | `next-tab` | Next tab | `ctrl-tab` |

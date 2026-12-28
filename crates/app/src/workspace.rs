@@ -385,6 +385,19 @@ impl Workspace {
                 self.activate(self.tabs.len() - 1, window, cx);
                 return;
             }
+            ExplorerEvent::Users { login, server, database } => {
+                let tab = self.make_tab(String::new(), window, cx);
+                let mut login = Login::clone(login);
+                login.profile.database.clone_from(database);
+                tab.update(cx, |t, cx| {
+                    t.title = format!("Users of {database}").into();
+                    t.set_login(login);
+                    t.show_access(server.clone(), Some(database.clone()), window, cx);
+                });
+                self.tabs.push(tab);
+                self.activate(self.tabs.len() - 1, window, cx);
+                return;
+            }
             ExplorerEvent::Compare { login, first, second } => {
                 let tab = self.make_tab(String::new(), window, cx);
                 let mut login = Login::clone(login);
@@ -509,6 +522,8 @@ impl Workspace {
                 OfServer::Sessions => t.activity().is_some(),
                 OfServer::Jobs => t.jobs().is_some(),
                 OfServer::Queries => t.trace().is_some(),
+                // Those of a database are about something else.
+                OfServer::Logins => t.access().is_some_and(|a| a.read(cx).is_server()),
             };
             let there = t.login.as_ref().filter(|_| kind).map(|l| &l.profile);
             there.is_some_and(|p| p.server.eq_ignore_ascii_case(&login.profile.server) && p.user == login.profile.user)
@@ -527,6 +542,7 @@ impl Workspace {
                 OfServer::Sessions => "Activity",
                 OfServer::Jobs => "Jobs",
                 OfServer::Queries => "Queries",
+                OfServer::Logins => "Logins",
             };
             t.title = format!("{what} of {}", login.profile.server).into();
             let server = Server::new(login.options(""), None);
@@ -535,6 +551,7 @@ impl Workspace {
                 OfServer::Sessions => t.show_activity(server, window, cx),
                 OfServer::Jobs => t.show_jobs(server, window, cx),
                 OfServer::Queries => t.show_trace(server, window, cx),
+                OfServer::Logins => t.show_access(server, None, window, cx),
             }
         });
         self.tabs.push(tab);
@@ -1168,6 +1185,7 @@ impl Workspace {
         let exporting = exporting.or_else(|| t.diagram().map(|d| d.read(cx).status()));
         let exporting = exporting.or_else(|| t.comparison().map(|c| c.read(cx).status()));
         let exporting = exporting.or_else(|| t.schemas().map(|s| s.read(cx).status()));
+        let exporting = exporting.or_else(|| t.access().map(|a| a.read(cx).status()));
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -1208,6 +1226,7 @@ enum OfServer {
     Jobs,
     /// As they come in.
     Queries,
+    Logins,
 }
 
 /// Why a tab without SQL cannot have another connection or database.
@@ -1216,6 +1235,8 @@ fn belongs(t: &QueryTab) -> &'static str {
         "This tab compares two databases. Choose others in the tree."
     } else if t.comparison().is_some() {
         "This tab only compares two results."
+    } else if t.access().is_some() {
+        "This tab is about who may do what. Open another one from the tree."
     } else if t.store().is_some() || t.diagram().is_some() {
         "This tab belongs to one database. Open another one from the tree."
     } else if t.activity().is_none() && t.jobs().is_none() && t.trace().is_none() {
@@ -1350,6 +1371,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ShowActivity, window, cx| w.show_server(OfServer::Sessions, window, cx)))
             .on_action(cx.listener(|w, _: &ShowJobs, window, cx| w.show_server(OfServer::Jobs, window, cx)))
             .on_action(cx.listener(|w, _: &ShowTrace, window, cx| w.show_server(OfServer::Queries, window, cx)))
+            .on_action(cx.listener(|w, _: &ShowLogins, window, cx| w.show_server(OfServer::Logins, window, cx)))
+            .on_action(cx.listener(|w, _: &ShowUsers, window, cx| w.explorer.update(cx, |e, cx| e.users(window, cx))))
             .on_action(cx.listener(|w, _: &FindObject, window, cx| {
                 if !Shared::settings(cx).object_explorer {
                     w.show_explorer(true, window, cx);
@@ -3639,6 +3662,51 @@ mod tests {
         w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
         drop_shop(&other, &w, cx);
         run(&w, &format!("USE {name}"), cx);
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn users_and_roles_are_changed_after_a_question(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        run(&w, "CREATE USER visitor WITHOUT LOGIN; GRANT SELECT ON dbo.Orders TO visitor;", cx);
+        click(&w, &name, false, cx);
+        cx.dispatch_action(ShowUsers);
+        let view = tab(&w, cx).read_with(cx, |t, _| t.access().cloned().expect("no users"));
+        let ready = |_: &Workspace, cx: &App| view.read(cx).is_ready();
+        wait(&w, cx, ready);
+        let roles = |of: &str, cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.find(of).map(|p| p.1.roles));
+        let row = view.read_with(cx, |v, _| v.find("visitor").unwrap().0) as u64;
+        view.read_with(cx, |v, _| v.grid().cloned().unwrap()).update(cx, |g, cx| g.choose_row(row, cx));
+        assert_eq!(view.read_with(cx, |v, _| v.chosen_name().map(str::to_string)).as_deref(), Some("visitor"));
+        // Without a yes nothing happens.
+        for (key, want) in [("escape", vec![]), ("tab enter", vec!["db_datareader".to_string()])] {
+            view.update_in(cx, |v, window, cx| v.press_role("db_datareader", window, cx));
+            assert!(dialog(cx));
+            press(key, cx);
+            wait(&w, cx, ready);
+            assert_eq!(roles("visitor", cx), Some(want), "{key}");
+        }
+        // A new role needs a name, and is chosen once it is there.
+        view.update_in(cx, |v, window, cx| v.press_new_role(window, cx));
+        assert!(dialog(cx));
+        press("enter", cx);
+        assert!(dialog(cx), "without a name it asks again");
+        type_text("clerks", cx);
+        press("enter", cx);
+        assert!(dialog(cx), "now it shows the statement");
+        press("tab enter", cx);
+        wait(&w, cx, |w, cx| ready(w, cx) && view.read(cx).chosen_name() == Some("clerks"));
+        view.update_in(cx, |v, window, cx| v.press_remove(window, cx));
+        assert!(dialog(cx));
+        press("tab enter", cx);
+        wait(&w, cx, |w, cx| ready(w, cx) && view.read(cx).find("clerks").is_none());
+        // The logins of the server are another tab.
+        cx.dispatch_action(ShowLogins);
+        let logins = tab(&w, cx).read_with(cx, |t, _| t.access().cloned().unwrap());
+        assert!(logins.read_with(cx, |v, _| v.is_server()));
+        wait(&w, cx, |_, cx| logins.read(cx).is_ready());
+        assert!(logins.read_with(cx, |v, _| v.find("sa").is_some() && v.find("sysadmin").unwrap().1.fixed));
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
         drop_shop(&name, &w, cx);
     }
 

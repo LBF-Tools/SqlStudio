@@ -1,5 +1,6 @@
 //! One query tab: editor, connection, results and messages.
 
+use crate::access_view::{AccessEvent, AccessView};
 use crate::activity::{ActivityEvent, ActivityView};
 use crate::ask::ask;
 use crate::assist::Assist;
@@ -302,6 +303,8 @@ pub struct QueryTab {
     comparison: Option<(Entity<CompareView>, Subscription)>,
     /// Shows how two databases differ instead.
     schemas: Option<(Entity<SchemasView>, Subscription)>,
+    /// Shows who may do what instead.
+    access: Option<(Entity<AccessView>, Subscription)>,
     /// What the results came out of. `None` if that was on other servers.
     source: Option<String>,
     /// Designs a table instead.
@@ -399,6 +402,7 @@ impl QueryTab {
             diagram: None,
             comparison: None,
             schemas: None,
+            access: None,
             source: None,
             design: None,
             store: None,
@@ -524,6 +528,27 @@ impl QueryTab {
             });
         });
         self.schemas = Some((view, events));
+    }
+
+    /// Makes this a tab for the users of a database, or for the logins of a server.
+    pub fn show_access(&mut self, server: Arc<Server>, database: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let (engine, production) = (self.engine.clone(), self.is_production());
+        if let Some(d) = &database {
+            self.database.clone_from(d);
+        }
+        let view = cx.new(|cx| AccessView::new(engine, server, database, production, window, cx));
+        let events = cx.subscribe(&view, |_, _, e: &AccessEvent, cx| {
+            cx.emit(match e {
+                AccessEvent::Changed => TabEvent::Changed,
+                AccessEvent::Value { title, text } => TabEvent::OpenValue { title: title.clone(), text: text.clone() },
+                AccessEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
+            });
+        });
+        self.access = Some((view, events));
+    }
+
+    pub fn access(&self) -> Option<&Entity<AccessView>> {
+        self.access.as_ref().map(|a| &a.0)
     }
 
     pub fn schemas(&self) -> Option<&Entity<SchemasView>> {
@@ -679,6 +704,7 @@ impl QueryTab {
             && self.diagram.is_none()
             && self.comparison.is_none()
             && self.schemas.is_none()
+            && self.access.is_none()
             && self.design.is_none()
             && self.store.is_none()
     }
@@ -706,6 +732,10 @@ impl QueryTab {
         }
         if let Some(s) = self.schemas().cloned() {
             s.update(cx, |s, cx| s.focus(window, cx));
+            return;
+        }
+        if let Some(a) = self.access().cloned() {
+            a.update(cx, |a, cx| a.focus(window, cx));
             return;
         }
         if let Some(d) = self.design().cloned() {
@@ -1152,6 +1182,9 @@ impl QueryTab {
         }
         if let Some(s) = self.schemas().cloned() {
             return s.update(cx, |s, cx| s.read(window, cx));
+        }
+        if let Some(a) = self.access().cloned() {
+            return a.update(cx, |a, cx| a.read(window, cx));
         }
         if self.design.is_some() || self.comparison.is_some() {
             return;
@@ -2256,6 +2289,15 @@ impl Render for QueryTab {
                 .key_context("Query")
                 .on_action(move |_: &Execute, window, cx| read.update(cx, |s, cx| s.read(window, cx)))
                 .child(s)
+                .into_any_element();
+        }
+        if let Some(a) = self.access().cloned() {
+            let read = a.clone();
+            return div()
+                .size_full()
+                .key_context("Query")
+                .on_action(move |_: &Execute, window, cx| read.update(cx, |a, cx| a.read(window, cx)))
+                .child(a)
                 .into_any_element();
         }
         if let Some(s) = self.schemas().cloned() {

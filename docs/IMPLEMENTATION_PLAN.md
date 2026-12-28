@@ -533,6 +533,20 @@ Not checked yet:
 
 - [ ] Two servers of different versions, or with different collations
 
+### After 1.0: users, roles and permissions
+
+- [x] Logins and server roles, users and database roles, with their members
+- [x] Permissions on the whole, on schemas, objects, columns, types and logins: grant, deny and take back
+- [x] New logins, users and roles; passwords; switching a login off; removing
+- [x] A user that lost its login gets one again
+- [x] Each change is one statement, shown before it runs. Passwords are hidden in it
+
+Not checked yet:
+
+- [ ] Real people and groups of a domain
+- [ ] A login that may change only some of it. What the server refuses is shown as it says it
+- [ ] Contained databases with passwords of their own
+
 ---
 
 ## 5. Risks
@@ -563,6 +577,7 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | Changes to users and permissions run one at a time after a question, not collected as in the table designer. Each is one statement, and somebody who gets a role should not wait for the rest |
 | 2026-12-28 | Databases are compared by the scripts we write for them, which are checked against SMO already. `SqlPackage` is not needed for that |
 | 2026-12-28 | One script by itself also lists the XML schemas that it needs, which looks at every column of the database. For thousands of scripts that was two thirds of the time, so the comparison leaves it out |
 | 2026-12-28 | Where a result column comes from is asked of `sys.dm_exec_describe_first_result_set`, once for each statement of the script. Names alone would be wrong as soon as somebody writes `AS` |

@@ -107,6 +107,8 @@ actions!(
         ShowActivity,
         ShowJobs,
         ShowTrace,
+        ShowLogins,
+        ShowUsers,
         EndSession,
         ShowPalette,
         NextTab,
@@ -276,6 +278,7 @@ pub const COMMANDS: &[Command] = commands! {
         "script-execute" "Script as EXEC" ScriptExecute [];
         "generate-scripts" "Script many objects..." GenerateScripts [];
         "diagram" "Diagram of tables and foreign keys" ShowDiagram [];
+        "users" "Users, roles and permissions" ShowUsers [];
         "compare-databases" "Compare with another database..." CompareSchemas [];
         "top-queries" "Queries that took the most time" TopQueries [];
         "import-file" "Import a text file (CSV)..." ImportFile [];
@@ -290,6 +293,7 @@ pub const COMMANDS: &[Command] = commands! {
         "activity" "Activity of the server" ShowActivity ["ctrl-alt-a"];
         "jobs" "Jobs of SQL Server Agent" ShowJobs [];
         "trace" "Watch the queries of the server" ShowTrace [];
+        "logins" "Logins and server roles" ShowLogins [];
         "palette" "All commands..." ShowPalette ["ctrl-shift-p"] separate;
         "next-tab" "Next tab" NextTab ["ctrl-tab"] separate;
         "previous-tab" "Previous tab" PreviousTab ["ctrl-shift-tab"];

@@ -40,6 +40,8 @@ pub enum ExplorerEvent {
     TopQueries { login: Box<Login>, server: Arc<Server>, database: String },
     /// The tables of a database as a picture, or one and its neighbours.
     Diagram { login: Box<Login>, server: Arc<Server>, database: String, table: Option<Object> },
+    /// Who may do what in a database.
+    Users { login: Box<Login>, server: Arc<Server>, database: String },
     /// How the objects of two databases differ. The login is for the second one.
     Compare { login: Box<Login>, first: meta::schemas::Place, second: meta::schemas::Place },
     /// More is known about a server than before.
@@ -853,6 +855,7 @@ impl Explorer {
                 .menu("Activity", Box::new(ShowActivity))
                 .menu("Jobs of SQL Server Agent", Box::new(ShowJobs))
                 .menu("Watch its queries", Box::new(ShowTrace))
+                .menu("Logins and server roles", Box::new(ShowLogins))
                 .menu("Restore a database...", Box::new(RestoreBackup))
                 .separator()
                 .menu("Refresh", Box::new(RefreshExplorer))
@@ -894,7 +897,8 @@ impl Explorer {
             }
             if let Some(Node::Database(_)) = &self.selected {
                 menu = menu.menu("Queries that took the most time", Box::new(TopQueries));
-                menu = menu.menu("Compare with another database...", Box::new(CompareSchemas)).separator();
+                menu = menu.menu("Compare with another database...", Box::new(CompareSchemas));
+                menu = menu.menu("Users, roles and permissions", Box::new(ShowUsers)).separator();
                 menu = menu.menu("Back up...", Box::new(BackUp)).menu("Restore...", Box::new(RestoreBackup)).separator();
             }
         }
@@ -1044,6 +1048,13 @@ impl Explorer {
                 database: p.1.to_string(),
                 table,
             });
+        }
+    }
+
+    pub fn users(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, _)) = self.target() else { return nothing(window, cx) };
+        if let Some(k) = self.known(p.0) {
+            cx.emit(ExplorerEvent::Users { login: Box::new(k.login.clone()), server: k.server.clone(), database: p.1.to_string() });
         }
     }
 

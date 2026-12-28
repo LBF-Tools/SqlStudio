@@ -1588,3 +1588,105 @@ async fn two_databases_are_compared_and_brought_together() {
     a.drop().await;
     b.drop().await;
 }
+
+#[tokio::test]
+async fn users_and_permissions_are_read_and_changed() {
+    use meta::access::{AccessChange as Change, Give, Permission, Securable};
+    let mut db = Db::new().await;
+    db.run("CREATE SCHEMA shop\nGO\nCREATE TABLE shop.Orders (Id int, Price money);").await;
+    let s = Server::new(options(""), None);
+    let name = db.name.clone();
+    let d = Some(name.as_str());
+    let change = async |c: Change| s.change_access(d, &c).await;
+    let find = async |name: &str| s.principals(d).await.unwrap().into_iter().find(|p| p.name == name);
+    // A user without a login, a role of ours, and one of the server's.
+    change(Change::NewUser { name: "o'app".into(), login: None }).await.unwrap();
+    change(Change::NewRole { name: "clerks".into(), server: false }).await.unwrap();
+    for role in ["clerks", "db_datareader"] {
+        change(Change::Member { role: role.into(), name: "o'app".into(), add: true, server: false }).await.unwrap();
+    }
+    let user = find("o'app").await.unwrap();
+    assert_eq!(
+        (user.roles.clone(), user.kind.as_str(), user.is_role, user.fixed, user.orphan),
+        (vec!["clerks".into(), "db_datareader".into()], "user without login", false, false, false)
+    );
+    assert!(find("db_owner").await.unwrap().fixed && find("dbo").await.unwrap().fixed && find("sys").await.is_none());
+    change(Change::Member { role: "clerks".into(), name: "o'app".into(), add: false, server: false }).await.unwrap();
+    assert_eq!(find("o'app").await.unwrap().roles, ["db_datareader"]);
+
+    // On everything, a schema, a table and one of its columns.
+    let table = Securable::Object("shop".into(), "Orders".into(), None);
+    let column = Securable::Object("shop".into(), "Orders".into(), Some("Price".into()));
+    let give = |give, name: &str, on: &Securable| Change::Permission {
+        give,
+        name: name.into(),
+        on: on.clone(),
+        to: "o'app".into(),
+        with_grant: false,
+    };
+    change(give(Give::Grant, "CREATE TABLE", &Securable::All)).await.unwrap();
+    change(give(Give::Grant, "EXECUTE", &Securable::Schema("shop".into()))).await.unwrap();
+    change(give(Give::Grant, "SELECT", &table)).await.unwrap();
+    change(give(Give::Deny, "SELECT", &column)).await.unwrap();
+    db.run("GRANT INSERT ON shop.Orders TO [o'app] WITH GRANT OPTION").await;
+    let given = s.permissions(d, user.id).await.unwrap();
+    let has =
+        |state: &str, name: &str, on: &Securable| given.contains(&Permission { state: state.into(), name: name.into(), on: on.clone() });
+    assert!(
+        has("GRANT", "CONNECT", &Securable::All)
+            && has("GRANT", "CREATE TABLE", &Securable::All)
+            && has("GRANT", "EXECUTE", &Securable::Schema("shop".into())),
+        "{given:?}"
+    );
+    assert!(
+        has("GRANT", "SELECT", &table) && has("DENY", "SELECT", &column) && has("GRANT_WITH_GRANT_OPTION", "INSERT", &table),
+        "{given:?}"
+    );
+    // What was given can be taken back, also what could be passed on.
+    for p in given.iter().filter(|p| p.name != "CONNECT") {
+        let with_grant = p.state == "GRANT_WITH_GRANT_OPTION";
+        change(Change::Permission { give: Give::Revoke, name: p.name.clone(), on: p.on.clone(), to: "o'app".into(), with_grant })
+            .await
+            .unwrap();
+    }
+    assert_eq!(s.permissions(d, user.id).await.unwrap().len(), 1);
+    // The server says what there is to give.
+    let names = async |on: &Securable| s.permission_names(d, on).await.unwrap();
+    assert!(names(&table).await.contains(&"SELECT".into()) && !names(&table).await.contains(&"CREATE TABLE".into()));
+    assert!(names(&Securable::All).await.contains(&"CREATE TABLE".into()));
+    assert_eq!(s.schema_names(&name).await.unwrap(), ["dbo", "shop"]);
+
+    // A login, with a user that loses it and gets it back.
+    let login = format!("meta_test_{}", std::process::id());
+    let on_server = async |c: Change| s.change_access(None, &c).await;
+    let password = |p: &str| format!("{p}-{}-Aa1!", name);
+    on_server(Change::NewLogin { name: login.clone(), password: Some(password("one")) }).await.unwrap();
+    let checked = async {
+        change(Change::NewUser { name: login.clone(), login: Some(login.clone()) }).await?;
+        let user = find(&login).await.unwrap();
+        on_server(Change::Password { login: login.clone(), password: password("two") }).await?;
+        on_server(Change::Enable { login: login.clone(), on: false }).await?;
+        on_server(Change::Member { role: "dbcreator".into(), name: login.clone(), add: true, server: true }).await?;
+        let there = s.principals(None).await?.into_iter().find(|p| p.name == login).unwrap();
+        on_server(Change::Remove { principal: there.clone(), server: true }).await?;
+        let orphan = find(&login).await.unwrap();
+        on_server(Change::NewLogin { name: login.clone(), password: Some(password("one")) }).await?;
+        change(Change::Reconnect { user: login.clone(), login: login.clone() }).await?;
+        Ok::<_, tds::Error>((user, there, orphan, find(&login).await.unwrap()))
+    }
+    .await;
+    let mine = s.principals(None).await.unwrap().into_iter().find(|p| p.name == login);
+    if let Some(principal) = mine {
+        on_server(Change::Remove { principal, server: true }).await.unwrap();
+    }
+    let (user, there, orphan, again) = checked.unwrap();
+    assert_eq!((user.login.as_str(), user.orphan, user.kind.as_str()), (login.as_str(), false, "SQL user"));
+    assert_eq!((there.disabled, there.roles, there.kind.as_str()), (true, vec!["dbcreator".to_string()], "SQL login"));
+    assert!(orphan.orphan && orphan.login.is_empty() && !again.orphan && again.login == login);
+    // What the server refuses changes nothing, and it says why.
+    let e = change(Change::NewUser { name: "x".into(), login: Some("no such login".into()) }).await.unwrap_err();
+    assert!(e.to_string().contains("no such login"), "{e}");
+    change(Change::Remove { principal: find("o'app").await.unwrap(), server: false }).await.unwrap();
+    assert!(find("o'app").await.is_none());
+    db.drop().await;
+}

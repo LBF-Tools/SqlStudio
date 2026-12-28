@@ -3,6 +3,7 @@
 //! [`Server`] reads over background connections, so nothing here disturbs a
 //! query tab. Older servers get queries without the columns they lack.
 
+pub mod access;
 mod activity;
 mod backup;
 mod builtin;

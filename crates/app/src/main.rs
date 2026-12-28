@@ -1,6 +1,7 @@
 //! A light, fast SQL Server client.
 #![windows_subsystem = "windows"]
 
+mod access_view;
 mod activity;
 mod ask;
 mod assist;
@@ -23,6 +24,7 @@ mod jobs_view;
 mod picker;
 mod picture;
 mod plan_view;
+mod prompt;
 mod query;
 mod row_editor;
 mod schemas_view;
