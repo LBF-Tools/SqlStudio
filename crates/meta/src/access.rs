@@ -8,7 +8,7 @@ use crate::server::Server;
 use results::{Column, ResultSet, Storage, Type};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tds::Error;
+use tds::{Cancel, Error, Event};
 
 /// Somebody who can be given a permission.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -273,7 +273,13 @@ impl Server {
 
     pub async fn change_access(&self, database: Option<&str>, change: &AccessChange) -> Result<(), Error> {
         let mut lease = self.lease(database.unwrap_or("master")).await?;
-        lease.query(&change.sql()).await.map(|_| ())
+        let events = lease.connection()?.run_quietly(&change.sql(), &Cancel::default()).await?;
+        // Permissions of oneself, `sa` and `dbo` cannot be changed. The server only
+        // mentions that, as if everything went well.
+        const NOT_FOR_THEM: u32 = 4624;
+        let refused =
+            events.into_iter().find_map(|e| if let Event::Message(m) = e { (m.number == NOT_FOR_THEM).then_some(m) } else { None });
+        refused.map_or(Ok(()), |m| Err(Error::Server(vec![m])))
     }
 }
 

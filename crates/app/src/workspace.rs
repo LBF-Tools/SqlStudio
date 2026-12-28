@@ -3315,6 +3315,49 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_script_signs_in_with_a_password_that_nobody_keeps(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (w, cx) = open_in(&folder, "", false, cx);
+        let (name, password) = (format!("app_guest_{}", std::process::id()), "aA1! ;x'y");
+        run(&w, &format!("CREATE LOGIN {name} WITH PASSWORD = N'{}'", password.replace('\'', "''")), cx);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(&w, cx));
+        cx.dispatch_action(SqlcmdMode);
+        let ours = server().server;
+        run(&w, &format!(":connect {ours} -U {name} -P \"{password}\"\nPRINT SUSER_SNAME()"), cx);
+        let as_guest = messages(&w, cx);
+        run(&w, &format!(":connect {ours} -U {name} -P wrong\nPRINT 'must not run'"), cx);
+        let wrong = messages(&w, cx).join("\n");
+        run(&w, &format!(":connect {ours} -U {name}\nPRINT 'must not run'"), cx);
+        let none = messages(&w, cx).join("\n");
+        // The tab itself is still who it was. The server needs a moment to see that
+        // the other connection is gone.
+        cx.dispatch_action(SqlcmdMode);
+        for _ in 0..100 {
+            run(&w, &format!("DROP LOGIN {name}"), cx);
+            if tab(&w, cx).read_with(cx, |t, _| t.outcome()) == Some(Outcome::Completed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(&w, cx));
+        assert_eq!(as_guest[1], name, "{as_guest:?}");
+        assert!(wrong.contains("Login failed for user") && !wrong.contains("must not run"), "{wrong}");
+        assert!(none.contains("There is no password for") && none.contains("Nothing was run"), "{none}");
+        // It is written in the background.
+        let begun = Instant::now();
+        let history = loop {
+            cx.run_until_parked();
+            let all = std::fs::read_to_string(folder.0.join("history.jsonl")).unwrap_or_default();
+            if all.contains("DROP LOGIN") || begun.elapsed() > Duration::from_secs(20) {
+                break all;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(history.contains(":connect") && history.contains("CREATE LOGIN"), "{history}");
+        assert!(!history.contains("aA1!") && !history.contains("-P wrong"), "{history}");
+    }
+
+    #[gpui::test]
     fn a_script_runs_on_several_servers(cx: &mut TestAppContext) {
         use crate::servers::testing::form;
         let folder = Folder::new();

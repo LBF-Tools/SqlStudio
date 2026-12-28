@@ -1779,3 +1779,137 @@ async fn a_file_is_only_replaced_by_a_whole_one() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "the old one");
     std::fs::remove_file(&file).unwrap();
 }
+
+/// A SQL login with a password of its own. LocalDB lets them in, too.
+struct Guest {
+    name: String,
+    password: String,
+    c: Connection,
+}
+
+impl Guest {
+    /// `rights` are statements for `{}`, its name.
+    async fn new(what: &str, rights: &[&str]) -> Self {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let mut g = Self {
+            name: format!("meta_guest_{what}_{}", std::process::id()),
+            password: format!("aA1! ' ; {{ {now:x}"),
+            c: Connection::connect(&options("master"), &Cancel::default(), |_| {}).await.unwrap(),
+        };
+        let make = format!("CREATE LOGIN [{}] WITH PASSWORD = N'{}'", g.name, g.password.replace('\'', "''"));
+        g.c.run_quietly(&make, &Cancel::default()).await.unwrap();
+        for r in rights {
+            g.c.run_quietly(&r.replace("{}", &format!("[{}]", g.name)), &Cancel::default()).await.unwrap();
+        }
+        g
+    }
+    fn options(&self, database: &str) -> Options {
+        Options { auth: tds::Auth::Sql { user: self.name.clone(), password: self.password.clone() }, ..options(database) }
+    }
+    async fn drop(mut self) {
+        // The server needs a moment to see that its connections are gone.
+        for _ in 0..100 {
+            if self.c.run_quietly(&format!("DROP LOGIN [{}]", self.name), &Cancel::default()).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the login {} is still there", self.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_may_little_is_told_so() {
+    use meta::access::{AccessChange as Change, Give, Securable};
+    let g = Guest::new("little", &[]).await;
+    let s = Server::new(g.options("master"), None);
+    // It sees itself and nobody else, and says that this is so.
+    let a = s.activity().await.unwrap();
+    assert!(!a.sees_all && !a.may_end && a.sessions.iter().all(|x| x.user == g.name), "{:?}", a.sessions);
+    let e = match s.start_trace(&TraceFilter::default()).await {
+        Ok(_) => panic!("it may not"),
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains("ALTER ANY EVENT SESSION"), "{e}");
+    // It may look at itself, and change nothing.
+    assert!(s.principals(None).await.unwrap().iter().any(|p| p.name == g.name));
+    let grab = Change::Member { role: "sysadmin".into(), name: g.name.clone(), add: true, server: true };
+    assert!(s.change_access(None, &grab).await.is_err());
+    let give =
+        Change::Permission { give: Give::Grant, name: "CONTROL SERVER".into(), on: Securable::All, to: g.name.clone(), with_grant: false };
+    // The server only mentions this one, as if it went well.
+    let e = s.change_access(None, &give).await.unwrap_err().to_string();
+    assert!(e.contains("yourself"), "{e}");
+    // Databases that it may not enter are listed as closed, not left out.
+    assert!(s.databases().await.unwrap().iter().any(|d| d.name == "master" && d.closed.is_none()));
+    // The wrong password is refused with the server's own words.
+    let wrong = Options { auth: tds::Auth::Sql { user: g.name.clone(), password: "no".into() }, ..options("master") };
+    let e = Server::new(wrong, None).activity().await.unwrap_err().to_string();
+    assert!(e.contains("Login failed for user"), "{e}");
+    drop(s);
+    g.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_needs_no_more_than_it_says() {
+    let _turn = TRACES.lock().await;
+    let g = Guest::new("trace", &["GRANT ALTER ANY EVENT SESSION TO {}", "GRANT VIEW SERVER STATE TO {}"]).await;
+    let s = Server::new(g.options("master"), None);
+    let name = format!("guest traced {}", std::process::id());
+    let trace = s.start_trace(&TraceFilter { application: name.clone(), deadlocks: false, ..Default::default() }).await.unwrap();
+    let (stop, seen) = (Cancel::default(), std::sync::Mutex::new(vec![]));
+    let (done, ()) = tokio::join!(trace.run(stop.clone(), |e, _| seen.lock().unwrap().extend(e)), async {
+        let mut c = called(&name, "tempdb").await;
+        c.run_quietly("SELECT 7 AS seven", &Cancel::default()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        stop.cancel();
+    });
+    done.unwrap();
+    assert!(seen.into_inner().unwrap().iter().any(|e| e.sql == "SELECT 7 AS seven"));
+    // It sees the sessions of all others now, and may still not end them.
+    let a = s.activity().await.unwrap();
+    assert!(a.sees_all && !a.may_end);
+    drop(s);
+    g.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_goes_into_a_file_for_a_sql_login() {
+    use meta::dac::{Dac, DacProgress};
+    let Some(tool) = sqlpackage() else { return };
+    let mut db = Db::new().await;
+    db.run("CREATE TABLE dbo.T (Id int PRIMARY KEY); INSERT dbo.T VALUES (1)").await;
+    let g =
+        Guest::new("dac", &[&format!("USE {}; CREATE USER {{}} FOR LOGIN {{}}; ALTER ROLE db_owner ADD MEMBER {{}}; USE master", db.name)])
+            .await;
+    let file = std::env::temp_dir().join(format!("{}.dacpac", g.name));
+    let (d, o) = (Dac::Structure { database: db.name.clone(), file: file.clone() }, g.options(""));
+    let done = tokio::task::spawn_blocking(move || d.run(&tool, &o, &DacProgress::default())).await.unwrap();
+    let there = std::fs::remove_file(&file).is_ok();
+    db.drop().await;
+    g.drop().await;
+    assert_eq!((done, there), (Ok(true), true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn databases_with_other_rules_for_names_are_compared() {
+    use meta::schemas::{Place, compare_schemas};
+    let (mut a, mut b) = (Db::new().await, Db::new().await);
+    // In the first one, small and capital letters make another name.
+    a.run(&format!("USE master; ALTER DATABASE {0} COLLATE Latin1_General_CS_AS; USE {0}", a.name)).await;
+    a.run("CREATE TABLE dbo.item (small int);\nGO\nCREATE TABLE dbo.Item (large int);\nGO\nCREATE TABLE dbo.ORDERS (Id int);").await;
+    b.run("CREATE TABLE dbo.Item (large int);\nGO\nCREATE TABLE dbo.Orders (Id int);").await;
+    let s = Server::new(options(""), None);
+    let (first, second) = (Place { server: s.clone(), database: a.name.clone() }, Place { server: s.clone(), database: b.name.clone() });
+    let (p, q) = (Progress::default(), Progress::default());
+    let (x, y) = tokio::join!(compare_schemas(&first, &second, &p), compare_schemas(&second, &first, &q));
+    a.drop().await;
+    b.drop().await;
+    let found = |s: Option<meta::schemas::Schemas>| {
+        s.unwrap().differences.iter().map(|d| format!("{:?} {}", d.how, d.object.title())).collect::<Vec<_>>()
+    };
+    // `Item` is the same, `item` has no counterpart, and one that is only written
+    // in another way is the same table with another name.
+    assert_eq!(found(x.unwrap()), ["OnlyFirst dbo.item", "Changed dbo.ORDERS"]);
+    assert_eq!(found(y.unwrap()), ["OnlySecond dbo.item", "Changed dbo.Orders"]);
+}

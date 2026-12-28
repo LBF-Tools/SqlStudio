@@ -61,9 +61,35 @@ const KINDS: [Kind; 10] = [
     Kind::Synonym,
 ];
 
-/// Names are the same whatever their case, as in most databases.
+/// Whatever their case, as in most databases.
 fn key(o: &Object) -> (Kind, String) {
     (o.kind, o.title().to_lowercase())
+}
+
+type Pair = (Option<Object>, Option<Object>);
+
+/// Finds the counterpart of each. In some databases `item` and `Item` are two things,
+/// so the very same name comes first, and only what is left may be written in another
+/// way.
+fn pair(first: Vec<Object>, second: Vec<Object>) -> Vec<Pair> {
+    let mut exact: HashMap<(Kind, String), Object> = second.into_iter().map(|o| ((o.kind, o.title()), o)).collect();
+    let mut out: Vec<Pair> = first
+        .into_iter()
+        .map(|o| {
+            let other = exact.remove(&(o.kind, o.title()));
+            (Some(o), other)
+        })
+        .collect();
+    let mut left: HashMap<(Kind, String), Vec<Object>> = HashMap::new();
+    let mut rest: Vec<Object> = exact.into_values().collect();
+    // Backwards, because they are taken from the end.
+    rest.sort_by_key(|o| std::cmp::Reverse(o.title()));
+    rest.into_iter().for_each(|o| left.entry(key(&o)).or_default().push(o));
+    for (o, other) in out.iter_mut().filter(|p| p.1.is_none()) {
+        *other = o.as_ref().and_then(|o| left.get_mut(&key(o))?.pop());
+    }
+    out.extend(left.into_values().flatten().map(|o| (None, Some(o))));
+    out
 }
 
 /// `None` when it was stopped.
@@ -72,14 +98,8 @@ pub async fn compare_schemas(first: &Place, second: &Place, progress: &Progress)
         tokio::try_join!(Box::pin(first.server.catalog(&first.database, None)), Box::pin(second.server.catalog(&second.database, None)))?;
     let (a, b) = (Arc::new(a), b);
     let wanted = |c: &Catalog| c.objects().iter().filter(|o| KINDS.contains(&o.kind)).cloned().collect::<Vec<_>>();
-    let mut others: HashMap<(Kind, String), Object> = wanted(&b).into_iter().map(|o| (key(&o), o)).collect();
-    let mut pairs: Vec<(Option<Object>, Option<Object>)> = vec![];
-    for o in wanted(&a) {
-        let other = others.remove(&key(&o));
-        pairs.push((Some(o), other));
-    }
-    pairs.extend(wanted(&b).into_iter().filter(|o| others.contains_key(&key(o))).map(|o| (None, Some(o))));
-    pairs.sort_by_cached_key(|(x, y)| x.as_ref().or(y.as_ref()).map(key));
+    let mut pairs = pair(wanted(&a), wanted(&b));
+    pairs.sort_by_cached_key(|(x, y)| x.as_ref().or(y.as_ref()).map(|o| (key(o), o.title())));
     progress.total.store(pairs.len(), Relaxed);
 
     // Several at a time, each with connections of its own to both sides.
