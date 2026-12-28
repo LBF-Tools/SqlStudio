@@ -55,6 +55,10 @@ impl Server {
                     if !converts && o.nullable == w.nullable {
                         continue;
                     }
+                    if o.encrypted.is_some() || w.encrypted.is_some() {
+                        left.push(format!("{} stays {}, because it is encrypted", o.name, kind_of(o)));
+                        continue;
+                    }
                     if let Some(by) = held.get(&o.name) {
                         left.push(format!("{} stays {}, because {by} needs it as it is", o.name, kind_of(o)));
                         continue;
@@ -175,6 +179,7 @@ fn plan(old: &Details, wanted: &Details, fine: &[String]) -> Nearer {
             ("numbering", o.identity != w.identity || o.identity_not_for_replication != w.identity_not_for_replication),
             ("collation", o.collation != w.collation),
             ("mask", o.mask != w.mask),
+            ("encryption", o.encrypted != w.encrypted),
             ("storage", o.sparse != w.sparse || o.column_set != w.column_set || o.persisted != w.persisted),
             ("role", o.rowguid != w.rowguid || o.generated != w.generated || o.hidden != w.hidden),
         ];
@@ -238,6 +243,12 @@ fn plan(old: &Details, wanted: &Details, fine: &[String]) -> Nearer {
     }
     if a.temporal != b.temporal {
         left.push("its history is kept in another way".into());
+    }
+    if a.graph != b.graph {
+        left.push("only one of them is a table of a graph".into());
+    }
+    if a.ledger != b.ledger {
+        left.push("its ledger is kept in another way".into());
     }
     if old.unsupported != wanted.unsupported {
         left.push("something is different that cannot be scripted".into());

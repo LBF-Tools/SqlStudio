@@ -413,13 +413,13 @@ const OURS: &str = "(o.is_ms_shipped = 0 OR DB_ID() = 4 OR o.type = 'TT')";
 /// Columns, parameters and foreign keys, for objects changed since `$since`.
 /// Foreign keys are few, so all of them are read.
 const COLUMNS: &str = "\
-SELECT c.object_id, c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, \
+SELECT c.object_id, {?edge_constraints|CASE WHEN c.graph_type IN (2, 5, 8) THEN LEFT(c.name, LEN(c.name) - 33) ELSE c.name END|c.name}, t.name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, \
     CASE WHEN k.object_id IS NULL THEN 0 ELSE 1 END, 0
 FROM sys.all_objects o JOIN sys.all_columns c ON c.object_id = o.object_id JOIN sys.types t ON t.user_type_id = c.user_type_id
 LEFT JOIN (SELECT ic.object_id, ic.column_id FROM sys.indexes i JOIN sys.index_columns ic \
     ON ic.object_id = i.object_id AND ic.index_id = i.index_id WHERE i.is_primary_key = 1) k \
     ON k.object_id = c.object_id AND k.column_id = c.column_id
-WHERE o.modify_date >= '$since' AND o.type IN ('U', 'V', 'IF', 'TF', 'TT') AND $which
+WHERE o.modify_date >= '$since' AND o.type IN ('U', 'V', 'IF', 'TF', 'TT') AND ISNULL({c:columns.graph_type|2}, 2) IN (2, 5, 8) AND $which
 ORDER BY c.object_id, c.column_id;
 SELECT p.object_id, p.name, t.name, p.max_length, p.precision, p.scale, 0, 0, 0, 0, p.is_output
 FROM sys.all_objects o JOIN sys.all_parameters p ON p.object_id = o.object_id JOIN sys.types t ON t.user_type_id = p.user_type_id

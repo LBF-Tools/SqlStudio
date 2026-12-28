@@ -21,6 +21,8 @@ pub struct TableColumn {
     /// Numbered by the server.
     pub identity: bool,
     pub has_default: bool,
+    /// Always Encrypted: only a program that has the key can fill it.
+    pub encrypted: bool,
 }
 
 /// Where the values of a column of the file go.
@@ -258,6 +260,7 @@ impl Server {
             nullable: r.flag("is_nullable"),
             identity: r.flag("is_identity"),
             has_default: r.flag("has_default"),
+            encrypted: r.flag("encrypted"),
         };
         Ok(Some(t.get(1).map(|t| t.rows().map(one).collect()).unwrap_or_default()))
     }
@@ -357,10 +360,11 @@ impl Server {
 const COLUMNS: &str = "\
 SELECT type FROM sys.objects WHERE object_id = OBJECT_ID($name);
 SELECT c.name, b.name AS type_name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, \
-    CASE WHEN c.default_object_id = 0 THEN 0 ELSE 1 END AS has_default \
+    CASE WHEN c.default_object_id = 0 THEN 0 ELSE 1 END AS has_default, \
+    CASE WHEN {c:columns.encryption_type|NULL} IS NULL THEN 0 ELSE 1 END AS encrypted \
 FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id \
     JOIN sys.types b ON b.user_type_id = CASE WHEN t.is_user_defined = 1 AND t.is_assembly_type = 0 THEN c.system_type_id ELSE c.user_type_id END \
-WHERE c.object_id = OBJECT_ID($name) AND c.is_computed = 0 AND {c:columns.generated_always_type|0} = 0 AND b.name <> 'timestamp' ORDER BY c.column_id;";
+WHERE c.object_id = OBJECT_ID($name) AND c.is_computed = 0 AND {c:columns.generated_always_type|0} = 0 AND {c:columns.graph_type|NULL} IS NULL AND b.name <> 'timestamp' ORDER BY c.column_id;";
 
 #[cfg(test)]
 mod tests {

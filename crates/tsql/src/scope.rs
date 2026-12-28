@@ -311,6 +311,10 @@ pub fn declared_at(src: &str, offset: usize, name: &str) -> Option<(Range<usize>
 
 /// A name as it has to be written: in brackets only when it needs them.
 pub fn written(name: &str) -> String {
+    // The server's own names in the tables of a graph. In brackets it does not know them.
+    if matches!(name, "$node_id" | "$edge_id" | "$from_id" | "$to_id") {
+        return name.into();
+    }
     let regular = name.chars().next().is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '#' | '@'))
         && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$'))
         && !is_reserved(name);
@@ -1084,5 +1088,16 @@ impl Query<'_> {
             s.columns = s.columns.take().or_else(|| l.columns.clone());
             s.stars.clone_from(&l.stars);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_in_brackets_only_when_they_need_them() {
+        let all = ["Id", "a b", "select", "a]b", "$node_id", "$from_id", "$other"].map(written);
+        assert_eq!(all, ["Id", "[a b]", "[select]", "[a]]b]", "$node_id", "$from_id", "[$other]"]);
     }
 }

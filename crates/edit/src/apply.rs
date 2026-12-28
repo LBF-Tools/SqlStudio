@@ -113,6 +113,10 @@ impl Script {
             let change = Change::Insert(i);
             for (c, f) in t.fields.iter().enumerate() {
                 if !values.contains_key(&c) && !f.nullable && !f.default && !f.automatic {
+                    if f.encrypted {
+                        let why = format!("{} needs a value, and only a program that has its key can give it one.", f.name);
+                        return Err((Some(change), why));
+                    }
                     return Err((Some(change), format!("{} needs a value.", f.name)));
                 }
             }

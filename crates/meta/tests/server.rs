@@ -259,7 +259,8 @@ async fn single_objects_can_be_altered_and_called() {
 async fn unsupported_things_are_named() {
     let mut a = Db::new().await;
     a.run(
-        "CREATE TABLE dbo.Node (Id int) AS NODE;\nGO\nCREATE TABLE dbo.X (Id int NOT NULL CONSTRAINT PK_X PRIMARY KEY, Doc xml, g geometry);\n\
+        "CREATE TABLE dbo.Node (Id int) AS NODE;\nGO\nCREATE UNIQUE INDEX IX_G ON dbo.Node ($node_id);\nGO\n\
+         CREATE TABLE dbo.Edge (W int, CONSTRAINT EC CONNECTION (dbo.Node TO dbo.Node)) AS EDGE;\nGO\nCREATE TABLE dbo.X (Id int NOT NULL CONSTRAINT PK_X PRIMARY KEY, Doc xml, g geometry);\n\
          CREATE PRIMARY XML INDEX XI ON dbo.X (Doc); CREATE STATISTICS mine ON dbo.X (Id); GRANT SELECT ON dbo.X TO public;\nGO\n\
          CREATE PROC dbo.Hidden WITH ENCRYPTION AS SELECT 1;\nGO\nEXEC sp_addextendedproperty N'n', 5, N'SCHEMA', N'dbo', N'TABLE', N'X';\nGO\n\
          CREATE USER someone WITHOUT LOGIN;\nGO\nCREATE SCHEMA owned AUTHORIZATION someone;\nGO\nCREATE PROC owned.Allowed AS SELECT 1;\nGO\n\
@@ -274,7 +275,8 @@ async fn unsupported_things_are_named() {
     let script = generate(&s, &a.name, Generate::default()).await;
     let notes: Vec<&str> = script.lines().filter_map(|l| l.strip_prefix("-- not scripted: ")).collect();
     let want = [
-        "graph table (dbo.Node)",
+        "index IX_G on columns of the graph (dbo.Node)",
+        "edge constraint EC (dbo.Edge)",
         "property n",
         "xml index XI (dbo.X)",
         "statistics mine (dbo.X)",
@@ -2292,4 +2294,105 @@ async fn a_compressed_backup_is_smaller_and_comes_back() {
     assert_eq!((sets.len(), rows[0][0].1.as_deref()), (1, Some("2000")));
     let kilobytes: Vec<i64> = sizes[0].iter().map(|c| c.1.as_ref().unwrap().parse().unwrap()).collect();
     assert!(kilobytes[1] * 2 < kilobytes[0], "{kilobytes:?}");
+}
+
+/// Keys for Always Encrypted that open nothing. The server cannot tell.
+const KEYS: &str = "CREATE COLUMN MASTER KEY [My master] WITH (KEY_STORE_PROVIDER_NAME = N'MSSQL_CERTIFICATE_STORE', KEY_PATH = N'CurrentUser/My/it''s');\nGO\n\
+    CREATE COLUMN ENCRYPTION KEY [My ]]key] WITH VALUES (COLUMN_MASTER_KEY = [My master], ALGORITHM = 'RSA_OAEP', ENCRYPTED_VALUE = 0x01020304);\nGO\n";
+const ENCRYPTED: &str =
+    "ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY = [My ]]key], ENCRYPTION_TYPE = RANDOMIZED, ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256')";
+
+/// A script that forgot what these are would make ordinary tables of them, and the
+/// encrypted column would be there for everybody to read.
+#[tokio::test(flavor = "multi_thread")]
+async fn encrypted_graph_and_ledger_tables_stay_what_they_are() {
+    let (mut a, mut b) = (Db::new().await, Db::new().await);
+    a.run(&format!(
+        "{KEYS}CREATE TABLE dbo.People (Id int NOT NULL CONSTRAINT PK_People PRIMARY KEY, Name nvarchar(20) NULL, \
+             Ssn char(11) COLLATE Latin1_General_BIN2 {ENCRYPTED} NULL, Pay int {} NULL);\nGO\nINSERT dbo.People (Id, Name) VALUES (1, N'a');\nGO\n\
+         CREATE TABLE dbo.Town (Id int NOT NULL CONSTRAINT PK_Town PRIMARY KEY, Name nvarchar(20) NULL) AS NODE;\nGO\n\
+         CREATE INDEX IX_Name ON dbo.Town (Name);\nGO\nINSERT dbo.Town VALUES (1, N'x'), (2, N'y');\nGO\n\
+         CREATE TABLE dbo.Road AS EDGE;\nGO\nCREATE TABLE dbo.Rail (Km int NULL) AS EDGE;\nGO\n\
+         INSERT dbo.Rail ($from_id, $to_id, Km) SELECT a.$node_id, b.$node_id, 5 FROM dbo.Town a, dbo.Town b;\nGO\n\
+         CREATE TABLE dbo.Log (Id int NOT NULL, V int NULL) WITH (LEDGER = ON (LEDGER_VIEW = dbo.LogView, APPEND_ONLY = ON));\nGO\nINSERT dbo.Log VALUES (1, 2);\nGO\n\
+         CREATE TABLE dbo.Money (Id int NOT NULL PRIMARY KEY, V int NULL) WITH (SYSTEM_VERSIONING = ON, LEDGER = ON);\nGO\n\
+         CREATE TABLE dbo.Both (Id int NOT NULL PRIMARY KEY, S datetime2 GENERATED ALWAYS AS ROW START NOT NULL, E datetime2 GENERATED ALWAYS AS ROW END NOT NULL, \
+             PERIOD FOR SYSTEM_TIME (S, E)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.BothOld), LEDGER = ON);",
+        ENCRYPTED.replace("RANDOMIZED", "DETERMINISTIC")
+    ))
+    .await;
+    let (script, left) = bring_nearer(&a, &mut b).await;
+    assert!(left.is_empty() && !script.contains("not scripted"), "{}\n\n{script}", left.join("\n"));
+    let sql = "SELECT t.name, CONCAT(t.is_node, t.is_edge, t.ledger_type, t.temporal_type, ' ', OBJECT_NAME(t.ledger_view_id)) AS what, \
+        (SELECT STRING_AGG(CONCAT(c.name COLLATE Latin1_General_BIN2, ' ', c.encryption_type_desc COLLATE Latin1_General_BIN2) COLLATE Latin1_General_BIN2, ',') FROM sys.columns c WHERE c.object_id = t.object_id AND c.encryption_type > 0) AS e \
+        FROM sys.tables t WHERE t.ledger_type <> 1 ORDER BY t.name";
+    let was = values(a.rows(sql).await);
+    assert_eq!(was.iter().find(|r| r[0] == "People").unwrap()[2], "Ssn RANDOMIZED,Pay DETERMINISTIC");
+    assert_eq!(was, values(b.rows(sql).await));
+
+    // With their rows, as far as they mean something elsewhere, and over what is there.
+    let s = Server::new(options("master"), None);
+    let all = generate(&s, &a.name, Generate { drop: true, data: true }).await;
+    for note in ["the values of Ssn, because they are encrypted", "the rows of the edges [dbo].[Rail]"] {
+        assert!(all.contains(note), "{note} is not in\n{all}");
+    }
+    let all = all.replace(&a.name, &b.name);
+    b.run(&all).await;
+    let old = all.replace("ledger_type", "not_known");
+    assert!(old.contains("not_known"));
+    // Servers without ledgers have to understand it, too. Only the first part, which drops.
+    b.run(&old.split("\n-- table").next().unwrap().replace("[dbo]", "[nowhere]")).await;
+    b.run(&all).await;
+    assert_eq!(was, values(b.rows(&sql.replace("WHERE", "WHERE t.is_dropped_ledger_table = 0 AND")).await));
+    let count = "SELECT CONCAT((SELECT COUNT(*) FROM dbo.People), (SELECT COUNT(*) FROM dbo.Town), (SELECT COUNT(*) FROM dbo.Log)) AS n";
+    assert_eq!(values(b.rows(count).await), [["121"]]);
+
+    // The key has to be there for one table alone, and says so.
+    let c = s.catalog(&a.name, None).await.unwrap();
+    let find = |name: &str| c.objects().iter().find(|o| &*o.name == name && o.kind == Kind::Table).unwrap().clone();
+    let one = s.script(&a.name, &find("People"), How::Create).await.unwrap();
+    assert!(one.contains("-- not scripted: column encryption key [My ]]key], which the database must have"), "{one}");
+    // What stands ready to be filled in works, and the names are those that people use.
+    for t in ["Town", "Rail", "People", "Money"] {
+        let d = s.details(&a.name, find(t).id).await.unwrap();
+        a.run(&d.select_top(5)).await;
+    }
+    let names = |t: &str| c.columns(find(t).id).map(|c| c.name.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        (names("Town"), names("Rail")),
+        (vec!["$node_id".into(), "Id".into(), "Name".into()], ["$edge_id", "$from_id", "$to_id", "Km"].map(String::from).to_vec())
+    );
+
+    // Nobody without the key can convert it, or fill it.
+    let d = s.details(&a.name, find("People").id).await.unwrap();
+    let mut design = Design::of(&d);
+    design.fields[2].type_name = "char(20)".into();
+    assert_eq!(design.changes(&d).unwrap_err(), ["Ssn is encrypted. Only a program that has its key can convert it."]);
+    let columns = s.import_columns(&a.name, "dbo", "People").await.unwrap().unwrap();
+    assert_eq!(columns.iter().map(|c| c.encrypted).collect::<Vec<_>>(), [false, false, true, true]);
+    assert_eq!(s.import_columns(&a.name, "dbo", "Town").await.unwrap().unwrap().len(), 2);
+    a.drop().await;
+    b.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_encryption_is_named_and_left_alone() {
+    let (mut a, mut b) = (Db::new().await, Db::new().await);
+    a.run(&format!("{KEYS}CREATE TABLE dbo.T (Id int NOT NULL, Ssn char(11) COLLATE Latin1_General_BIN2 {ENCRYPTED} NULL, Pay int {ENCRYPTED} NULL);\nGO\n\
+        CREATE TABLE dbo.G (Id int NULL) AS NODE;\nGO\nCREATE TABLE dbo.L (Id int NULL) WITH (LEDGER = ON (APPEND_ONLY = ON));")).await;
+    b.run("CREATE TABLE dbo.T (Id int NOT NULL, Ssn char(20) COLLATE Latin1_General_BIN2 NULL);\nGO\nCREATE TABLE dbo.G (Id int NULL);\nGO\nCREATE TABLE dbo.L (Id int NULL);").await;
+    let (script, _) = bring_nearer(&a, &mut b).await;
+    for want in [
+        "In the table dbo.T: Ssn stays char(20), because it is encrypted",
+        "In the table dbo.T: Ssn has another encryption",
+        "In the table dbo.G: only one of them is a table of a graph",
+        "In the table dbo.L: its ledger is kept in another way",
+    ] {
+        assert!(script.contains(want), "{want} is not in\n{script}");
+    }
+    // A column that is new brings its key along.
+    let pay = values(b.rows("SELECT encryption_type_desc AS e FROM sys.columns WHERE name = 'Pay'").await);
+    assert_eq!(pay, [["RANDOMIZED"]], "{script}");
+    a.drop().await;
+    b.drop().await;
 }

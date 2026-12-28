@@ -377,6 +377,10 @@ impl Design {
             }
             let converts = !same_type(&o.type_name, &f.type_name);
             let changes = converts || o.nullable != f.nullable;
+            if c.encrypted.is_some() && (changes || f.default.trim() != o.default) {
+                wrong.push(format!("{} is encrypted. Only a program that has its key can convert it.", o.name));
+                continue;
+            }
             if changes {
                 touched.insert(o.name.clone());
                 if converts {

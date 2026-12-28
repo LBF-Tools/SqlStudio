@@ -472,3 +472,46 @@ async fn the_filter_only_reads_and_the_preview_can_be_run() {
     );
     db.drop().await;
 }
+
+#[tokio::test]
+async fn encrypted_and_graph_tables_can_be_edited_where_that_makes_sense() {
+    let e = "ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY = K, ENCRYPTION_TYPE = DETERMINISTIC, ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256')";
+    let mut db = Db::new(&format!(
+        "CREATE COLUMN MASTER KEY M WITH (KEY_STORE_PROVIDER_NAME = N'MSSQL_CERTIFICATE_STORE', KEY_PATH = N'CurrentUser/My/0');\nGO\n\
+         CREATE COLUMN ENCRYPTION KEY K WITH VALUES (COLUMN_MASTER_KEY = M, ALGORITHM = 'RSA_OAEP', ENCRYPTED_VALUE = 0x0102);\nGO\n\
+         CREATE TABLE dbo.People (Id int PRIMARY KEY, Name nvarchar(20) NULL, Ssn char(11) COLLATE Latin1_General_BIN2 {e} NULL);\nGO\n\
+         INSERT dbo.People (Id, Name) VALUES (1, N'a');\nGO\n\
+         CREATE TABLE dbo.Secret (Ssn char(11) COLLATE Latin1_General_BIN2 {e} NOT NULL PRIMARY KEY, Id int NOT NULL UNIQUE);\nGO\n\
+         CREATE TABLE dbo.Hidden (Ssn char(11) COLLATE Latin1_General_BIN2 {e} NOT NULL PRIMARY KEY);\nGO\n\
+         CREATE TABLE dbo.Town (Name nvarchar(20) NULL, Id int PRIMARY KEY) AS NODE;\nGO\nINSERT dbo.Town VALUES (N'x', 1);\nGO\n\
+         CREATE TABLE dbo.Loose (Name nvarchar(20) NULL) AS NODE;"
+    ))
+    .await;
+    let mut t = db.open("dbo.People").await;
+    let ssn = t.column("Ssn");
+    assert!(t.table.locked(ssn, &t.rows.set.columns()[ssn]).unwrap().contains("encrypted"));
+    t.set(0, "Name", Some("b"));
+    t.add(&[("Id", Some("2")), ("Name", Some("c"))]);
+    t.apply().await.unwrap();
+    assert_eq!(db.list("SELECT Name FROM dbo.People ORDER BY Id").await, ["b", "c"]);
+    // Another key finds the row, because a comparison with an encrypted one is refused.
+    let mut t = db.open("dbo.Secret").await;
+    assert_eq!(t.table.key, [1]);
+    t.add(&[("Id", Some("2"))]);
+    let e = Script::new(t.table.clone(), t.rows.set.clone(), &t.changes).err().unwrap();
+    assert_eq!(e, (Some(Change::Insert(0)), "Ssn needs a value, and only a program that has its key can give it one.".into()));
+    assert!(db.open("dbo.Hidden").await.table.read_only().is_some());
+    // Servers that do not know these columns answer as well.
+    let old = Table::query().replace("encryption_type", "not_known").replace("graph_type", "not_known_either");
+    assert!(old.contains("not_known_either"));
+    let id = &db.list("SELECT OBJECT_ID('dbo.People')").await[0];
+    assert_eq!(db.list(&old.replace("@id", id)).await, ["dbo"]);
+    // Of a graph, only what people put into it.
+    let mut t = db.open("dbo.Town").await;
+    assert_eq!(t.table.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Name", "Id"]);
+    t.set(0, "Name", Some("y"));
+    t.apply().await.unwrap();
+    assert_eq!(db.list("SELECT Name FROM dbo.Town").await, ["y"]);
+    assert!(db.open("dbo.Loose").await.table.read_only().is_some());
+    db.drop().await;
+}

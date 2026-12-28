@@ -4,9 +4,9 @@
 //! They leave out names that a server made up, so a table is the same as its copy.
 
 use crate::catalog::{Catalog, Kind, Object};
-use crate::generate::{Generate, Instead, Progress};
+use crate::generate::{Generate, Instead, Progress, is_made};
 use crate::server::Server;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tds::Error;
@@ -98,8 +98,12 @@ pub async fn compare_schemas(first: &Place, second: &Place, progress: &Progress)
     let (a, b) =
         tokio::try_join!(Box::pin(first.server.catalog(&first.database, None)), Box::pin(second.server.catalog(&second.database, None)))?;
     let (a, b) = (Arc::new(a), b);
-    let wanted = |c: &Catalog| c.objects().iter().filter(|o| KINDS.contains(&o.kind)).cloned().collect::<Vec<_>>();
-    let mut pairs = pair(wanted(&a), wanted(&b));
+    let (made_a, made_b) = tokio::try_join!(first.server.made_by_ledger(&first.database), second.server.made_by_ledger(&second.database))?;
+    let wanted = |c: &Catalog, made: &HashSet<i32>| {
+        let ours = c.objects().iter().filter(|o| KINDS.contains(&o.kind) && !is_made(made, o));
+        ours.cloned().collect::<Vec<_>>()
+    };
+    let mut pairs = pair(wanted(&a, &made_a), wanted(&b, &made_b));
     pairs.sort_by_cached_key(|(x, y)| x.as_ref().or(y.as_ref()).map(|o| (key(o), o.title())));
     progress.total.store(pairs.len(), Relaxed);
 

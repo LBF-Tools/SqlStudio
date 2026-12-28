@@ -95,6 +95,8 @@ Not compared are rows, permissions, users, .NET objects, database settings and t
 
 Choose **Edit rows...** on a table. Type into a cell, or press F2 to change what is there. Ctrl+0 sets NULL, Ctrl+Delete marks rows for deletion, and the last line makes a new row.
 
+Columns that Always Encrypted protects are shown as bytes and cannot be changed, filled from a file or converted here. Only a program that has their key can do that.
+
 Nothing is sent until you press Ctrl+S, look at the SQL and choose Apply. If somebody else has changed one of the rows, nothing is written and you see the difference.
 
 ## Design a table

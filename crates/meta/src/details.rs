@@ -33,6 +33,34 @@ pub(crate) struct TableOptions {
     pub large_values: Option<String>,
     pub heap_compression: Vec<Compression>,
     pub temporal: Option<Temporal>,
+    pub graph: Option<Graph>,
+    pub ledger: Option<Ledger>,
+}
+
+/// The server adds columns of its own to these. They have names such as `$node_id`
+/// that do not stand in brackets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Graph {
+    Node,
+    Edge,
+}
+
+/// A table whose changes the server can prove. It makes the view, and the history of
+/// one that is not only added to.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Ledger {
+    pub append_only: bool,
+    pub view: String,
+    /// Empty when the server made the name up.
+    pub history: String,
+}
+
+/// How Always Encrypted keeps a column. Only programs with the key can read it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Encrypted {
+    pub key: String,
+    pub deterministic: bool,
+    pub algorithm: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -78,10 +106,11 @@ pub struct Column {
     pub(crate) sparse: bool,
     pub(crate) column_set: bool,
     pub(crate) rowguid: bool,
-    /// `ROW START` or `ROW END` of a temporal table.
+    /// For example `ROW START` of a temporal table.
     pub(crate) generated: Option<&'static str>,
     pub(crate) hidden: bool,
     pub(crate) mask: Option<String>,
+    pub(crate) encrypted: Option<Encrypted>,
     /// The server fills it in, so INSERT and UPDATE leave it out.
     pub automatic: bool,
 }
@@ -201,9 +230,19 @@ fn read(t: &[Rows]) -> Option<Details> {
         let generated = match r.number("generated_always_type") {
             1 => Some("ROW START"),
             2 => Some("ROW END"),
+            7 => Some("TRANSACTION_ID START"),
+            8 => Some("TRANSACTION_ID END"),
+            9 => Some("SEQUENCE_NUMBER START"),
+            10 => Some("SEQUENCE_NUMBER END"),
             _ => None,
         };
         let (identity, computed) = (r.flag("is_identity"), r.maybe("computed"));
+        let encrypted = (r.number("encryption_type") > 0).then(|| Encrypted {
+            // Whoever may not see the key gets a script that fails, not a table without protection.
+            key: r.maybe("encryption_key").unwrap_or("a key you may not see".into()),
+            deterministic: r.number("encryption_type") == 1,
+            algorithm: r.text("encryption_algorithm"),
+        });
         d.columns.push(Column {
             id: r.number("column_id"),
             name: r.text("name"),
@@ -218,6 +257,7 @@ fn read(t: &[Rows]) -> Option<Details> {
             rowguid: r.flag("is_rowguidcol"),
             hidden: r.flag("is_hidden"),
             mask: r.maybe("masking_function"),
+            encrypted,
             automatic: identity || computed.is_some() || generated.is_some() || base_is_rowversion(&type_name) || r.flag("is_column_set"),
             generated,
             computed,
@@ -257,6 +297,13 @@ fn read(t: &[Rows]) -> Option<Details> {
         let columnstore = matches!(kind, 5 | 6);
         let mut mine: Vec<_> = index_columns.rows().filter(|c| c.number("index_id") == id).collect();
         mine.sort_by_key(|c| (c.number("key_ordinal"), c.number("index_column_id")));
+        if mine.iter().any(|c| c.number("graph_type") > 0) {
+            // Every graph table has one that nobody asked for.
+            if !r.text("name").starts_with("GRAPH_UNIQUE_INDEX_") {
+                d.unsupported.push(format!("index {} on columns of the graph", r.text("name")));
+            }
+            continue;
+        }
         let keys = mine.iter().filter(|c| c.number("key_ordinal") > 0);
         let keys = keys.map(|c| (column(c.number("column_id")), c.flag("is_descending_key"))).collect();
         // The partition column joins by itself, and is not included by anyone.
@@ -355,6 +402,18 @@ fn read(t: &[Rows]) -> Option<Details> {
             retention: (o.number("retention") > 0).then(|| format!("{} {}", o.number("retention"), o.text("retention_unit"))),
         });
     }
+    d.table.graph = match (o.flag("is_node"), o.flag("is_edge")) {
+        (true, _) => Some(Graph::Node),
+        (_, true) => Some(Graph::Edge),
+        _ => None,
+    };
+    if matches!(o.number("ledger_type"), 2 | 3) {
+        d.table.ledger = Some(Ledger {
+            append_only: o.number("ledger_type") == 3,
+            view: o.text("ledger_view"),
+            history: o.maybe("history").filter(|h| !h.contains(".[MSSQL_LedgerHistoryFor_")).unwrap_or_default(),
+        });
+    }
     // The same table always gives the same script: neither the order of creation
     // nor names that the server made up may decide.
     let shown = |unnamed: bool, name: &str| if unnamed { String::new() } else { name.to_string() };
@@ -382,7 +441,9 @@ SELECT ISNULL(ts.name, s.name) AS schema_name, ISNULL(tt.name, o.name) AS name, 
     t.lock_escalation_desc, lob.name AS large_values, \
     {?periods|(SELECT QUOTENAME(hs.name) + '.' + QUOTENAME(h.name) FROM sys.tables h JOIN sys.schemas hs ON hs.schema_id = h.schema_id \
         WHERE h.object_id = t.history_table_id)|NULL} AS history, \
-    {t:tables.history_retention_period|0} AS retention, {t:tables.history_retention_period_unit_desc|''} AS retention_unit
+    {t:tables.history_retention_period|0} AS retention, {t:tables.history_retention_period_unit_desc|''} AS retention_unit, \
+    {t:tables.is_node|0} AS is_node, {t:tables.is_edge|0} AS is_edge, {t:tables.ledger_type|0} AS ledger_type, \
+    (SELECT QUOTENAME(OBJECT_SCHEMA_NAME(v.id)) + '.' + QUOTENAME(OBJECT_NAME(v.id)) FROM (SELECT {t:tables.ledger_view_id|NULL} AS id) v) AS ledger_view
 FROM sys.all_objects o JOIN sys.schemas s ON s.schema_id = o.schema_id LEFT JOIN sys.tables t ON t.object_id = o.object_id
 LEFT JOIN sys.table_types tt ON tt.type_table_object_id = o.object_id LEFT JOIN sys.schemas ts ON ts.schema_id = tt.schema_id
 LEFT JOIN sys.data_spaces lob ON lob.data_space_id = t.lob_data_space_id
@@ -395,14 +456,16 @@ SELECT c.column_id, c.name, t.name AS type_name, t.is_user_defined, t.is_assembl
     c.is_xml_document, QUOTENAME(xs.name) + '.' + QUOTENAME(x.name) AS xml_collection, \
     {c:columns.generated_always_type|0} AS generated_always_type, {c:columns.is_hidden|0} AS is_hidden, \
     {c:columns.vector_dimensions|0} AS vector_dimensions, \
-    {?masked_columns|(SELECT m.masking_function FROM sys.masked_columns m WHERE m.object_id = c.object_id AND m.column_id = c.column_id AND m.is_masked = 1)|NULL} AS masking_function
+    {?masked_columns|(SELECT m.masking_function FROM sys.masked_columns m WHERE m.object_id = c.object_id AND m.column_id = c.column_id AND m.is_masked = 1)|NULL} AS masking_function, \
+    {c:columns.encryption_type|0} AS encryption_type, {c:columns.encryption_algorithm_name|NULL} AS encryption_algorithm, \
+    {?column_encryption_keys|(SELECT k.name FROM sys.column_encryption_keys k WHERE k.column_encryption_key_id = c.column_encryption_key_id)|NULL} AS encryption_key
 FROM sys.all_columns c JOIN sys.types t ON t.user_type_id = c.user_type_id JOIN sys.schemas ts ON ts.schema_id = t.schema_id
 LEFT JOIN sys.identity_columns i ON i.object_id = c.object_id AND i.column_id = c.column_id
 LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
 LEFT JOIN sys.default_constraints d ON d.parent_object_id = c.object_id AND d.parent_column_id = c.column_id
 LEFT JOIN sys.xml_schema_collections x ON x.xml_collection_id = c.xml_collection_id AND c.xml_collection_id > 0
 LEFT JOIN sys.schemas xs ON xs.schema_id = x.schema_id
-WHERE c.object_id = @id ORDER BY c.column_id;
+WHERE c.object_id = @id AND {c:columns.graph_type|NULL} IS NULL ORDER BY c.column_id;
 SELECT i.index_id, i.name, i.type, i.type_desc, i.is_unique, i.ignore_dup_key, i.is_primary_key, i.is_unique_constraint, i.fill_factor, i.is_padded, \
     i.is_disabled, i.allow_row_locks, i.allow_page_locks, i.filter_definition, ds.name AS space_name, RTRIM(ds.type) AS space_type, ds.is_default AS space_default, \
     ISNULL(st.no_recompute, 0) AS no_recompute, {st:stats.is_incremental|0} AS is_incremental, ISNULL(k.is_system_named, 0) AS system_named, \
@@ -412,8 +475,8 @@ LEFT JOIN sys.stats st ON st.object_id = i.object_id AND st.stats_id = i.index_i
 LEFT JOIN sys.key_constraints k ON k.parent_object_id = i.object_id AND k.unique_index_id = i.index_id
 WHERE i.object_id = @id AND i.is_hypothetical = 0 ORDER BY i.index_id;
 SELECT c.index_id, c.index_column_id, c.column_id, c.key_ordinal, c.partition_ordinal, c.is_descending_key, c.is_included_column, \
-    {c:index_columns.column_store_order_ordinal|0} AS store_order
-FROM sys.index_columns c WHERE c.object_id = @id;
+    {c:index_columns.column_store_order_ordinal|0} AS store_order, ISNULL({k:columns.graph_type|0}, 0) AS graph_type
+FROM sys.index_columns c JOIN sys.all_columns k ON k.object_id = c.object_id AND k.column_id = c.column_id WHERE c.object_id = @id;
 SELECT p.index_id, p.partition_number, p.data_compression_desc, {p:partitions.xml_compression|0} AS xml_compression FROM sys.partitions p WHERE p.object_id = @id ORDER BY p.index_id, p.partition_number;
 SELECT c.name, c.definition, c.is_disabled, c.is_not_trusted, c.is_not_for_replication AS nfr, c.is_system_named AS system_named
 FROM sys.check_constraints c WHERE c.parent_object_id = @id ORDER BY c.name;
@@ -435,9 +498,8 @@ LEFT JOIN sys.indexes i ON p.class = 7 AND i.object_id = p.major_id AND i.index_
 WHERE p.class IN (1, 7) AND (p.major_id = @id OR o.parent_object_id = @id AND o.type IN ('C', 'D', 'F', 'PK', 'UQ')) \
 ORDER BY p.class, p.major_id, p.minor_id, p.name;
 SELECT 'memory-optimized table' AS what FROM sys.tables t WHERE t.object_id = @id AND {t:tables.is_memory_optimized|0} = 1
-UNION ALL SELECT 'graph table' FROM sys.tables t WHERE t.object_id = @id AND ({t:tables.is_node|0} = 1 OR {t:tables.is_edge|0} = 1)
+{?edge_constraints|UNION ALL SELECT 'edge constraint ' + name FROM sys.edge_constraints WHERE parent_object_id = @id|}
 UNION ALL SELECT 'external table' FROM sys.tables t WHERE t.object_id = @id AND {t:tables.is_external|0} = 1
-UNION ALL SELECT 'ledger' FROM sys.tables t WHERE t.object_id = @id AND {t:tables.ledger_type|0} <> 0
 UNION ALL SELECT 'FileTable' FROM sys.tables t WHERE t.object_id = @id AND t.is_filetable = 1
 UNION ALL SELECT 'change data capture' FROM sys.tables t WHERE t.object_id = @id AND t.is_tracked_by_cdc = 1
 UNION ALL SELECT 'replication' FROM sys.tables t WHERE t.object_id = @id AND (t.is_published = 1 OR t.is_merge_published = 1)
@@ -448,7 +510,6 @@ UNION ALL SELECT 'statistics ' + name FROM sys.stats WHERE object_id = @id AND u
 UNION ALL SELECT DISTINCT 'permissions' FROM sys.database_permissions WHERE class = 1 AND major_id = @id
 {?security_policies|UNION ALL SELECT DISTINCT 'row-level security policy' FROM sys.security_predicates WHERE target_object_id = @id|}
 UNION ALL SELECT 'FILESTREAM column ' + c.name FROM sys.columns c WHERE c.object_id = @id AND c.is_filestream = 1
-UNION ALL SELECT 'encryption of column ' + c.name FROM sys.columns c WHERE c.object_id = @id AND {c:columns.encryption_type|NULL} IS NOT NULL
 UNION ALL SELECT 'bound rule of column ' + c.name FROM sys.columns c WHERE c.object_id = @id AND c.rule_object_id <> 0
 UNION ALL SELECT 'bound default of column ' + c.name FROM sys.columns c JOIN sys.objects o ON o.object_id = c.default_object_id \
     WHERE c.object_id = @id AND o.parent_object_id = 0

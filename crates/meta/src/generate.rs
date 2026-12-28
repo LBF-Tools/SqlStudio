@@ -1,6 +1,7 @@
 //! Scripts for one object or for many, in an order in which they can run.
 
 use crate::catalog::{Catalog, Kind, Object};
+use crate::details::Graph;
 use crate::rows::{Table as Rows, quote, text_literal};
 use crate::script::{How, Script, WithData, module, property};
 use crate::server::{Lease, Server};
@@ -45,6 +46,9 @@ impl Server {
         out.batch(&format!("USE {}", quote(database)));
         for c in self.collections(database, &HashSet::from([o.id])).await? {
             out.not_scripted(&format!("XML schema collection {}.{}, which the database must have", quote(&c.schema), quote(&c.name)));
+        }
+        for (name, _) in self.encryption_keys(database, &HashSet::from([o.id])).await?.1 {
+            out.not_scripted(&format!("column encryption key {}, which the database must have", quote(&name)));
         }
         self.whole_to(database, o, how, &mut out).await?;
         Ok(out.0)
@@ -315,6 +319,9 @@ impl Server {
         progress: &Progress,
     ) -> Result<(), Error> {
         let instead = |o: &Object| instead.get(&o.id).filter(|_| o.kind != Kind::Type);
+        let made = self.made_by_ledger(database).await?;
+        let picked: Vec<Object> = picked.iter().filter(|o| !is_made(&made, o)).cloned().collect();
+        let picked = &picked[..];
         progress.total.store(picked.len(), Relaxed);
         let disk = Error::Disk;
         let stopped = || if progress.stop.load(Relaxed) { Err(Error::Cancelled) } else { Ok(()) };
@@ -352,6 +359,12 @@ impl Server {
                 quote(&c.name),
                 text_literal(&c.text)
             ));
+        }
+        let (masters, keys) = self.encryption_keys(database, &order.iter().map(|o| o.id).collect()).await?;
+        for (view, list) in [("column_master_keys", masters), ("column_encryption_keys", keys)] {
+            for (name, sql) in list {
+                head.batch(&format!("IF NOT EXISTS (SELECT 1 FROM sys.{view} WHERE name = {})\n    {sql}", text_literal(&name)));
+            }
         }
         let new: Vec<Object> = order.iter().filter(|o| instead(o).is_none()).cloned().collect();
         self.partitions_to(database, &new, &mut head).await?;
@@ -452,6 +465,51 @@ impl Server {
         Ok(all)
     }
 
+    /// Views, histories and leftovers that the server makes for ledger tables. Nobody
+    /// else can make them.
+    pub(crate) async fn made_by_ledger(&self, database: &str) -> Result<HashSet<i32>, Error> {
+        let mut lease = self.lease(database).await?;
+        let t = lease.query(LEDGER).await?;
+        Ok(t.iter().flat_map(Rows::rows).map(|r| r.number("id") as i32).collect())
+    }
+
+    /// The master keys, then the keys of encrypted columns in these tables, each with
+    /// its statement. They say where a key is kept, and hold nothing that opens it.
+    async fn encryption_keys(&self, database: &str, of: &HashSet<i32>) -> Result<(Named, Named), Error> {
+        let mut lease = self.lease(database).await?;
+        let t = lease.query(ENCRYPTION_KEYS).await?;
+        drop(lease);
+        let (mut masters, mut values): (Named, Vec<(String, Vec<String>)>) = (vec![], vec![]);
+        let mut seen = HashSet::new();
+        for r in t.iter().flat_map(Rows::rows).filter(|r| of.contains(&(r.number("object_id") as i32))) {
+            let (key, master) = (r.text("name"), r.text("master"));
+            if !seen.insert((key.clone(), master.clone())) {
+                continue;
+            }
+            if !masters.iter().any(|m| m.0 == master) {
+                let enclave = r.maybe("signature").map(|s| format!(", ENCLAVE_COMPUTATIONS (SIGNATURE = {s})")).unwrap_or_default();
+                let sql = format!(
+                    "CREATE COLUMN MASTER KEY {} WITH (KEY_STORE_PROVIDER_NAME = {}, KEY_PATH = {}{enclave});",
+                    quote(&master),
+                    text_literal(&r.text("provider")),
+                    text_literal(&r.text("path"))
+                );
+                masters.push((master.clone(), sql));
+            }
+            let (algorithm, value) = (r.text("algorithm"), r.text("value"));
+            let value = format!("(COLUMN_MASTER_KEY = {}, ALGORITHM = '{algorithm}', ENCRYPTED_VALUE = {value})", quote(&master));
+            match values.iter_mut().find(|v| v.0 == key) {
+                Some(v) => v.1.push(value),
+                None => values.push((key, vec![value])),
+            }
+        }
+        let keys = values.into_iter().map(|(name, v)| {
+            let sql = format!("CREATE COLUMN ENCRYPTION KEY {} WITH VALUES {};", quote(&name), v.join(", "));
+            (name, sql)
+        });
+        Ok((masters, keys.collect()))
+    }
+
     /// Partition functions and schemes that the tables use.
     async fn partitions_to(&self, database: &str, order: &[Object], out: &mut Script) -> Result<(), Error> {
         let tables: HashSet<i32> = order.iter().map(|o| o.id).collect();
@@ -491,7 +549,15 @@ impl Server {
 
     /// The rows of a table as INSERT statements of up to 1000 rows.
     async fn data_to(&self, database: &str, d: &crate::Details, out: &mut (dyn Write + Send), progress: &Progress) -> Result<(), Error> {
-        let columns: Vec<_> = d.columns.iter().filter(|c| !c.automatic || c.identity.is_some()).collect();
+        if d.table.graph == Some(Graph::Edge) {
+            // They point to rows by numbers that are others in another database.
+            return out.write_all(format!("-- not scripted: the rows of the edges {}\n", d.quoted()).as_bytes()).map_err(Error::Disk);
+        }
+        for c in d.columns.iter().filter(|c| c.encrypted.is_some()) {
+            let note = format!("-- not scripted: the values of {}, because they are encrypted\n", c.name.replace(['\r', '\n'], " "));
+            out.write_all(note.as_bytes()).map_err(Error::Disk)?;
+        }
+        let columns: Vec<_> = d.columns.iter().filter(|c| (!c.automatic || c.identity.is_some()) && c.encrypted.is_none()).collect();
         if columns.is_empty() {
             return Ok(());
         }
@@ -521,6 +587,13 @@ impl Server {
         }
         Ok(())
     }
+}
+
+/// Names and statements.
+type Named = Vec<(String, String)>;
+
+pub(crate) fn is_made(made: &HashSet<i32>, o: &Object) -> bool {
+    matches!(o.kind, Kind::Table | Kind::View) && made.contains(&o.id)
 }
 
 #[derive(PartialEq, Eq)]
@@ -609,12 +682,15 @@ fn guarded_drop(o: &Object) -> String {
     format!("IF {test} {}", Server::drop_object(o))
 }
 
-/// Drops the foreign keys that point to a table, and stops its history.
+/// Drops the foreign keys that point to a table, and stops its history. That of a
+/// ledger cannot be stopped, and need not be. Servers without ledgers find the name of
+/// that column in `old`.
 const DROP_KEYS: &str = "\
 DECLARE @sql nvarchar(max) = N'';
 SELECT @sql += N'ALTER TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(parent_object_id)) + N'.' + QUOTENAME(OBJECT_NAME(parent_object_id)) \
     + N' DROP CONSTRAINT ' + QUOTENAME(name) + N';' FROM sys.foreign_keys WHERE referenced_object_id = OBJECT_ID($name);
-IF OBJECTPROPERTY(OBJECT_ID($name), 'TableTemporalType') = 2 SET @sql += N'ALTER TABLE ' + $name + N' SET (SYSTEM_VERSIONING = OFF);';
+IF OBJECTPROPERTY(OBJECT_ID($name), 'TableTemporalType') = 2 AND EXISTS (SELECT 1 FROM (SELECT 0 AS ledger_type) old \
+    CROSS APPLY (SELECT ledger_type AS l FROM sys.tables t WHERE t.object_id = OBJECT_ID($name)) x WHERE x.l = 0) SET @sql += N'ALTER TABLE ' + $name + N' SET (SYSTEM_VERSIONING = OFF);';
 EXEC(@sql);";
 
 const MODULE: &str = "\
@@ -665,6 +741,21 @@ SELECT u.object_id, s.name AS schema_name, x.name, CONVERT(nvarchar(max), XML_SC
 FROM (SELECT object_id, xml_collection_id FROM sys.all_columns UNION SELECT object_id, xml_collection_id FROM sys.parameters) u
 JOIN sys.xml_schema_collections x ON x.xml_collection_id = u.xml_collection_id JOIN sys.schemas s ON s.schema_id = x.schema_id
 WHERE s.name <> 'sys' ORDER BY s.name, x.name;";
+
+const LEDGER: &str = "\
+{?database_ledger_transactions|SELECT t.object_id AS id FROM sys.tables t WHERE t.ledger_type = 1 OR t.is_dropped_ledger_table = 1 \
+UNION SELECT t.ledger_view_id FROM sys.tables t WHERE t.ledger_view_id IS NOT NULL|SELECT 0 AS id WHERE 1 = 0};";
+
+/// On older servers, names that a view does not have are found in `old`.
+const ENCRYPTION_KEYS: &str = "\
+{?column_encryption_keys|SELECT c.object_id, k.name, m.name AS master, v.encryption_algorithm_name AS algorithm, \
+    CONVERT(varchar(max), v.encrypted_value, 1) AS value, m.key_store_provider_name AS provider, m.key_path AS path, \
+    (SELECT CASE WHEN allow_enclave_computations = 1 THEN CONVERT(varchar(max), signature, 1) END \
+        FROM sys.column_master_keys x WHERE x.column_master_key_id = m.column_master_key_id) AS signature
+FROM sys.columns c JOIN sys.column_encryption_keys k ON k.column_encryption_key_id = c.column_encryption_key_id \
+JOIN sys.column_encryption_key_values v ON v.column_encryption_key_id = k.column_encryption_key_id \
+JOIN sys.column_master_keys m ON m.column_master_key_id = v.column_master_key_id \
+CROSS JOIN (SELECT 0 AS allow_enclave_computations, 0x AS signature) old ORDER BY k.name, m.name, c.object_id|SELECT 0 AS object_id WHERE 1 = 0};";
 
 const SYNONYM: &str = "SELECT base_object_name AS target FROM sys.synonyms WHERE object_id = @id;";
 

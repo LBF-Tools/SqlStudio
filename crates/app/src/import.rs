@@ -282,7 +282,7 @@ impl ImportForm {
             }
             _ => return,
         };
-        let fillable: Vec<&TableColumn> = columns.iter().filter(|c| !c.identity).collect();
+        let fillable: Vec<&TableColumn> = columns.iter().filter(|c| !c.identity && !c.encrypted).collect();
         let by_place = if self.lines.len() == columns.len() {
             Some(columns.iter().collect())
         } else if self.lines.len() == fillable.len() {
@@ -297,7 +297,7 @@ impl ImportForm {
                 by_place.as_ref().map(|p| p[i])
             };
             // Numbers of the server's own are only taken when somebody wants that.
-            l.take = found.is_some_and(|t| !t.identity);
+            l.take = found.is_some_and(|t| !t.identity && !t.encrypted);
             let name = found.map_or(c.name.clone(), |t| t.name.clone());
             l.name.update(cx, |i, cx| i.set_value(name, window, cx));
         }
@@ -360,13 +360,17 @@ impl ImportForm {
             let c = self
                 .column_of(l, cx)
                 .ok_or_else(|| format!("{schema}.{table} has no column {name}. Enter another one, or leave it out."))?;
+            if c.encrypted {
+                return Err(format!("{} is encrypted. Only a program that has its key can fill it, so leave it out.", c.name));
+            }
             Ok(Some(ImportColumn { name: c.name.clone(), ty: c.ty.clone(), nullable: c.nullable, identity: c.identity }))
         };
         let columns = self.lines.iter().map(one).collect::<Result<Vec<_>, _>>()?;
         if let Goal::Existing(all) = &self.goal {
             let filled = |c: &TableColumn| columns.iter().flatten().any(|f| f.name == c.name);
             if let Some(c) = all.iter().find(|c| !c.nullable && !c.identity && !c.has_default && !filled(c)) {
-                return Err(format!("{} needs a value, and nothing in the file goes there.", c.name));
+                let why = if c.encrypted { "only a program that has its key can give it one" } else { "nothing in the file goes there" };
+                return Err(format!("{} needs a value, and {why}.", c.name));
             }
         }
         for (c, f) in columns.iter().zip(&scan.columns) {
@@ -452,8 +456,11 @@ impl ImportForm {
         let known = self.column_of(l, cx);
         let ty = match &self.goal {
             Goal::Existing(_) => {
-                let text =
-                    known.map_or("no such column".to_string(), |t| if t.identity { format!("{}, identity", t.ty) } else { t.ty.clone() });
+                let text = known.map_or("no such column".to_string(), |t| match () {
+                    () if t.encrypted => format!("{}, encrypted", t.ty),
+                    () if t.identity => format!("{}, identity", t.ty),
+                    () => t.ty.clone(),
+                });
                 let color = if known.is_none() && l.take { danger } else { muted };
                 div().truncate().text_color(color).child(text).into_any_element()
             }

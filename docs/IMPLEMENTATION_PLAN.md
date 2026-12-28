@@ -447,7 +447,9 @@ Not checked yet:
 - [x] A file of 2 GB with 19 million rows: 5 s to read it for the types and 57 s to import it, 23 MB of memory, a log of 200 MB
 - [x] A server on another computer: SQL Server 2025 Developer, over the network and with a SQL login
 - [x] Temporal tables
-- [ ] Always Encrypted and memory-optimized tables
+- [x] Always Encrypted: such a column is marked and left out, and the dialog says why
+- [ ] Memory-optimized tables
+- [ ] Always Encrypted with a real key. The tests use keys that open nothing, so the encrypted values are all NULL
 - [ ] The file dialog. The test gives it the path
 
 ### After 1.0: SQLCMD mode, several servers and statistics
@@ -600,6 +602,9 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | Scripts create encrypted columns, graph tables and ledger tables as what they are. Before, they made ordinary ones of them with a note at the end, so an encrypted column would have been readable by everybody. The keys of Always Encrypted come along, guarded by `IF NOT EXISTS`: the server only knows where a key is kept, not the key. If the login may not see a key, the script fails instead of leaving the encryption out |
+| 2026-12-28 | Views and histories that the server makes for ledger tables are neither scripted nor compared. Nobody but the server can make them, and their names differ in every database |
+| 2026-12-28 | A name in a subquery that `sys.columns` does not have is looked for further out. So one query asks for columns that only newer servers have, with a default beside it, where the placeholders of `meta` cannot be used. No `MAX` around such a name: it would belong to the outer query |
 | 2026-12-28 | The installer has an ID of its own. It had that of the data folder, so the program went into the same folder, and installing or uninstalling deleted all saved connections and the history. Found when it was run for the first time |
 | 2026-12-28 | Whoever grants something to themselves, to `sa` or to `dbo` gets no error from the server but only a message, 4624. It counts as a refusal here |
 | 2026-12-28 | The user agreed to download `SqlPackage` for building and testing this. It lies in `target/tools` and is not in the repository. Everybody who uses the app is asked for themselves |

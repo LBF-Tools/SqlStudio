@@ -30,6 +30,8 @@ pub struct Field {
     /// The server fills it in: identity, computed, rowversion and the like.
     pub automatic: bool,
     pub default: bool,
+    /// Always Encrypted: only a program that has the key can write it.
+    pub encrypted: bool,
     collation: String,
 }
 
@@ -60,7 +62,7 @@ impl Table {
 
     async fn ask(c: &mut Connection, id: i32, cancel: &Cancel) -> Result<Self, Error> {
         // With a parameter the server keeps the plan for the next table.
-        let sql = format!("EXEC sys.sp_executesql N'{}', N'@id int', @id = {id}", TABLE.replace('\'', "''"));
+        let sql = format!("EXEC sys.sp_executesql N'{}', N'@id int', @id = {id}", Self::query().replace('\'', "''"));
         let sets = sets(c.run_quietly(&sql, cancel).await?);
         let [name, columns, keys, triggers, cascades] = sets.as_slice() else {
             return Err(Error::Connection("The server did not describe the table.".into()));
@@ -81,6 +83,7 @@ impl Table {
                 automatic: yes(&r[2]),
                 default: yes(&r[3]),
                 collation: r[4].clone(),
+                encrypted: yes(&r[5]),
                 name: r[0].clone(),
             })
             .collect::<Vec<_>>();
@@ -104,17 +107,28 @@ impl Table {
         })
     }
 
+    /// Asks about the table `@id`. For tests as well.
+    #[doc(hidden)]
+    pub fn query() -> String {
+        TABLE.replace("$OLD", OLD).replace("$EXTRA", EXTRA)
+    }
+
     /// Why nothing here can be edited, if that is so.
     pub fn read_only(&self) -> Option<&'static str> {
         self.key.is_empty().then_some(
-            "This table has no primary key and no unique index without NULLs, so its rows cannot be told apart. They can only be read.",
+            "This table has no primary key and no unique index without NULLs, or it is encrypted, so its rows cannot be told apart. They can only be read.",
         )
     }
 
     /// Why a column cannot be edited, if that is so.
     pub fn locked(&self, column: usize, c: &Column) -> Option<&'static str> {
-        self.read_only()
-            .or_else(|| if self.fields[column].automatic { Some("The server fills in this column.") } else { value::read_only(c) })
+        let f = &self.fields[column];
+        let own = match () {
+            () if f.encrypted => Some("This column is encrypted. Only a program that has its key can change it."),
+            () if f.automatic => Some("The server fills in this column."),
+            () => value::read_only(c),
+        };
+        self.read_only().or(own)
     }
 
     pub(crate) fn columns(&self) -> String {
@@ -162,15 +176,24 @@ impl Table {
 const TABLE: &str = "\
 SELECT s.name, o.name FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.object_id = @id;
 SELECT c.name, CAST(c.is_nullable AS int), CASE WHEN c.is_identity = 1 OR c.is_computed = 1 OR c.system_type_id = 189 OR c.is_column_set = 1 \
-    OR COLUMNPROPERTY(c.object_id, c.name, 'GeneratedAlwaysType') > 0 THEN 1 ELSE 0 END, CASE WHEN c.default_object_id <> 0 THEN 1 ELSE 0 END, ISNULL(c.collation_name, '')
-FROM sys.columns c WHERE c.object_id = @id ORDER BY c.column_id;
+    OR COLUMNPROPERTY(c.object_id, c.name, 'GeneratedAlwaysType') > 0 THEN 1 ELSE 0 END, CASE WHEN c.default_object_id <> 0 THEN 1 ELSE 0 END, ISNULL(c.collation_name, ''), \
+    CASE WHEN x.encrypted > 0 THEN 1 ELSE 0 END
+FROM sys.columns c CROSS JOIN $OLD CROSS APPLY $EXTRA x WHERE c.object_id = @id AND x.graph = 0 ORDER BY c.column_id;
 SELECT i.index_id, c.name FROM sys.indexes i JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id AND k.key_ordinal > 0 \
-    JOIN sys.columns c ON c.object_id = k.object_id AND c.column_id = k.column_id
-WHERE i.object_id = @id AND i.is_unique = 1 AND i.has_filter = 0 AND i.is_disabled = 0 AND i.is_hypothetical = 0 AND i.type IN (1, 2, 7)
+    JOIN sys.columns c ON c.object_id = k.object_id AND c.column_id = k.column_id CROSS JOIN $OLD CROSS APPLY $EXTRA x
+WHERE i.object_id = @id AND i.is_unique = 1 AND x.graph = 0 AND NOT EXISTS (SELECT 1 FROM sys.index_columns m JOIN sys.columns c \
+    ON c.object_id = m.object_id AND c.column_id = m.column_id CROSS APPLY $EXTRA y WHERE m.object_id = i.object_id AND m.index_id = i.index_id \
+    AND m.key_ordinal > 0 AND y.encrypted > 0) AND i.has_filter = 0 AND i.is_disabled = 0 AND i.is_hypothetical = 0 AND i.type IN (1, 2, 7)
 ORDER BY i.is_primary_key DESC, (SELECT COUNT(*) FROM sys.index_columns n WHERE n.object_id = i.object_id AND n.index_id = i.index_id AND n.key_ordinal > 0), i.index_id, k.key_ordinal;
 SELECT t.name FROM sys.triggers t WHERE t.parent_id = @id AND t.is_disabled = 0 ORDER BY t.name;
 SELECT s.name + '.' + t.name FROM sys.foreign_keys k JOIN sys.tables t ON t.object_id = k.parent_object_id JOIN sys.schemas s ON s.schema_id = t.schema_id
 WHERE k.referenced_object_id = @id AND k.delete_referential_action <> 0 GROUP BY s.name, t.name ORDER BY 1;";
+
+/// What older servers do not know about a column. A name that `sys.columns` lacks is
+/// looked for further out, and found in `OLD`.
+const OLD: &str = "(SELECT 0 AS encryption_type, 0 AS graph_type) old";
+const EXTRA: &str = "(SELECT ISNULL(encryption_type, 0) AS encrypted, ISNULL(graph_type, 0) AS graph FROM sys.columns e \
+    WHERE e.object_id = c.object_id AND e.column_id = c.column_id)";
 
 /// A connection for one task, so that nothing left over from another one can
 /// get in its way.

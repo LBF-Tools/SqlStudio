@@ -4,7 +4,7 @@
 //! that nobody takes an incomplete script for a complete one.
 
 use crate::catalog::Object;
-use crate::details::{Check, Compression, Details, ForeignKey, Index, IndexKind, Space};
+use crate::details::{Check, Compression, Details, ForeignKey, Graph, Index, IndexKind, Space};
 use crate::rows::{quote, text_literal};
 use std::fmt::Write as _;
 use tsql::{Kind as Token, lex};
@@ -158,6 +158,11 @@ impl Details {
             if let Some(name) = &c.collation {
                 let _ = write!(l, " COLLATE {name}");
             }
+            if let Some(e) = &c.encrypted {
+                let kind = if e.deterministic { "DETERMINISTIC" } else { "RANDOMIZED" };
+                let (key, algorithm) = (quote(&e.key), &e.algorithm);
+                let _ = write!(l, " ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY = {key}, ENCRYPTION_TYPE = {kind}, ALGORITHM = '{algorithm}')");
+            }
             if c.column_set {
                 l.push_str(" COLUMN_SET FOR ALL_SPARSE_COLUMNS");
             }
@@ -199,7 +204,14 @@ impl Details {
         }
         let keys = self.indexes.iter().filter(|i| i.kind != IndexKind::Index);
         lines.extend(keys.map(|i| format!("{}{}{}", named(&i.name, i.unnamed && !i.disabled), key(i), index_on(i, &self.table.space))));
-        let mut sql = format!("CREATE TABLE {} (\n    {}\n){}", self.quoted(), lines.join(",\n    "), on(&self.table.space));
+        let graph = match self.table.graph {
+            Some(Graph::Node) => " AS NODE",
+            Some(Graph::Edge) => " AS EDGE",
+            None => "",
+        };
+        // An edge can do without columns of its own.
+        let lines = if lines.is_empty() { String::new() } else { format!(" (\n    {}\n)", lines.join(",\n    ")) };
+        let mut sql = format!("CREATE TABLE {}{lines}{graph}{}", self.quoted(), on(&self.table.space));
         if let Some(g) = &self.table.large_values {
             let _ = write!(sql, " TEXTIMAGE_ON {}", quote(g));
         }
@@ -207,6 +219,14 @@ impl Details {
         if let Some(t) = self.table.temporal.as_ref().filter(|t| !t.history.is_empty()) {
             let keep = t.retention.as_ref().map(|r| format!(", HISTORY_RETENTION_PERIOD = {r}")).unwrap_or_default();
             options.push(format!("SYSTEM_VERSIONING = ON (HISTORY_TABLE = {}{keep})", t.history));
+        }
+        if let Some(l) = &self.table.ledger {
+            if !l.append_only && self.table.temporal.is_none() {
+                let history = if l.history.is_empty() { String::new() } else { format!(" (HISTORY_TABLE = {})", l.history) };
+                options.push(format!("SYSTEM_VERSIONING = ON{history}"));
+            }
+            let append = if l.append_only { ", APPEND_ONLY = ON" } else { "" };
+            options.push(format!("LEDGER = ON (LEDGER_VIEW = {}{append})", l.view));
         }
         if !options.is_empty() {
             let _ = write!(sql, "\nWITH ({})", options.join(", "));
@@ -333,7 +353,13 @@ impl Details {
     // ---- Statements to start from ----------------------------------------------
 
     pub fn select_top(&self, rows: u32) -> String {
-        let columns: Vec<String> = self.columns.iter().filter(|c| !c.column_set).map(|c| quote(&c.name)).collect();
+        let graph: &[&str] = match self.table.graph {
+            Some(Graph::Node) => &["$node_id"],
+            Some(Graph::Edge) => &["$edge_id", "$from_id", "$to_id"],
+            None => &[],
+        };
+        let columns = self.columns.iter().filter(|c| !c.column_set).map(|c| quote(&c.name));
+        let columns: Vec<String> = graph.iter().map(ToString::to_string).chain(columns).collect();
         format!("SELECT TOP ({rows})\n    {}\nFROM {};", columns.join(",\n    "), self.quoted())
     }
 
@@ -341,8 +367,12 @@ impl Details {
     /// statement is not valid, so it cannot run by accident.
     pub fn insert(&self) -> String {
         let columns: Vec<_> = self.columns.iter().filter(|c| !c.automatic).collect();
-        let names: Vec<String> = columns.iter().map(|c| quote(&c.name)).collect();
-        let values: Vec<String> = columns.iter().map(|c| format!("/* {}, {} */", c.name, c.type_name)).collect();
+        let mut names: Vec<String> = columns.iter().map(|c| quote(&c.name)).collect();
+        let mut values: Vec<String> = columns.iter().map(|c| format!("/* {}, {} */", c.name, c.type_name)).collect();
+        if self.table.graph == Some(Graph::Edge) {
+            names.splice(0..0, ["$from_id".into(), "$to_id".into()]);
+            values.splice(0..0, ["/* $node_id of a row */".into(), "/* $node_id of another */".into()]);
+        }
         format!("INSERT INTO {} (\n    {}\n)\nVALUES (\n    {}\n);", self.quoted(), names.join(",\n    "), values.join(",\n    "))
     }
 
