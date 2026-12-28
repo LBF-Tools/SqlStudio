@@ -12,6 +12,10 @@ struct Db {
 
 fn options() -> Options {
     let mut o = Options::new(std::env::var("TEST_SQL_SERVER").unwrap_or(r"(localdb)\SqlStudioDev".into()));
+    // Another server may want a login. It is never written down here.
+    if let (Ok(user), Ok(password)) = (std::env::var("TEST_SQL_USER"), std::env::var("TEST_SQL_PASSWORD")) {
+        o.auth = tds::Auth::Sql { user, password };
+    }
     o.database = "tempdb".into();
     o.encryption = Encryption::Optional;
     o.connect_timeout = 60;

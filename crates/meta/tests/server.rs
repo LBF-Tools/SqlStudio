@@ -10,6 +10,10 @@ use tds::{Cancel, Connection, Encryption, Event, Options};
 
 fn options(database: &str) -> Options {
     let mut o = Options::new(std::env::var("TEST_SQL_SERVER").unwrap_or(r"(localdb)\SqlStudioDev".into()));
+    // Another server may want a login. It is never written down here.
+    if let (Ok(user), Ok(password)) = (std::env::var("TEST_SQL_USER"), std::env::var("TEST_SQL_PASSWORD")) {
+        o.auth = tds::Auth::Sql { user, password };
+    }
     (o.database, o.encryption, o.connect_timeout) = (database.into(), Encryption::Optional, 60);
     o
 }

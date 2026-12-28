@@ -348,7 +348,7 @@ Left out on purpose:
 ### M7: release 1.0
 
 - [x] An icon, in the program, the window, the taskbar and the installer
-- [ ] Final name and app ID (**user decision**; each has one place, see docs/RELEASE.md)
+- [ ] Final name (**user decision** on 2026-12-28: SqlStudio stays for now). The app ID is neutral and can stay whatever the name becomes
 - [x] Import connections from `.regsrvr`, Azure Data Studio and VS Code, without passwords
 - [x] Velopack installer and updates (`cargo xtask package`)
 - [ ] Code signing (**user decision**, needs a certificate; unsigned installers trigger SmartScreen) and a place to publish updates
@@ -442,7 +442,7 @@ Not checked yet:
 Not checked yet:
 
 - [x] A file of 2 GB with 19 million rows: 5 s to read it for the types and 57 s to import it, 23 MB of memory, a log of 200 MB
-- [ ] A server on another computer
+- [x] A server on another computer: SQL Server 2025 Developer, over the network and with a SQL login
 - [x] Temporal tables
 - [ ] Always Encrypted and memory-optimized tables
 - [ ] The file dialog. The test gives it the path
@@ -533,6 +533,7 @@ Not checked yet:
 Not checked yet:
 
 - [x] A database where `item` and `Item` are two tables. They were taken for one at first; now the very same name counts first
+- [x] A server on another computer. The script for changed tables was run there too
 - [ ] Two servers of different versions
 
 ### After 1.0: DACPAC and BACPAC
