@@ -182,6 +182,52 @@ impl Drop for Forward {
 
 type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// What a connection did since it was made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Work {
+    /// Requests, each with one answer.
+    pub requests: u64,
+    /// Rows that arrived.
+    pub rows: u64,
+    /// Rows that were changed, as far as the server says it.
+    pub changed: u64,
+    pub packets_sent: u64,
+    pub packets_received: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    /// Time spent waiting for the server and the network.
+    pub waited: Duration,
+}
+
+impl Work {
+    /// What was added after `before`.
+    pub fn since(&self, before: &Self) -> Self {
+        Self {
+            requests: self.requests - before.requests,
+            rows: self.rows - before.rows,
+            changed: self.changed - before.changed,
+            packets_sent: self.packets_sent - before.packets_sent,
+            packets_received: self.packets_received - before.packets_received,
+            bytes_sent: self.bytes_sent - before.bytes_sent,
+            bytes_received: self.bytes_received - before.bytes_received,
+            waited: self.waited - before.waited,
+        }
+    }
+}
+
+impl std::ops::AddAssign for Work {
+    fn add_assign(&mut self, more: Self) {
+        self.requests += more.requests;
+        self.rows += more.rows;
+        self.changed += more.changed;
+        self.packets_sent += more.packets_sent;
+        self.packets_received += more.packets_received;
+        self.bytes_sent += more.bytes_sent;
+        self.bytes_received += more.bytes_received;
+        self.waited += more.waited;
+    }
+}
+
 /// One dedicated, never pooled session.
 pub struct Connection {
     client: TdsClient,
@@ -191,6 +237,8 @@ pub struct Connection {
     /// When the current batch had been sent.
     sent: watch::Sender<Option<Instant>>,
     number: i32,
+    /// Without the traffic, which the driver counts.
+    work: Work,
 }
 
 impl Connection {
@@ -259,13 +307,25 @@ impl Connection {
         client.set_sent_listener(Some(SentListener::new(move || {
             s.send_replace(Some(Instant::now()));
         })));
-        let mut c = Self { client, emit, quiet, sent, number: 0 };
+        let mut c = Self { client, emit, quiet, sent, number: 0, work: Work::default() };
         // The number comes with the settings, so it costs no time of its own.
         let settings = format!("{SESSION_SETTINGS} SET ARITHABORT {}; SELECT @@SPID;", if o.like_application { "OFF" } else { "ON" });
         let answer = c.run_quietly(&settings, cancel).await?;
         let number = answer.iter().find_map(|e| if let Event::Results(s) = e { s.full_text(0, 0).ok().flatten() } else { None });
         c.number = number.and_then(|n| n.parse().ok()).unwrap_or(0);
         Ok(c)
+    }
+
+    /// Everything it did so far.
+    pub fn work(&self) -> Work {
+        let t = self.client.traffic();
+        Work {
+            packets_sent: t.packets_sent,
+            packets_received: t.packets_received,
+            bytes_sent: t.bytes_sent,
+            bytes_received: t.bytes_received,
+            ..self.work
+        }
     }
 
     /// The server's number for this session.
@@ -308,19 +368,25 @@ impl Connection {
         let wait = EARLIEST_CANCEL + Duration::from_millis((sql.len() / BYTES_PER_MILLISECOND) as u64);
         let cancel = cancel.forward(Some((self.sent.subscribe(), wait)));
         let options = ExecuteOptions { cancel: Some(&cancel.handle), on_error: BatchErrorMode::Continue, ..Default::default() };
+        self.work.requests += 1;
+        let asked = Instant::now();
         let mut next = self.client.execute(sql.into(), options).await;
+        self.work.waited += asked.elapsed();
         loop {
             match next {
                 Ok(StatementResult::End) => return Ok(()),
                 Ok(StatementResult::NoRows { rows_affected }) => {
                     if let Some(n) = rows_affected {
+                        self.work.changed += n;
                         (self.emit)(Event::RowsAffected(n));
                     }
                 }
                 Ok(StatementResult::Rows) => self.read_rows(storage).await?,
                 Err(e) => self.statement_error(e)?,
             }
+            let asked = Instant::now();
             next = self.client.advance().await;
+            self.work.waited += asked.elapsed();
         }
     }
 
@@ -360,7 +426,10 @@ impl Connection {
                         sink.publish().map_err(Error::Disk)?;
                         published = Instant::now();
                     }
-                    self.client.next_row_into(&mut sink).await
+                    let asked = Instant::now();
+                    let row = self.client.next_row_into(&mut sink).await;
+                    self.work.waited += asked.elapsed();
+                    row
                 }
                 Err(e) => Err(e),
             };
@@ -374,6 +443,7 @@ impl Connection {
             }
         };
         drop(sink); // publishes the last rows and marks the set finished
+        self.work.rows += set.rows();
         if let Some(e) = failed {
             return self.statement_error(e);
         }

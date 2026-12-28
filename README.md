@@ -27,6 +27,7 @@ SSMS does far more, and part of its size is what that needs. SqlStudio does not 
 - **Look at execution plans**, estimated or actual, with the time of each operator by itself, the slowest ones first, warnings and missing indexes. `.sqlplan` files can be opened and saved.
 - **Find and script objects**: a tree, instant search over every name, and scripts for one object or many, in the right order and with data if you want.
 - **Edit rows** in the grid. You see the exact SQL before anything is sent, it runs in one transaction, and a row that somebody else changed in the meantime stops it.
+- **Run one script on many servers** at once and read the answers in one grid. Scripts written for `sqlcmd` run too, with `:setvar`, `:r`, `:connect` and `:on error`. Statistics show beside each other what the last ten runs cost.
 - **Import text files** such as CSV into a new or an existing table. Types are found from every row, not from a sample, and either all rows are imported or none.
 - **Find out why a query is slow**: watch its plan while it runs, list the queries of a database that took the most time (from Query Store), and compare two plans of a query.
 - **See what a server is doing**: its sessions, who holds up whom, their SQL, and a way to end one.

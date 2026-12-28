@@ -494,6 +494,15 @@ impl AnyTransport {
         }
     }
 
+    /// LOCAL PATCH (traffic)
+    pub(crate) fn traffic(&self) -> crate::connection::tds_client::Traffic {
+        match self {
+            Self::Network(transport) => transport.traffic,
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => Default::default(),
+        }
+    }
+
     pub(crate) fn connection_known_dead(&self) -> bool {
         match self {
             Self::Network(transport) => TdsTransport::connection_known_dead(transport),

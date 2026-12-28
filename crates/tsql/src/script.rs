@@ -272,6 +272,10 @@ pub fn name_at(src: &str, caret: usize) -> Option<&str> {
 
 /// The script with passwords replaced by `'***'`, so that it can be kept.
 pub fn redact(src: &str) -> String {
+    // A password there may look like anything, so those lines come first.
+    if let Some(clean) = crate::sqlcmd::redact(src) {
+        return redact(&clean);
+    }
     /// Words whose value, after `=` or not, is a secret.
     const SECRET: &[&str] = &["PASSWORD", "OLD_PASSWORD", "SECRET", "PWD", "@RMTPASSWORD", "@PASSWORD", "@PASSWD", "@NEW", "@OLD", "@PWD"];
     /// Procedures that take a password by position.

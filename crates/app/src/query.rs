@@ -12,7 +12,10 @@ use crate::grid::{Grid, GridEvent, grouped};
 use crate::highlight;
 use crate::plan_view::{Moment, PlanEvent, PlanView};
 use crate::row_editor::{RowEditor, RowsEvent};
+use crate::servers::{self, Target};
 use crate::shared::{Shared, kept};
+use crate::sqlcmd::{self, Other};
+use crate::statistics::{Cost, Costs};
 use crate::store_view::{StoreEvent, StoreView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
@@ -23,7 +26,7 @@ use local::{Entry, Script as File};
 use meta::{Definition, Mistake, Object, Server, Signature, World, definition, expand_star, signature};
 use plan::Plan;
 use results::{Area, Format, Job, ResultSet, View, write_excel};
-use session::{Engine, Info, Mode, Outcome, Script, Session, Update};
+use session::{Engine, Info, Many, Mode, Outcome, Script, Session, Step, Update};
 use std::cell::RefCell;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -31,7 +34,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tds::Error;
+use tds::{Error, Work};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tsql::RiskKind;
 
@@ -114,6 +117,7 @@ enum Pane {
     Results,
     Messages,
     Plan,
+    Statistics,
 }
 
 struct Line {
@@ -137,6 +141,31 @@ struct Help {
     wanted: bool,
     shown: Option<Signature>,
     work: Option<Task<()>>,
+}
+
+/// Something to run, and where.
+#[derive(Clone, Default)]
+struct Order {
+    script: Script,
+    /// Instead of the connection of the tab.
+    servers: Vec<Target>,
+    /// Servers that the script itself goes to.
+    others: Vec<Other>,
+}
+
+impl From<Script> for Order {
+    fn from(script: Script) -> Self {
+        Self { script, ..Self::default() }
+    }
+}
+
+impl Order {
+    /// Everything that is sent to a server.
+    fn sql(&self) -> String {
+        let Some(steps) = &self.script.steps else { return self.script.text.clone() };
+        let text = |s: &Step| if let Step::Run(p) = s { Some(p.text.clone()) } else { None };
+        steps.iter().filter_map(text).collect::<Vec<_>>().join("\nGO\n")
+    }
 }
 
 /// The script that is running, for the history.
@@ -208,7 +237,23 @@ pub struct QueryTab {
     stopping: Option<Instant>,
     outcome: Option<Outcome>,
     /// Waits for a connection.
-    queued: Option<Script>,
+    queued: Option<Order>,
+    /// The text is a script for `sqlcmd`.
+    pub sqlcmd: bool,
+    /// Files that it includes are being read.
+    preparing: Option<Task<()>>,
+    /// What runs has commands of `sqlcmd`, and nobody turned that on.
+    needs_sqlcmd: bool,
+    /// A run on several servers, with its number.
+    many: Option<(u64, Many)>,
+    /// The connections that were chosen for the last one.
+    servers: Vec<String>,
+    /// What the last runs cost, if somebody wants to know.
+    costs: Option<Costs>,
+    cost_grid: Option<Entity<Grid>>,
+    work: Work,
+    /// Messages that are errors.
+    errors: usize,
     /// The connection ended while nothing was running.
     went_away: bool,
     ran: Option<Ran>,
@@ -299,6 +344,15 @@ impl QueryTab {
             stopping: None,
             outcome: None,
             queued: None,
+            sqlcmd: false,
+            preparing: None,
+            needs_sqlcmd: false,
+            many: None,
+            servers: vec![],
+            costs: None,
+            cost_grid: None,
+            work: Work::default(),
+            errors: 0,
             went_away: false,
             ran: None,
             changes_objects: false,
@@ -460,7 +514,7 @@ impl QueryTab {
     /// Connects and then runs all of the text. For our own statements only,
     /// because nothing is asked first.
     pub fn connect_and_run(&mut self, login: Login, cx: &mut Context<Self>) {
-        self.queued = Some(self.selected(cx));
+        self.queued = Some(self.selected(cx).into());
         self.connect(login, cx);
     }
 
@@ -530,7 +584,8 @@ impl QueryTab {
     }
 
     fn receive(&mut self, number: u64, u: Update, cx: &mut Context<Self>) {
-        if self.session.is_some() && number == self.current {
+        let ours = self.session.is_some() && number == self.current;
+        if ours || self.many.as_ref().is_some_and(|m| m.0 == number) {
             self.apply(u, cx);
             return;
         }
@@ -546,9 +601,9 @@ impl QueryTab {
                 self.in_transaction = false;
                 let went_away = std::mem::take(&mut self.went_away);
                 cx.emit(TabEvent::Connected);
-                if let Some(script) = self.queued.take() {
+                if let Some(job) = self.queued.take() {
                     let again = self.outcome == Some(Outcome::Lost) || went_away;
-                    self.start(script, cx);
+                    self.start(job, cx);
                     if again {
                         self.say("Connected again. Temp tables, settings and open transactions from before are gone.", false, None);
                     }
@@ -584,10 +639,13 @@ impl QueryTab {
             Update::RowsAffected(n) => self.say(&format!("({n} {} affected)", if n == 1 { "row" } else { "rows" }), false, None),
             Update::Message(n) => {
                 let error = n.message.is_error();
+                self.errors += usize::from(error);
+                // Another file is not in the editor.
+                let goto = n.line.filter(|_| n.file.is_none());
                 if let Some(h) = n.heading() {
-                    self.say(&h, true, n.editor_line);
+                    self.say(&h, true, goto);
                 }
-                self.say(&n.message.text, error, n.editor_line);
+                self.say(&n.message.text, error, goto);
             }
             Update::State { database, in_transaction } => {
                 if self.database != database {
@@ -596,12 +654,17 @@ impl QueryTab {
                 }
                 self.in_transaction = in_transaction;
             }
-            Update::WentAway if self.status == Status::Running => {
+            Update::Statistics(w) => self.work = w,
+            Update::WentAway if self.status == Status::Running && self.many.is_none() => {
                 self.say("The connection was gone already, so nothing was run.", true, None);
                 self.finished(Outcome::Lost, Duration::ZERO, cx);
             }
             Update::WentAway => {
-                (self.session, self.status, self.went_away) = (None, Status::Offline, true);
+                (self.session, self.went_away) = (None, true);
+                // A run on other servers goes on.
+                if self.many.is_none() {
+                    self.status = Status::Offline;
+                }
                 let undone = if std::mem::take(&mut self.in_transaction) { " The server undoes the open transaction." } else { "" };
                 self.say(&format!("The connection was lost.{undone} Running a query connects again."), true, None);
             }
@@ -612,7 +675,8 @@ impl QueryTab {
     }
 
     fn finished(&mut self, outcome: Outcome, elapsed: Duration, cx: &mut Context<Self>) {
-        self.status = if outcome == Outcome::Lost { Status::Offline } else { Status::Ready };
+        self.many = None;
+        self.status = if outcome == Outcome::Lost || self.session.is_none() { Status::Offline } else { Status::Ready };
         self.elapsed = Some(elapsed);
         self.started = None;
         self.stopping = None;
@@ -645,6 +709,9 @@ impl QueryTab {
             Outcome::Completed if self.lines.borrow().is_empty() => self.say("Commands completed successfully.", false, None),
             _ => {}
         }
+        if self.needs_sqlcmd && outcome == Outcome::Errors {
+            self.say("This script has commands of sqlcmd, such as :setvar. For them, turn on SQLCMD mode in the menu Query.", false, None);
+        }
         if std::mem::take(&mut self.changes_objects) {
             cx.emit(TabEvent::ObjectsChanged);
         }
@@ -656,6 +723,12 @@ impl QueryTab {
         }
         if self.as_text {
             self.write_text(cx);
+        }
+        if outcome != Outcome::Lost
+            && let Some(c) = &mut self.costs
+        {
+            c.add(Cost { work: self.work, results: self.grids.len(), elapsed });
+            self.show_costs(cx);
         }
         if let Some(v) = &self.plan_view {
             v.update(cx, |v, cx| v.ended(cx));
@@ -838,7 +911,7 @@ impl QueryTab {
     fn selected(&self, cx: &App) -> Script {
         let e = self.editor.read(cx);
         let (text, range) = (e.text().to_string(), e.selected_range());
-        if range.is_empty() { Script { text, first_line: Some(0), mode: Mode::Run } } else { part(&text, range) }
+        if range.is_empty() { Script { text, first_line: Some(0), ..Script::default() } } else { part(&text, range) }
     }
 
     pub fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -867,7 +940,9 @@ impl QueryTab {
         let script = {
             let e = self.editor.read(cx);
             let text = e.text().to_string();
-            tsql::statement_at(&text, e.cursor()).map(|r| part(&text, r))
+            // A command belongs to no statement.
+            let at = if self.sqlcmd { tsql::sqlcmd::without_commands(&text) } else { text.clone() };
+            tsql::statement_at(&at, e.cursor()).map(|r| part(&text, r))
         };
         if let Some(s) = script {
             self.request(s, window, cx);
@@ -889,17 +964,96 @@ impl QueryTab {
         };
         let name = name.map(|n| format!("N'{}'", n.replace('\'', "''"))).unwrap_or_default();
         let text = sql.replace("{name}", &name).replace("{selection}", &selection);
-        self.request(Script { text, first_line: None, mode: Mode::Run }, window, cx);
+        self.request(Script { text, ..Script::default() }, window, cx);
     }
 
-    /// Runs a script, after a question if it would change more than was meant.
-    fn request(&mut self, script: Script, window: &mut Window, cx: &mut Context<Self>) {
+    /// Lets somebody choose servers, and runs the selection or everything there.
+    fn run_on_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let script = self.selected(cx);
         if matches!(self.status, Status::Running | Status::Connecting) || script.text.trim().is_empty() {
             return;
         }
-        let production = self.is_production();
+        let me = cx.entity().downgrade();
+        let then = move |servers: Vec<Target>, window: &mut Window, cx: &mut App| {
+            let _ = me.update(cx, |t, cx| {
+                t.servers = servers.iter().map(|s| s.1.profile.id.clone()).collect();
+                t.request(Order { servers, ..script.clone().into() }, window, cx);
+            });
+        };
+        if let Err(text) = servers::open(&self.servers, then, window, cx) {
+            cx.emit(TabEvent::Notice { text, error: false });
+        }
+    }
+
+    pub fn toggle_sqlcmd(&mut self, cx: &mut Context<Self>) {
+        self.sqlcmd = !self.sqlcmd;
+        // Its commands are no SQL, so they would all be underlined.
+        (self.checking, self.mistakes) = (None, vec![]);
+        self.underline(cx);
+        self.check_soon(cx);
+        cx.emit(TabEvent::Changed);
+        cx.notify();
+    }
+
+    /// Works a script for `sqlcmd` out, and then goes on with it. Files can be on
+    /// the network, so that happens in the background.
+    fn prepare(&mut self, mut job: Order, window: &mut Window, cx: &mut Context<Self>) {
+        let first_line = job.script.first_line.unwrap_or(0);
+        let r = sqlcmd::Request {
+            text: job.script.text.clone(),
+            first_line,
+            before: self.text(cx).split_inclusive('\n').take(first_line as usize).collect(),
+            file: self.file.as_ref().map(|f| f.path.clone()),
+            login: self.login.clone(),
+            database: self.database.clone(),
+            folder: cx.global::<Shared>().folder.clone(),
+        };
+        let work = cx.background_executor().spawn(async move { sqlcmd::prepare(&r) });
+        self.preparing = Some(cx.spawn_in(window, async move |this, cx| {
+            let done = work.await;
+            let _ = this.update_in(cx, |t, window, cx| {
+                t.preparing = None;
+                match done {
+                    Ok((steps, others)) => {
+                        (job.script.steps, job.others) = (Some(steps), others);
+                        t.request(job, window, cx);
+                    }
+                    Err(p) if t.status != Status::Running => {
+                        t.forget_run();
+                        (t.errors, t.outcome) = (1, Some(Outcome::Errors));
+                        let place = p.at.file.as_ref().map(|f| format!(" of {f}")).unwrap_or_default();
+                        let goto = p.at.file.is_none().then_some(p.at.line + 1);
+                        t.say(&format!("Line {}{place}", p.at.line + 1), true, goto);
+                        t.say(&p.text, true, goto);
+                        t.say("Nothing was run.", false, None);
+                        t.show(Pane::Messages);
+                        cx.emit(TabEvent::Changed);
+                        cx.notify();
+                    }
+                    Err(_) => {}
+                }
+            });
+        }));
+    }
+
+    /// Runs a script, after a question if it would change more than was meant.
+    fn request(&mut self, job: impl Into<Order>, window: &mut Window, cx: &mut Context<Self>) {
+        let job = job.into();
+        if matches!(self.status, Status::Running | Status::Connecting) || job.script.text.trim().is_empty() {
+            return;
+        }
+        // What we made ourselves has no such commands.
+        if self.sqlcmd && job.script.steps.is_none() && job.script.first_line.is_some() {
+            return self.prepare(job, window, cx);
+        }
+        let marked = |on: bool, name: &str| format!("{}{name}", if on { "PRODUCTION: " } else { "" });
+        let elsewhere =
+            job.servers.iter().map(|(name, l)| (l.profile.production, name)).chain(job.others.iter().map(|o| (o.production, &o.name)));
+        let elsewhere: Vec<(bool, String)> = elsewhere.map(|(p, n)| (p, marked(p, n))).collect();
+        let here = job.servers.is_empty();
+        let production = (here && self.is_production()) || elsewhere.iter().any(|e| e.0);
         let warn = Shared::settings(cx).warn_unsafe || production;
-        let risks: Vec<String> = if !script.mode.runs() || !warn { vec![] } else { tsql::risks(&script.text) }
+        let risks: Vec<String> = if !job.script.mode.runs() || !warn { vec![] } else { tsql::risks(&job.sql()) }
             .into_iter()
             .filter_map(|r| match r.kind {
                 RiskKind::UpdateAll => Some(format!("UPDATE {} has no WHERE, so it changes every row.", r.name)),
@@ -910,32 +1064,40 @@ impl QueryTab {
             })
             .collect();
         if risks.is_empty() {
-            self.go(script, cx);
+            self.go(job, cx);
             return;
         }
         const SHOWN: usize = 5;
         let server = self.login.as_ref().map(|l| l.profile.server.clone()).unwrap_or_default();
-        let place = format!("{}{server}, {}", if production { "PRODUCTION: " } else { "" }, self.database);
-        let mut lines = vec![place];
+        let mut lines = vec![];
+        if here {
+            lines.push(format!("{}, {}", marked(self.is_production(), &server), self.database));
+        }
+        lines.extend(elsewhere.iter().take(SHOWN).map(|e| e.1.clone()));
+        if elsewhere.len() > SHOWN {
+            let more = elsewhere[SHOWN..].iter().filter(|e| e.0).count();
+            let of_them = if more > 0 { format!(", {more} of them in PRODUCTION") } else { String::new() };
+            lines.push(format!("And {} more servers{of_them}.", elsewhere.len() - SHOWN));
+        }
         lines.extend(risks.iter().take(SHOWN).cloned());
         if risks.len() > SHOWN {
             lines.push(format!("And {} more.", risks.len() - SHOWN));
         }
         let me = cx.entity().downgrade();
         ask("Run this?", lines, "Run anyway", window, cx, move |_, cx| {
-            let _ = me.update(cx, |t, cx| t.go(script.clone(), cx));
+            let _ = me.update(cx, |t, cx| t.go(job.clone(), cx));
         });
     }
 
-    fn go(&mut self, script: Script, cx: &mut Context<Self>) {
+    fn go(&mut self, job: Order, cx: &mut Context<Self>) {
         if matches!(self.status, Status::Running | Status::Connecting) {
             return;
         }
-        if self.session.is_some() {
-            self.start(script, cx);
+        if self.session.is_some() || !job.servers.is_empty() {
+            self.start(job, cx);
             return;
         }
-        self.queued = Some(script);
+        self.queued = Some(job);
         match self.login.clone().filter(|l| !l.lacks_password()) {
             Some(login) => self.connect(login, cx),
             None => cx.emit(TabEvent::NeedsConnection),
@@ -947,43 +1109,44 @@ impl QueryTab {
         self.queued = None;
     }
 
-    fn start(&mut self, mut script: Script, cx: &mut Context<Self>) {
-        if script.mode == Mode::Run && self.actual_plan {
-            script.mode = Mode::RunWithPlan;
+    fn start(&mut self, mut job: Order, cx: &mut Context<Self>) {
+        let here = job.servers.is_empty();
+        if job.script.mode == Mode::Run && self.actual_plan && here {
+            job.script.mode = Mode::RunWithPlan;
         }
-        let (estimated, runs) = (script.mode == Mode::Estimate, script.mode.runs());
-        let ran = self.login.as_ref().filter(|l| !l.profile.no_history && script.mode.runs()).map(|l| Ran {
+        let (estimated, runs) = (job.script.mode == Mode::Estimate, job.script.mode.runs());
+        let secret = job.others.iter().any(|o| o.no_history) || job.servers.iter().any(|s| s.1.profile.no_history);
+        let place = if here {
+            self.login.as_ref().filter(|l| !l.profile.no_history).map(|l| (l.profile.server.clone(), self.database.clone()))
+        } else {
+            Some((job.servers.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", "), String::new()))
+        };
+        let ran = place.filter(|_| runs && !secret).map(|(server, database)| Ran {
             time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-            server: l.profile.server.clone(),
-            database: self.database.clone(),
-            sql: script.text.trim().into(),
+            server,
+            database,
+            sql: job.script.text.trim().into(),
         });
-        let changes_objects = script.mode.runs() && tsql::changes_objects(&script.text);
-        if !self.session.as_ref().is_some_and(|s| s.run(script)) {
+        // The tree shows the server of the tab, so only that one matters.
+        let changes_objects = runs && here && tsql::changes_objects(&job.sql());
+        self.needs_sqlcmd = job.script.steps.is_none() && job.script.first_line.is_some() && tsql::sqlcmd::has_commands(&job.script.text);
+        if !here {
+            let targets = job.servers.into_iter().map(|(name, login)| (name, login.options(""))).collect();
+            let (many, updates) = self.engine.run_on_many(targets, job.script, RESULT_MEMORY);
+            self.made += 1;
+            self.many = Some((self.made, many));
+            self.listen(self.made, updates, cx);
+        } else if !self.session.as_ref().is_some_and(|s| s.run(job.script)) {
             return;
         }
+        self.forget_run();
         self.changes_objects = changes_objects;
         self.ran = ran;
         self.estimated = estimated;
-        self.plan_texts.clear();
-        (self.plan_view, self.plan_events) = (None, None);
-        if self.pane == Pane::Plan {
-            self.pane = Pane::Messages;
-        }
-        self.grids.clear();
-        self.grid_events.clear();
-        self.grids_at.clear();
-        self.active_grid = 0;
-        if let Some(t) = &mut self.text_results {
-            (t.ready, t.work) = (false, None);
-        }
-        self.lines = Rc::default();
-        self.outcome = None;
-        self.elapsed = None;
         self.started = Some(Instant::now());
         self.status = Status::Running;
         self.show_results = true;
-        if self.live_plan && runs {
+        if self.live_plan && runs && here {
             self.watch_plan(cx);
         }
         cx.emit(TabEvent::Changed);
@@ -1008,6 +1171,26 @@ impl QueryTab {
             }
         })
         .detach();
+    }
+
+    /// Takes away what the last run left.
+    fn forget_run(&mut self) {
+        (self.errors, self.work) = (0, Work::default());
+        self.plan_texts.clear();
+        (self.plan_view, self.plan_events) = (None, None);
+        if matches!(self.pane, Pane::Plan | Pane::Statistics) {
+            self.pane = Pane::Messages;
+        }
+        self.grids.clear();
+        self.grid_events.clear();
+        self.grids_at.clear();
+        self.active_grid = 0;
+        if let Some(t) = &mut self.text_results {
+            (t.ready, t.work) = (false, None);
+        }
+        self.lines = Rc::default();
+        self.outcome = None;
+        self.elapsed = None;
     }
 
     /// Turns the plan of a running query on or off, also in the middle of one.
@@ -1082,7 +1265,21 @@ impl QueryTab {
         if let Some((job, _)) = &self.export {
             job.stop.store(true, Relaxed);
         }
-        let Some(s) = self.session.as_ref().filter(|_| self.status == Status::Running) else { return };
+        if self.status != Status::Running {
+            return;
+        }
+        if let Some((_, many)) = &self.many {
+            match self.stopping {
+                Some(asked) if asked.elapsed() >= PATIENCE => many.disconnect(),
+                Some(_) => {}
+                None => {
+                    many.cancel();
+                    self.stopping = Some(Instant::now());
+                }
+            }
+            return;
+        }
+        let Some(s) = &self.session else { return };
         match self.stopping {
             Some(asked) if asked.elapsed() >= PATIENCE => s.disconnect(),
             Some(_) => {}
@@ -1091,6 +1288,34 @@ impl QueryTab {
                 self.stopping = Some(Instant::now());
             }
         }
+    }
+
+    pub fn with_statistics(&self) -> bool {
+        self.costs.is_some()
+    }
+
+    /// Turned off and on again, it begins from nothing.
+    fn toggle_statistics(&mut self, cx: &mut Context<Self>) {
+        self.costs = if self.costs.is_some() { None } else { Some(Costs::default()) };
+        self.cost_grid = None;
+        if self.pane == Pane::Statistics {
+            self.pane = Pane::Messages;
+        }
+        cx.emit(TabEvent::Changed);
+        cx.notify();
+    }
+
+    fn show_costs(&mut self, cx: &mut Context<Self>) {
+        let Some(c) = &self.costs else { return };
+        let set = c.table();
+        let grid = cx.new(|cx| Grid::new(set, cx));
+        grid.update(cx, |g, cx| g.finished(cx));
+        self.cost_grid = Some(grid);
+    }
+
+    #[cfg(test)]
+    pub fn cost_grid(&self) -> Option<&Entity<Grid>> {
+        self.cost_grid.as_ref()
     }
 
     /// What the status bar says while a query runs.
@@ -1148,6 +1373,12 @@ impl QueryTab {
     #[cfg(test)]
     pub fn is_sorted(&self, cx: &App) -> bool {
         self.grids.first().is_some_and(|g| g.read(cx).view().is_arranged())
+    }
+
+    /// The first cell of every result.
+    #[cfg(test)]
+    pub fn grids_text(&self, cx: &App) -> Vec<String> {
+        self.grids.iter().map(|g| g.read(cx).set().full_text(0, 0).ok().flatten().unwrap_or_default()).collect()
     }
 
     pub fn first_result(&self, cx: &App) -> Option<Arc<ResultSet>> {
@@ -1327,7 +1558,7 @@ impl QueryTab {
 
     /// Asks the server about the syntax once nobody has typed for a moment.
     fn check_soon(&mut self, cx: &mut Context<Self>) {
-        let Some(server) = self.server.clone().filter(|_| Shared::settings(cx).check_syntax) else { return };
+        let Some(server) = self.server.clone().filter(|_| Shared::settings(cx).check_syntax && !self.sqlcmd) else { return };
         let (engine, revision) = (self.engine.clone(), self.revision);
         self.checking = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PAUSE).await;
@@ -1663,6 +1894,7 @@ impl QueryTab {
             Pane::Results => "results",
             Pane::Messages => "messages",
             Pane::Plan => "plan",
+            Pane::Statistics => "statistics",
         };
         let b = Button::new(id).label(label).small().on_click(cx.listener(move |t, _, _, cx| {
             t.show(pane);
@@ -1672,7 +1904,8 @@ impl QueryTab {
     }
 
     fn pass_to_grid(&self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(g) = self.grids.get(self.active_grid) {
+        let costs = self.cost_grid.as_ref().filter(|_| self.pane == Pane::Statistics);
+        if let Some(g) = costs.or(self.grids.get(self.active_grid)) {
             let focus = g.read(cx).focus_handle();
             focus.dispatch_action(action, window, cx);
         }
@@ -1682,6 +1915,8 @@ impl QueryTab {
         let in_editor = self.editor.read(cx).focus_handle(cx).contains_focused(window, cx);
         if !in_editor || !self.show_results {
             self.focus_editor(window, cx);
+        } else if let (Pane::Statistics, Some(g)) = (self.pane, &self.cost_grid) {
+            g.update(cx, |g, cx| g.focus(window, cx));
         } else if let (Pane::Plan, Some(v)) = (self.pane, &self.plan_view) {
             v.update(cx, |v, cx| v.focus(window, cx));
         } else if let (Pane::Results, true, Some(t)) = (self.pane, self.as_text, &self.text_results) {
@@ -1697,7 +1932,7 @@ impl QueryTab {
 /// A part of the editor's text, which knows its line.
 fn part(text: &str, range: std::ops::Range<usize>) -> Script {
     let first_line = text[..range.start].matches('\n').count() as u32;
-    Script { text: text[range].to_string(), first_line: Some(first_line), mode: Mode::Run }
+    Script { text: text[range].to_string(), first_line: Some(first_line), ..Script::default() }
 }
 
 /// Waits for the work or the timer, whichever is first.
@@ -1831,7 +2066,7 @@ impl Render for QueryTab {
             .on_drop(cx.listener(|t, d: &Dragged, window, cx| t.drop_text(d.0.to_string(), window, cx)))
             .child(self.editor_element(cx));
         let body = if self.show_results {
-            let errors = self.lines.borrow().iter().filter(|l| l.error && l.text.starts_with("Msg ")).count();
+            let errors = self.errors;
             let messages = if errors > 0 {
                 format!("Messages ({errors} {})", if errors == 1 { "error" } else { "errors" })
             } else {
@@ -1851,8 +2086,10 @@ impl Render for QueryTab {
                 .children(self.plan_view.clone().map(|v| {
                     let n = v.read(cx).len();
                     self.pane_button(Pane::Plan, if n > 1 { format!("Plan ({n})") } else { "Plan".into() }, cx)
-                }));
+                }))
+                .children(self.cost_grid.is_some().then(|| self.pane_button(Pane::Statistics, "Statistics".into(), cx)));
             let content = match (self.pane, &self.plan_view) {
+                (Pane::Statistics, _) => self.cost_grid.as_ref().map_or_else(|| self.messages(cx), |g| kept(g, window)),
                 (Pane::Results, _) => self.results(window, cx),
                 (Pane::Plan, Some(v)) => v.clone().into_any_element(),
                 _ => self.messages(cx),
@@ -1886,6 +2123,9 @@ impl Render for QueryTab {
             .on_action(cx.listener(|t, _: &LivePlan, _, cx| t.toggle_live_plan(cx)))
             .on_action(cx.listener(|t, _: &SavePlan, _, cx| t.save_plan(cx)))
             .on_action(cx.listener(|t, _: &ComparePlan, window, cx| t.compare_with_file(window, cx)))
+            .on_action(cx.listener(|t, _: &ClientStatistics, _, cx| t.toggle_statistics(cx)))
+            .on_action(cx.listener(|t, _: &SqlcmdMode, _, cx| t.toggle_sqlcmd(cx)))
+            .on_action(cx.listener(|t, _: &RunOnServers, window, cx| t.run_on_servers(window, cx)))
             .on_action(cx.listener(|t, s: &RunShortcut, window, cx| t.run_shortcut(&s.sql, window, cx)))
             .on_action(cx.listener(|t, _: &LikeApplication, _, cx| t.toggle_like_application(cx)))
             .on_action(cx.listener(|t, _: &Comment, window, cx| t.with_selection(edit::comment, window, cx)))

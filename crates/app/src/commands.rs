@@ -39,6 +39,9 @@ actions!(
         LivePlan,
         SavePlan,
         ComparePlan,
+        ClientStatistics,
+        SqlcmdMode,
+        RunOnServers,
         TopQueries,
         Stop,
         ChooseDatabase,
@@ -198,6 +201,9 @@ pub const COMMANDS: &[Command] = commands! {
         "live-plan" "Show the plan while it runs" LivePlan [];
         "save-plan" "Save the plan..." SavePlan [];
         "compare-plan" "Compare the plan with a file..." ComparePlan [];
+        "client-statistics" "Include statistics of the run" ClientStatistics ["alt-shift-s"];
+        "run-on-servers" "Run on several servers..." RunOnServers [] separate;
+        "sqlcmd-mode" "SQLCMD mode" SqlcmdMode [];
         "choose-database" "Change database..." ChooseDatabase ["ctrl-u"] separate;
         "like-application" "Run like my application (ARITHABORT OFF)" LikeApplication [];
     }

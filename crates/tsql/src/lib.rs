@@ -11,6 +11,7 @@ pub mod lexer;
 pub mod scope;
 pub mod script;
 pub mod split;
+pub mod sqlcmd;
 mod words;
 
 pub use classify::{Class, classify, classify_tokens};

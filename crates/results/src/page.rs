@@ -9,7 +9,7 @@ pub(crate) struct Page {
     pub columns: Vec<Data>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Data {
     /// One bit per row, set when the value is NULL.
     pub nulls: Vec<u64>,
@@ -18,7 +18,7 @@ pub(crate) struct Data {
     pub long: Vec<Long>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Values {
     I64(Vec<i64>),
     F64(Vec<f64>),

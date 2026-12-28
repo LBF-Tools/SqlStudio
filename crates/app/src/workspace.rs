@@ -1084,6 +1084,8 @@ impl Workspace {
             .when(t.like_application, |b| b.child(div().text_color(warning).child("Settings of an application")))
             .when(t.actual_plan, |b| b.child("With actual plan"))
             .when(t.live_plan, |b| b.child("With the plan while it runs"))
+            .when(t.with_statistics(), |b| b.child("With statistics"))
+            .when(t.sqlcmd, |b| b.child("SQLCMD mode"))
             .child(div().flex_1())
             .children(t.grid_status(cx))
             .children(t.row_count(cx).map(|n| format!("{} {}", crate::grid::grouped(n), if n == 1 { "row" } else { "rows" })))
@@ -3103,6 +3105,152 @@ mod tests {
         press("ctrl-w", cx);
         assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 1, "nothing to ask");
         drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn a_script_for_sqlcmd_runs(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let table = format!("dbo.sqlcmd_{}", std::process::id());
+        folder.file("clean.sql", &format!("DELETE {table}\n"));
+        folder.file("part.sql", "PRINT '$(what)'\nSELECT 1/0 AS x\n");
+        let (w, cx) = open_in(&folder, "", false, cx);
+        let script = ":setvar what \"from the file\"\nPRINT 'one'\nGO\n:r part.sql\nGO\nSELECT '$(what)' AS t";
+        // Without the mode, somebody has to be told about it.
+        run(&w, script, cx);
+        assert!(messages(&w, cx).last().unwrap().contains("turn on SQLCMD mode"), "{:?}", messages(&w, cx));
+        cx.dispatch_action(SqlcmdMode);
+        assert!(tab(&w, cx).read_with(cx, |t, _| t.sqlcmd));
+        // Nobody knows yet where the script is, so nothing of it runs.
+        run(&w, script, cx);
+        let said = messages(&w, cx);
+        assert_eq!((said[0].as_str(), said.last().unwrap().as_str()), ("Line 4", "Nothing was run."), "{said:?}");
+        assert!(said[1].contains("part.sql") && said[1].contains("not saved yet"), "{said:?}");
+        // Results as text have to live with that, too.
+        cx.dispatch_action(ResultsToText);
+        cx.dispatch_action(ResultsToGrid);
+        tab(&w, cx).update(cx, |t, _| t.file = Some(local::Script::new(folder.0.join("main.sql"))));
+        run(&w, script, cx);
+        let said = messages(&w, cx);
+        assert_eq!(said[..2], ["one", "from the file"]);
+        assert!(said[2].starts_with("Msg 8134, Level 16, State 1, Line 2 of ") && said[2].ends_with("part.sql"), "{said:?}");
+        let second = tab(&w, cx).read_with(cx, |t, cx| t.grids_text(cx));
+        assert_eq!(second, ["", "from the file"]);
+        // The last line alone, which needs the first one.
+        cx.simulate_keystrokes("ctrl-end shift-home f5");
+        wait(&w, cx, |w, cx| idle(w, cx) && w.tabs[0].read(cx).grids_text(cx) == ["from the file"]);
+        // The statement at the caret does not take the next file along.
+        set_text(&w, "SELECT 5 AS five\n:r part.sql", cx);
+        cx.simulate_keystrokes("ctrl-home ctrl-enter");
+        wait(&w, cx, |w, cx| idle(w, cx) && w.tabs[0].read(cx).grids_text(cx) == ["5"]);
+        assert_eq!(messages(&w, cx), ["(1 row affected)"]);
+        // What a file would do is asked about as well.
+        run(&w, &format!("SELECT 1 AS a INTO {table}"), cx);
+        for (key, left) in [("escape", "1"), ("tab enter", "0")] {
+            set_text(&w, ":r clean.sql", cx);
+            cx.simulate_keystrokes("f5");
+            wait_for_dialog(cx);
+            press(key, cx);
+            wait(&w, cx, |w, cx| left == "1" || idle(w, cx) && w.tabs[0].read(cx).message_text() == ["(1 row affected)"]);
+            run(&w, &format!("SELECT COUNT(*) FROM {table}"), cx);
+            assert_eq!(answer(&w, cx), left);
+        }
+        run(&w, &format!("DROP TABLE {table}"), cx);
+        // Another server, and one that is marked.
+        let ours = server().server;
+        run(&w, &format!(":connect {ours}\nPRINT DB_NAME()\nGO\n:connect {ours}\nPRINT 'again'"), cx);
+        let connecting = format!("Connecting to {ours}...");
+        assert_eq!(messages(&w, cx), [connecting.as_str(), "master", connecting.as_str(), "again"]);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.database.clone()), "tempdb", "the tab stays where it is");
+        tab(&w, cx).update(cx, |t, _| t.login.as_mut().unwrap().profile.production = true);
+        set_text(&w, &format!(":connect {ours}\nTRUNCATE TABLE dbo.nothing"), cx);
+        cx.simulate_keystrokes("f5");
+        wait_for_dialog(cx);
+        press("escape", cx);
+    }
+
+    #[gpui::test]
+    fn a_script_runs_on_several_servers(cx: &mut TestAppContext) {
+        use crate::servers::testing::form;
+        let folder = Folder::new();
+        let mut saved = profiles::Profiles::load(&folder.0).unwrap();
+        for (name, database, production) in [("Second", "msdb", false), ("First", "master", false)] {
+            let p = Profile { database: database.into(), name: name.into(), production, ..Profile::from_options(&server()) };
+            saved.remember(p, None).unwrap();
+        }
+        let (w, cx) = open_in(&folder, "SELECT DB_NAME() AS d\nSELECT 1/0 AS x", false, cx);
+        let go = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let button = cx.debug_bounds("servers-run").unwrap().center();
+            cx.simulate_click(button, Modifiers::none());
+            cx.run_until_parked();
+        };
+        cx.dispatch_action(RunOnServers);
+        assert!(dialog(cx));
+        // The connection of the tab was saved as well, under the name of the server.
+        let shown = |cx: &mut VisualTestContext| form().read_with(cx, |f, _| f.shown());
+        let all = shown(cx);
+        assert_eq!((all.len(), all.iter().filter(|l| ["First", "Second"].contains(&l.as_str())).count()), (3, 2), "{all:?}");
+        go(cx);
+        assert!(dialog(cx), "nothing is chosen");
+        form().update(cx, |f, cx| f.choose_all(cx));
+        go(cx);
+        assert!(!dialog(cx));
+        wait(&w, cx, idle);
+        tab(&w, cx).read_with(cx, |t, cx| {
+            let set = t.first_result(cx).unwrap();
+            let rows: Vec<String> = (0..set.rows()).map(|r| [0, 1].map(|c| set.full_text(r, c).unwrap().unwrap()).join(" ")).collect();
+            assert_eq!((rows.len(), t.outcome(), t.status), (3, Some(Outcome::Errors), Status::Ready), "{rows:?}");
+            assert!(rows.contains(&"First master".into()) && rows.contains(&"Second msdb".into()), "{rows:?}");
+        });
+        let said = messages(&w, cx);
+        assert_eq!(said.iter().filter(|l| l.starts_with("Msg 8134")).count(), 3, "{said:?}");
+        // The same ones are proposed again, and it can be stopped.
+        set_text(&w, "WAITFOR DELAY '00:00:30'", cx);
+        cx.dispatch_action(RunOnServers);
+        assert!(dialog(cx) && shown(cx).iter().all(|l| l.ends_with('*')));
+        go(cx);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.status), Status::Running);
+        std::thread::sleep(Duration::from_millis(300));
+        cx.simulate_keystrokes("shift-escape");
+        wait(&w, cx, idle);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Cancelled));
+        // The tab goes on with its own connection.
+        run(&w, "SELECT DB_NAME()", cx);
+        assert_eq!(answer(&w, cx), "tempdb");
+        // One in production is enough for a question.
+        saved = profiles::Profiles::load(&folder.0).unwrap();
+        let first = saved.list().iter().find(|p| p.name == "First").unwrap().clone();
+        saved.remember(Profile { production: true, ..first }, None).unwrap();
+        set_text(&w, "TRUNCATE TABLE dbo.nothing", cx);
+        cx.dispatch_action(RunOnServers);
+        assert!(dialog(cx));
+        go(cx);
+        wait_for_dialog(cx);
+        press("escape", cx);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.status), Status::Ready);
+    }
+
+    #[gpui::test]
+    fn runs_are_measured_beside_each_other(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 1 AS a UNION ALL SELECT 2", true, cx);
+        wait(&w, cx, idle);
+        assert!(tab(&w, cx).read_with(cx, |t, _| t.cost_grid().is_none()), "nobody asked");
+        cx.simulate_keystrokes("alt-shift-s");
+        run(&w, "SELECT 1 AS a UNION ALL SELECT 2", cx);
+        run(&w, "SELECT 1 AS a\nGO\nSELECT 2 AS b", cx);
+        let measure = |name: &str, cx: &mut VisualTestContext| {
+            tab(&w, cx).read_with(cx, |t, cx| {
+                let set = t.cost_grid().unwrap().read(cx).set().clone();
+                let row = (0..set.rows()).find(|r| set.full_text(*r, 0).unwrap().unwrap() == name).unwrap();
+                (1..set.columns().len()).map(|c| set.full_text(row, c).unwrap().unwrap()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(measure("Requests to the server", cx), ["2", "1", "1.5"]);
+        assert_eq!(measure("Rows received", cx), ["2", "2", "2"]);
+        assert_eq!(measure("Results", cx), ["2", "1", "1.5"]);
+        assert_ne!(measure("Bytes received", cx)[0], "0");
+        cx.simulate_keystrokes("alt-shift-s");
+        assert!(tab(&w, cx).read_with(cx, |t, _| t.cost_grid().is_none() && !t.with_statistics()));
     }
 
     #[gpui::test]

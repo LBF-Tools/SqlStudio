@@ -31,6 +31,28 @@ Help > Reports about failures and every other command are also in the list of Ct
 
 If a server restarts or the computer slept, the tab says that its connection was lost. The next F5 connects again. Temp tables, settings and open transactions are gone then, and nothing is ever sent a second time by itself.
 
+## Scripts for sqlcmd
+
+Turn on **Query > SQLCMD mode** for a tab whose script has lines such as `:setvar`. The status bar says that it is on.
+
+| In the script | What it does |
+|---|---|
+| `:setvar name "value"` | Sets a variable. `$(name)` is replaced everywhere except in comments. Environment variables work as well |
+| `:r file.sql` | Puts in another file. A name without a folder is looked for beside the script that asks for it |
+| `:connect server` | Goes on with another server until the script ends. `-U user`, `-P password` and `-l seconds` can follow. Encryption is as for the saved connection of that server |
+| `:on error exit` | Ends the script after the first batch with an error |
+| `:quit`, `:exit` | Ends it here. What stands before it without a `GO` does not run, but it does before `:exit()` |
+
+Everything is worked out before anything runs. If a file is missing or a variable has no value, you see the line and nothing was run. The question about `UPDATE` and `DELETE` without `WHERE` also looks into the files.
+
+Lines that start with `!!` would start programs on your computer, so they are refused. `:out`, `:error` and the other commands are not supported. While the mode is on, mistakes are not underlined.
+
+## Run on several servers
+
+**Query > Run on several servers...** runs the selection, or everything, on as many saved connections as you choose, eight at a time. Each gets a connection of its own that ends with the script, so an open transaction is undone.
+
+Results with the same columns are put together, with the server in the first column. A server that answers with other columns is shown apart. In the messages, everything that one server said stands together. A connection whose password is not saved cannot be chosen, and F5 always means the connection of the tab.
+
 ## Results
 
 Drag over cells to select them; totals appear at the bottom. Ctrl+C copies, and the right-click menu copies as CSV, JSON, INSERT and more. Double-click a column's name to sort, and use the menu to filter. Ctrl+F searches in the results.
@@ -82,6 +104,8 @@ The list is read every 5 seconds while you can see it, and waits while several c
 **Queries that took the most time**, on a right click on a database, lists them from Query Store, with runs, times and reads. It covers the last hour, day or week. Query Store has to be on; if it is off, the view has the statement to switch it on. SqlStudio's own small queries are in the list too, because the server counts them like all others. If a query has several plans, **Its plans** opens them together and says which operators only one of them has.
 
 **Compare the plan with a file...** puts a saved `.sqlplan` file beside the plan you see, for example from before you made an index.
+
+To see what a query costs, turn on **Query > Include statistics of the run** (Alt+Shift+S). After each run there is a tab **Statistics** with the last ten runs beside each other: the time in total, how much of it was spent waiting for the server and the network, rows, bytes and packets. Turning it off and on again starts from nothing.
 
 ## Back up and restore
 

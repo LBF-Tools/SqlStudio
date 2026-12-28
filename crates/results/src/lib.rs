@@ -5,6 +5,7 @@
 
 mod copy;
 mod excel;
+mod join;
 mod page;
 mod pretty;
 mod spill;
@@ -15,6 +16,7 @@ mod view;
 
 pub use copy::{Area, Format, Job, to_string, write, write_inserts};
 pub use excel::{Notes, write_excel};
+pub use join::{fits, join};
 pub use pretty::pretty;
 pub use spill::Storage;
 pub use store::{Cell, ResultSet, Writer};

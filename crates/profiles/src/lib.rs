@@ -186,17 +186,12 @@ impl Profiles {
     pub fn remember(&mut self, mut profile: Profile, password: Option<&str>) -> io::Result<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         profile.last_used = now.as_secs();
-        match self.list.iter_mut().find(|p| p.same_place(&profile)) {
-            Some(old) => {
-                profile.id.clone_from(&old.id);
-
-                *old = profile.clone();
-            }
-            None => {
-                profile.id = new_id();
-                self.list.push(profile.clone());
-            }
-        }
+        profile.id = match self.list.iter().position(|p| p.same_place(&profile)) {
+            Some(i) => self.list.remove(i).id,
+            None => new_id(),
+        };
+        // In front, because two can be used in the same second.
+        self.list.insert(0, profile.clone());
         for p in self.list.iter_mut().filter(|p| p.same_server(&profile)) {
             p.production = profile.production;
         }
@@ -253,7 +248,8 @@ impl Profiles {
         }
         // Another database on the same server uses the same sign-in.
         let place = self.list.iter().filter(|p| p.same_server(profile) && p.user == profile.user);
-        let found = place.max_by_key(|p| p.same_place(profile))?;
+        // The first of them is the one that was used last.
+        let found = place.min_by_key(|p| !p.same_place(profile))?;
         profile.no_history = found.no_history;
         if found.same_place(profile) {
             (profile.name, profile.group) = (found.name.clone(), found.group.clone());
@@ -370,6 +366,9 @@ mod tests {
         p.remember(sql("one"), Some("secret")).unwrap();
         p.remember(Profile { database: "Shop".into(), production: true, ..sql("One") }, None).unwrap();
         assert!(p.list().iter().all(|p| p.production));
+        // However much time went by between them.
+        assert_eq!(p.list()[0].database, "Shop");
+        p.list[1].last_used -= 100;
         let mut new = Profile { database: "Other".into(), ..sql("ONE") };
         assert_eq!(p.complete(&mut new), None, "the latest entry has no password");
         assert!(new.production);

@@ -1434,6 +1434,8 @@ pub(crate) struct NetworkTransport {
     data_classification_version: Option<DataClassificationVersion>,
     /// Tokens drained by the transport but still needed by client state handling.
     attention_settlement: Option<Box<AttentionSettlement>>,
+    /// LOCAL PATCH (traffic): packets and bytes since the connection was made.
+    pub(crate) traffic: crate::connection::tds_client::Traffic,
 }
 
 impl std::fmt::Debug for NetworkTransport {
@@ -1487,6 +1489,9 @@ impl NetworkWriter for NetworkTransport {
             self.known_dead = true;
             return Err(e.into());
         }
+        // LOCAL PATCH (traffic)
+        self.traffic.packets_sent += 1;
+        self.traffic.bytes_sent += data.len() as u64;
         Ok(())
     }
 
@@ -1551,6 +1556,7 @@ impl NetworkTransport {
             column_encryption_supported: false,
             data_classification_version: None,
             attention_settlement: None,
+            traffic: Default::default(),
         }
     }
 
@@ -2087,6 +2093,9 @@ impl NetworkTransport {
             ));
         }
         self.tds_read_buffer.end_of_message = is_end_of_message;
+        // LOCAL PATCH (traffic)
+        self.traffic.packets_received += 1;
+        self.traffic.bytes_received += packet_size as u64;
 
         let extra_bytes = bytes_available - packet_size;
         if extra_bytes > 0 {

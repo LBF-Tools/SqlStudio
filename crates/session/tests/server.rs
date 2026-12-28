@@ -1,8 +1,11 @@
 //! Runs against `TEST_SQL_SERVER`, or the project's LocalDB.
-use session::{Engine, Mode, Outcome, Script, Session, Update};
+use results::ResultSet;
+use session::{Engine, Mode, Outcome, Script, Session, Step, Update};
+use std::sync::Arc;
 use std::time::Duration;
 use tds::{Encryption, Options};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tsql::sqlcmd;
 
 fn options() -> Options {
     let mut o = Options::new(std::env::var("TEST_SQL_SERVER").unwrap_or(r"(localdb)\SqlStudioDev".into()));
@@ -25,12 +28,12 @@ fn open(e: &Engine) -> (Session, UnboundedReceiver<Update>) {
 
 /// Runs a script to its end and returns a line per interesting update.
 fn talk(s: &Session, rx: &mut UnboundedReceiver<Update>, text: &str, first_line: u32) -> (Vec<String>, Outcome) {
-    assert!(s.run(Script { text: text.into(), first_line: Some(first_line), mode: Mode::Run }));
+    assert!(s.run(Script { text: text.into(), first_line: Some(first_line), ..Default::default() }));
     listen(rx)
 }
 
 fn talk_as(mode: Mode, s: &Session, rx: &mut UnboundedReceiver<Update>, text: &str) -> (Vec<String>, Outcome) {
-    assert!(s.run(Script { text: text.into(), first_line: Some(0), mode }));
+    assert!(s.run(Script { text: text.into(), first_line: Some(0), mode, ..Default::default() }));
     listen(rx)
 }
 
@@ -107,7 +110,7 @@ fn cancel_stops_the_whole_script_and_only_that_script() {
 fn an_idle_connection_that_goes_away_is_noticed() {
     let e = Engine::new().unwrap();
     let ((a, mut rx_a), (b, mut rx_b)) = (open(&e), open(&e));
-    a.run(Script { text: "SELECT @@SPID AS id".into(), first_line: None, mode: Mode::Run });
+    a.run(Script { text: "SELECT @@SPID AS id".into(), ..Default::default() });
     let mut id = String::new();
     loop {
         match next(&mut rx_a) {
@@ -189,7 +192,7 @@ fn checking_the_syntax_runs_nothing() {
     let (s, mut rx) = open(&e);
     talk(&s, &mut rx, "CREATE TABLE #t (a int)", 0);
     let mut check = |text: &str| {
-        assert!(s.run(Script { text: text.into(), first_line: Some(0), mode: Mode::Check }));
+        assert!(s.run(Script { text: text.into(), first_line: Some(0), mode: Mode::Check, ..Default::default() }));
         let mut out = vec![];
         loop {
             match next(&mut rx) {
@@ -286,7 +289,12 @@ fn an_actual_plan_comes_with_the_results() {
     nothing(&s, &mut rx);
     assert_eq!(talk_as(Mode::RunWithPlan, &s, &mut rx, "SELECT 1/0 AS x").1, Outcome::Errors);
     nothing(&s, &mut rx);
-    assert!(s.run(Script { text: "SELECT a FROM #t; WAITFOR DELAY '00:00:20'".into(), first_line: Some(0), mode: Mode::RunWithPlan }));
+    assert!(s.run(Script {
+        text: "SELECT a FROM #t; WAITFOR DELAY '00:00:20'".into(),
+        first_line: Some(0),
+        mode: Mode::RunWithPlan,
+        ..Default::default()
+    }));
     std::thread::sleep(Duration::from_millis(500));
     s.cancel();
     assert_eq!(listen(&mut rx).1, Outcome::Cancelled);
@@ -311,4 +319,202 @@ fn a_loop_does_not_bury_us_in_plans() {
     let plans = got.iter().filter(|l| l.starts_with("plan ")).count();
     assert_eq!(plans, 200);
     assert!(got.last().unwrap().contains("more execution plans were left out"), "{:?}", got.last());
+}
+
+/// Works out a script for `sqlcmd`. Every server it names is ours, in `master`.
+fn steps(text: &str) -> Script {
+    let file = |name: &str, _: Option<&str>| match name {
+        "b.sql" => Ok(("b.sql".into(), "PRINT 'b'\nSELECT 1/0 AS b".into())),
+        _ => Err("No.".to_string()),
+    };
+    let steps = sqlcmd::read(text, 0, "", &sqlcmd::Outside { variable: &|_| None, file: &file }).unwrap();
+    let step = |s| match s {
+        sqlcmd::Step::Run(p) => Step::Run(p),
+        sqlcmd::Step::OnError { exit } => Step::OnError { exit },
+        sqlcmd::Step::Connect { server, at, .. } => {
+            let mut o = Options { database: "master".into(), connect_timeout: 5, ..options() };
+            if server == "nowhere" {
+                o.database = "no_such_database".into();
+            }
+            Step::Connect { name: server, options: Box::new(o), at }
+        }
+    };
+    Script { text: text.into(), first_line: Some(0), steps: Some(steps.into_iter().map(step).collect()), ..Default::default() }
+}
+
+#[test]
+fn steps_go_to_other_servers_and_come_back() {
+    let e = Engine::new().unwrap();
+    let (s, mut rx) = open(&e);
+    let mut run = |script: Script| {
+        assert!(s.run(script));
+        listen(&mut rx)
+    };
+    let text = "PRINT DB_NAME()\n:connect web\nPRINT DB_NAME()\nGO\nSELECT 1/0 AS x\nGO\nBEGIN TRAN\nGO\n:connect two\nPRINT DB_NAME()";
+    let (got, outcome) = run(steps(text));
+    let want = [
+        "tempdb",
+        "Connecting to web...",
+        "master",
+        "results x",
+        "Msg 8134, Level 16, State 1, Line 5",
+        "The script left a transaction open on web. The server undoes it.",
+        "Connecting to two...",
+        "master",
+    ];
+    assert_eq!((got, outcome), (want.map(String::from).into(), Outcome::Errors));
+    // The tab is still where it was.
+    assert_eq!(run(steps("PRINT DB_NAME()")).0, ["tempdb"]);
+    // A server that cannot be reached ends the script, not the session.
+    let (got, outcome) = run(steps("PRINT 1\nGO\n\n:connect nowhere\nPRINT 2"));
+    assert_eq!((&got[..3], outcome), (["1", "Connecting to nowhere...", "Line 4"].map(String::from).as_slice(), Outcome::Errors));
+    assert_eq!(run(steps("PRINT DB_NAME()")), (vec!["tempdb".into()], Outcome::Completed));
+    // One that goes away in the middle also only ends the script.
+    let (_, outcome) = run(steps(":connect web\nRAISERROR('gone', 20, 1) WITH LOG\nGO\nPRINT 'not here'"));
+    assert_eq!(outcome, Outcome::Errors);
+    assert_eq!(run(steps("PRINT DB_NAME()")), (vec!["tempdb".into()], Outcome::Completed));
+    // Nothing of it runs when only the plan is asked for.
+    let (got, _) = run(Script { mode: Mode::Estimate, ..steps(":connect web\nCREATE TABLE dbo.must_not_exist (a int)\nGO\nSELECT 1") });
+    assert_eq!(got, ["Connecting to web...", "plan nothing", "plan nothing"]);
+    assert_eq!(run(steps(":connect web\nPRINT ISNULL(OBJECT_ID('dbo.must_not_exist'), 0)")).0[1], "0");
+}
+
+#[test]
+fn an_error_can_end_the_steps() {
+    let e = Engine::new().unwrap();
+    let (s, mut rx) = open(&e);
+    let mut run = |script: Script| {
+        assert!(s.run(script));
+        listen(&mut rx)
+    };
+    let (got, outcome) = run(steps(":on error exit\nPRINT 'a'\n\n:r b.sql\nPRINT 'end of the batch'\nGO\nPRINT 'must not run'"));
+    let want = [
+        "a",
+        "b",
+        "results b",
+        "Msg 8134, Level 16, State 1, Line 2 of b.sql",
+        "end of the batch",
+        "The script ends here, because it says :on error exit.",
+    ];
+    assert_eq!((got, outcome), (want.map(String::from).into(), Outcome::Errors));
+    let (got, _) = run(steps(":on error exit\n:on error ignore\nSELECT 1/0 AS x\nGO\nPRINT 'goes on'"));
+    assert_eq!(got.last().unwrap(), "goes on");
+}
+
+/// Everything a run on many servers says, and its results as text.
+fn many(e: &Engine, targets: Vec<(String, Options)>, text: &str) -> (Vec<String>, Vec<Vec<String>>, Outcome) {
+    let (_many, mut rx) = e.run_on_many(targets, Script { text: text.into(), first_line: Some(0), ..Default::default() }, 64 << 20);
+    let (mut said, mut results) = (vec![], vec![]);
+    let row = |r: &Arc<ResultSet>, n| {
+        (0..r.columns().len()).map(|c| r.full_text(n, c).unwrap().unwrap_or("NULL".into())).collect::<Vec<_>>().join("|")
+    };
+    loop {
+        match next(&mut rx) {
+            Update::Message(n) => {
+                said.extend(n.heading());
+                said.push(n.message.text);
+            }
+            Update::RowsAffected(n) => said.push(format!("{n} rows")),
+            Update::Results(r) => {
+                assert!(r.is_finished());
+                let mut all = vec![r.columns().iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join("|")];
+                all.extend((0..r.rows()).map(|n| row(&r, n)));
+                results.push(all);
+            }
+            Update::Finished { outcome, .. } => return (said, results, outcome),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn many_servers_answer_together() {
+    let e = Engine::new().unwrap();
+    let on = |name: &str, database: &str| (name.to_string(), Options { database: database.into(), ..options() });
+    let three = || vec![on("a", "tempdb"), on("b", "master"), on("c", "msdb")];
+    let (said, results, outcome) =
+        many(&e, three(), "SELECT DB_NAME() AS d, CAST(NULL AS int) AS n\nPRINT 'x'\nSELECT TOP 2 1 AS one FROM sys.objects");
+    assert_eq!(outcome, Outcome::Completed, "{said:?}");
+    assert_eq!(
+        results,
+        [vec!["Server|d|n", "a|tempdb|NULL", "b|master|NULL", "c|msdb|NULL"], vec!["Server|one", "a|1", "a|1", "b|1", "b|1", "c|1", "c|1"]]
+    );
+    // What one server said stays together.
+    for name in ["a", "b", "c"] {
+        let at = said.iter().position(|l| l.starts_with(&format!("{name}: done after"))).unwrap();
+        assert_eq!(said[at + 1..at + 4], ["1 rows", "x", "2 rows"], "{said:?}");
+    }
+    // Other columns on one of them, an error on another, and one that is not there.
+    let mut four = three();
+    four.push(on("d", "no_such_database"));
+    let text = "IF DB_NAME() = 'master' SELECT 1 AS other ELSE SELECT 2 AS usual\nIF DB_NAME() = 'msdb' SELECT 1/0 AS x";
+    let (said, results, outcome) = many(&e, four, text);
+    assert_eq!(outcome, Outcome::Errors);
+    assert_eq!(results, [vec!["Server|usual", "a|2", "c|2"], vec!["Server|other", "b|1"], vec!["Server|x"]]);
+    assert!(said.contains(&"Msg 8134, Level 16, State 1, Line 2".into()), "{said:?}");
+    assert!(said.iter().any(|l| l.starts_with("d: ") && l.contains("no_such_database")), "{said:?}");
+    assert!(said.contains(&"Result 1 has other columns on b, so it is shown apart.".into()), "{said:?}");
+    // More than are asked at once.
+    let (_, results, _) = many(&e, (0..20).map(|n| on(&format!("s{n:02}"), "tempdb")).collect(), "SELECT 1 AS a");
+    assert_eq!((results[0].len(), results[0][1].as_str(), results[0][20].as_str()), (21, "s00|1", "s19|1"));
+    // Nothing is left behind.
+    let (said, ..) = many(&e, vec![on("a", "tempdb")], "BEGIN TRAN");
+    assert!(said.contains(&"The script left a transaction open on a. The server undoes it.".into()), "{said:?}");
+}
+
+#[test]
+fn many_servers_can_be_stopped() {
+    let e = Engine::new().unwrap();
+    let targets: Vec<_> = (0..10).map(|n| (n.to_string(), options())).collect();
+    let script = || Script { text: "PRINT 'began'; WAITFOR DELAY '00:00:20'".into(), ..Default::default() };
+    let finish = |rx: &mut UnboundedReceiver<Update>| {
+        let mut began = 0;
+        loop {
+            match next(rx) {
+                Update::Message(n) => began += u32::from(n.message.text == "began"),
+                Update::Finished { outcome, elapsed } => return (outcome, elapsed, began),
+                _ => {}
+            }
+        }
+    };
+    for hard in [false, true] {
+        let (many, mut rx) = e.run_on_many(targets.clone(), script(), 1 << 20);
+        std::thread::sleep(Duration::from_millis(1500));
+        if hard {
+            many.disconnect()
+        } else {
+            many.cancel()
+        }
+        let (outcome, elapsed, began) = finish(&mut rx);
+        assert_eq!(outcome, Outcome::Cancelled);
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        // The last two waited for a place and never began.
+        assert!(hard || began == 8, "{began}");
+    }
+}
+
+#[test]
+fn a_run_is_measured() {
+    let e = Engine::new().unwrap();
+    let (s, mut rx) = open(&e);
+    let mut measure = |text: &str| {
+        assert!(s.run(Script { text: text.into(), ..Default::default() }));
+        let mut work = None;
+        loop {
+            match next(&mut rx) {
+                Update::Statistics(w) => work = Some(w),
+                Update::Finished { elapsed, .. } => return (work.unwrap(), elapsed),
+                _ => {}
+            }
+        }
+    };
+    let (w, elapsed) =
+        measure("CREATE TABLE #t (a int)\nINSERT #t VALUES (1), (2), (3)\nGO\nSELECT * FROM #t\nWAITFOR DELAY '00:00:00.300'");
+    assert_eq!((w.requests, w.rows, w.changed, w.packets_sent, w.packets_received), (2, 3, 3, 2, 2));
+    assert!(w.waited >= Duration::from_millis(290) && w.waited <= elapsed, "{w:?} {elapsed:?}");
+    // Every row has 1,000 letters of two bytes.
+    let (w, _) = measure("SELECT TOP 1000 REPLICATE(CAST(N'x' AS nvarchar(max)), 1000) AS t FROM sys.all_objects");
+    assert_eq!((w.requests, w.rows, w.changed), (1, 1000, 0));
+    assert!((2_000_000..2_100_000).contains(&w.bytes_received), "{w:?}");
+    assert!(w.packets_received > 100 && w.bytes_sent > 100 && w.bytes_sent < 1000, "{w:?}");
 }

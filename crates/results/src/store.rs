@@ -254,6 +254,11 @@ impl Writer {
         let mut page = std::mem::replace(&mut self.page, Page::new(&self.set.columns));
         self.text_size = 0;
         page.trim();
+        self.add_page(page)
+    }
+
+    /// Adds finished rows behind the ones that are visible.
+    pub(crate) fn add_page(&self, page: Page) -> io::Result<()> {
         let (rows, storage) = (page.rows as u64, &self.set.storage);
         let slot = if storage.reserve(page.size()) {
             Slot::Memory(Arc::new(page))

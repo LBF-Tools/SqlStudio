@@ -443,6 +443,25 @@ Not checked yet:
 - [ ] Always Encrypted, memory-optimized and temporal tables
 - [ ] The file dialog. The test gives it the path
 
+### After 1.0: SQLCMD mode, several servers and statistics
+
+- [x] `:setvar`, `:r`, `:connect`, `:on error`, `:quit` and `:exit`, worked out before anything runs
+- [x] Messages name the file and the line that they are about
+- [x] A selection knows the variables that were set above it
+- [x] The question before a risky script looks into included files, and at the marks of every server it goes to
+- [x] Passwords in `:connect` and `:setvar` do not get into the history
+- [x] One script on many saved connections, with the results joined
+- [x] Time, waiting, rows, bytes and packets of the last ten runs
+
+Left out: `!!`, because a script from somebody else could then start any program, and `:out`, `:error` and `:perftrace`.
+
+Not checked yet:
+
+- [ ] Really different servers. The tests use several databases of one LocalDB
+- [ ] SQL sign-in with `:connect` against a server. Only the way to the password is tested
+- [ ] A comparison with `sqlcmd` itself
+- [ ] An installation with the smaller, 32-bit setup. The portable version with the same programs starts
+
 ---
 
 ## 5. Risks
@@ -473,6 +492,12 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | The installer uses the 32-bit programs of the packer: 16.6 MB instead of 19.7. The app in it stays 64-bit. On a 32-bit Windows it would install and then not start, instead of saying so at once |
+| 2026-12-28 | A script for `sqlcmd` is worked out as a whole before it runs, because nothing in it depends on the answers of the server. `sqlcmd` finds out in the middle that a file is missing |
+| 2026-12-28 | `:connect` takes the encryption of the saved connection to the same server, but never who signs in. For an unknown server the certificate has to be trusted by Windows |
+| 2026-12-28 | The password store of Windows can lose a change without an error, or show it late, when several programs change it in the same moment. Saving and removing a password now look whether it happened, and try again. A password that is stored already is always found |
+| 2026-12-28 | Sixth driver patch: it counts packets and bytes. Nothing outside of it sees them |
+| 2026-12-28 | Results of several servers share one temp file, so joining them copies no long value |
 | 2026-12-28 | Fifth driver patch, one word: how a bulk load describes its columns is public. All values are sent as texts and the server converts them, so there is one way for every type. Only binary types cannot be filled like that |
 | 2026-12-28 | The server rounds `1.26` to `1.3` for a `decimal(5, 1)` and puts `l` for `ł` into a `varchar`, both without a word. Digits are checked before sending, and each letter outside ASCII is tried once before the end |
 | 2026-12-28 | A bulk load must say whether a column can be empty, exactly as the table does. Otherwise the server answers "Invalid column type from bcp client" |

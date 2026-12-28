@@ -622,6 +622,19 @@ struct ResultSetClassification {
     classification: DataClassificationMetadata,
 }
 
+/// LOCAL PATCH (traffic): what went over the network, see [`TdsClient::traffic`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    /// Packets sent to the server.
+    pub packets_sent: u64,
+    /// Packets that arrived.
+    pub packets_received: u64,
+    /// Bytes sent to the server, before encryption.
+    pub bytes_sent: u64,
+    /// Bytes that arrived, after decryption.
+    pub bytes_received: u64,
+}
+
 /// LOCAL PATCH (live messages): see [`TdsClient::set_info_listener`].
 pub struct InfoListener(Box<dyn Fn(&SqlInfoMessage) + Send + Sync>);
 
@@ -9511,6 +9524,11 @@ impl TdsClient {
     /// command if you need the messages.
     pub fn take_info_messages(&mut self) -> Vec<SqlInfoMessage> {
         std::mem::take(&mut self.info_messages)
+    }
+
+    /// LOCAL PATCH (traffic): everything since the connection was made.
+    pub fn traffic(&self) -> Traffic {
+        self.transport.traffic()
     }
 
     /// LOCAL PATCH (live messages): calls `listener` as soon as each INFO token

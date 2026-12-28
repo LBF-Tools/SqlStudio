@@ -430,8 +430,10 @@ fn package() -> Res {
         &name,
         "--packAuthors",
         &name,
+        // Which of its own programs the packer adds, not what the app is made for.
+        // The 32-bit ones run everywhere and are 3 MB smaller.
         "-r",
-        "win-x64",
+        "win-x86",
         "--shortcuts",
         "StartMenuRoot",
     ];

@@ -6,10 +6,15 @@
 use results::{ResultSet, Storage};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tds::{Cancel, Connection, Error, Event, Message, Options};
+use tds::{Cancel, Connection, Error, Event, Message, Options, Work};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
+use tsql::sqlcmd::{self, Piece};
+
+mod many;
+
+pub use many::Many;
 
 /// Threads shared by every session.
 pub struct Engine {
@@ -17,13 +22,41 @@ pub struct Engine {
 }
 
 /// SQL to run, and where it sits in the editor.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Script {
     pub text: String,
     /// Editor line the text starts on, from 0. Not 0 when a selection is run,
     /// and `None` for SQL that is not in the editor.
     pub first_line: Option<u32>,
     pub mode: Mode,
+    /// What to do instead of running the text, for a script that was written for
+    /// `sqlcmd`. The text is then only what the user sees of it.
+    pub steps: Option<Vec<Step>>,
+}
+
+/// See [`sqlcmd::Step`]. Here it is known how to connect.
+#[derive(Clone, Debug)]
+pub enum Step {
+    Run(Piece),
+    Connect { name: String, options: Box<Options>, at: sqlcmd::Place },
+    OnError { exit: bool },
+}
+
+impl Script {
+    fn all_steps(&self) -> std::borrow::Cow<'_, [Step]> {
+        if let Some(s) = &self.steps {
+            return s.into();
+        }
+        let piece = |b: tsql::Batch| {
+            let line = |l: u32| (0, sqlcmd::Place { file: None, line: l + self.text[..b.text.start].matches('\n').count() as u32 });
+            Step::Run(Piece {
+                text: self.text[b.text.clone()].into(),
+                count: b.count,
+                lines: self.first_line.map(line).into_iter().collect(),
+            })
+        };
+        tsql::batches(&self.text, &tsql::lex(&self.text)).into_iter().map(piece).collect::<Vec<_>>().into()
+    }
 }
 
 /// What to do with a script.
@@ -119,6 +152,8 @@ pub enum Update {
         database: String,
         in_transaction: bool,
     },
+    /// What the run did, right before it is finished.
+    Statistics(Work),
     Finished {
         outcome: Outcome,
         elapsed: Duration,
@@ -130,13 +165,16 @@ pub enum Update {
     Refused(String),
 }
 
-/// A server message placed in the editor.
+/// A server message placed in the script.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Note {
     pub message: Message,
-    /// Editor line, from 1. `None` for errors inside a procedure.
-    pub editor_line: Option<u32>,
-    /// Editor line the batch starts on, from 1.
+    /// The file it is in, if that is one that the script includes.
+    pub file: Option<Arc<str>>,
+    /// Its line in the editor or in that file, from 1. `None` for errors inside a
+    /// procedure.
+    pub line: Option<u32>,
+    /// Line the batch starts on, from 1.
     pub batch_line: Option<u32>,
 }
 
@@ -150,12 +188,17 @@ impl Note {
         if !m.is_error() {
             return None;
         }
-        let place = match (&m.procedure, self.editor_line) {
+        if m.number == 0 {
+            // Ours, not the server's.
+            return self.line.map(|l| format!("Line {l}{}", self.file.as_ref().map(|f| format!(" of {f}")).unwrap_or_default()));
+        }
+        let file = self.file.as_ref().map(|f| format!(" of {f}")).unwrap_or_default();
+        let place = match (&m.procedure, self.line) {
             (Some(p), _) => {
-                let batch = self.batch_line.map(|l| format!(" [Batch Start Line {l}]")).unwrap_or_default();
+                let batch = self.batch_line.map(|l| format!(" [Batch Start Line {l}{file}]")).unwrap_or_default();
                 format!("Procedure {p}, Line {}{batch}", m.line.unwrap_or(0))
             }
-            (None, Some(l)) => format!("Line {l}"),
+            (None, Some(l)) => format!("Line {l}{file}"),
             (None, None) => "Line unknown".into(),
         };
         Some(format!("Msg {}, Level {}, State {}, {place}", m.number, m.severity, m.state))
@@ -266,12 +309,20 @@ fn first_table(events: &[Event]) -> Table {
     (0..set.rows()).map(|r| (0..set.columns().len()).map(|c| cell(r, c)).collect()).collect()
 }
 
+/// Where the lines of a text are.
+#[derive(Clone, Debug, Default)]
+enum Lines {
+    #[default]
+    Nowhere,
+    /// See [`Piece`].
+    Of(Arc<[(u32, sqlcmd::Place)]>),
+}
+
 /// Where the current batch sits, shared with the callback for what arrives.
 #[derive(Default)]
 struct Place {
-    /// Editor lines before the batch.
-    before: Option<u32>,
-    errors: bool,
+    lines: Lines,
+    errors: u64,
     /// A plan that is still arriving.
     plan: Option<Arc<ResultSet>>,
     plans: usize,
@@ -299,6 +350,34 @@ impl Place {
     }
 }
 
+type Emit = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Turns what a connection says into updates.
+fn listener(send: impl Fn(Update) + Send + Sync + 'static, place: Arc<Mutex<Place>>) -> Emit {
+    Arc::new(move |e| {
+        let mut p = locked(&place);
+        if let Some(plan) = p.finished_plan() {
+            send(plan);
+        }
+        send(match e {
+            Event::Results(s) if is_plan(&s) => {
+                p.plan = Some(s);
+                return;
+            }
+            Event::Results(s) => Update::Results(s),
+            Event::RowsAffected(n) => Update::RowsAffected(n),
+            Event::Message(m) => {
+                p.errors += u64::from(m.is_error());
+                Update::Message(note(m, &p.lines))
+            }
+        });
+    })
+}
+
+fn locked(p: &Mutex<Place>) -> std::sync::MutexGuard<'_, Place> {
+    p.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 async fn work(
     options: Options,
     memory: usize,
@@ -308,35 +387,18 @@ async fn work(
     mut abandoned: watch::Receiver<bool>,
 ) {
     let place = Arc::new(Mutex::new(Place::default()));
-    let (out, p) = (updates.clone(), place.clone());
-    let emit = move |e| {
-        let mut p = p.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(plan) = p.finished_plan() {
-            let _ = out.send(plan);
-        }
-        let _ = out.send(match e {
-            Event::Results(s) if is_plan(&s) => {
-                p.plan = Some(s);
-                return;
-            }
-            Event::Results(s) => Update::Results(s),
-            Event::RowsAffected(n) => Update::RowsAffected(n),
-            Event::Message(m) => {
-                p.errors |= m.is_error();
-                Update::Message(note(m, p.before))
-            }
-        });
+    let out = updates.clone();
+    let send = move |u| {
+        let _ = out.send(u);
     };
-    let cancel = lock(&running).cancel.clone();
-    let mut c = match Connection::connect(&options, &cancel, emit).await {
+    let emit = listener(send.clone(), place.clone());
+    let (cancel, e) = (lock(&running).cancel.clone(), emit.clone());
+    let mut c = match Connection::connect(&options, &cancel, move |x| e(x)).await {
         Ok(c) => c,
-        Err(e) => {
-            let _ = updates.send(Update::ConnectFailed(e));
-            return;
-        }
+        Err(e) => return send(Update::ConnectFailed(e)),
     };
-    let _ = updates.send(Update::Connected(Info { version: c.server_version(), encrypted: c.is_encrypted(), number: c.number() }));
-    let _ = updates.send(state(&c));
+    send(Update::Connected(Info { version: c.server_version(), encrypted: c.is_encrypted(), number: c.number() }));
+    send(state(&c));
 
     let mut look = tokio::time::interval(LOOK_EVERY);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -348,8 +410,7 @@ async fn work(
             r = requests.recv() => r,
             _ = look.tick() => {
                 if c.went_away() {
-                    let _ = updates.send(Update::WentAway);
-                    return;
+                    return send(Update::WentAway);
                 }
                 continue;
             }
@@ -357,20 +418,18 @@ async fn work(
         let Some(request) = request else { break };
         if matches!(request, Request::Script(_)) && c.went_away() {
             lock(&running).busy = false;
-            let _ = updates.send(Update::WentAway);
-            return;
+            return send(Update::WentAway);
         }
         let script = match request {
             Request::Script(s) => s,
             Request::Quiet(sql) => {
                 let r = quietly(&mut c, &sql, &mut abandoned).await;
-                let _ = updates.send(state(&c));
+                send(state(&c));
                 if let Err(e) = r {
-                    let _ = updates.send(Update::Refused(e.to_string()));
+                    send(Update::Refused(e.to_string()));
                 }
                 if c.is_dead() || *abandoned.borrow() {
-                    let _ = updates.send(Update::Finished { outcome: Outcome::Lost, elapsed: Duration::ZERO });
-                    return;
+                    return send(Update::Finished { outcome: Outcome::Lost, elapsed: Duration::ZERO });
                 }
                 continue;
             }
@@ -384,83 +443,204 @@ async fn work(
             }
         };
         let started = Instant::now();
-        let _ = updates.send(Update::Started);
-        let cancel = lock(&running).cancel.clone();
-        // Results of the previous run live on for as long as the UI shows them.
-        let storage = Arc::new(Storage::new(memory));
-        *place.lock().unwrap_or_else(PoisonError::into_inner) = Place::default();
-        let mut outcome = Outcome::Completed;
-        let tokens = tsql::lex(&script.text);
-        if let Some(setting) = script.mode.setting() {
-            let refusal = match script.mode.refusal(&script.text, &tokens) {
-                Some(r) => Some(r),
-                None => quietly(&mut c, &format!("SET {setting} ON"), &mut abandoned).await.err().map(|e| e.to_string()),
-            };
-            if let Some(text) = refusal {
-                let _ = updates.send(Update::Message(note(own_error(text), None)));
-                // It may have been turned on after all, so make sure.
-                let lost =
-                    c.is_dead() || *abandoned.borrow() || quietly(&mut c, &format!("SET {setting} OFF"), &mut abandoned).await.is_err();
-                lock(&running).busy = false;
-                let outcome = if lost { Outcome::Lost } else { Outcome::Errors };
-                let _ = updates.send(Update::Finished { outcome, elapsed: started.elapsed() });
-                if lost {
-                    return;
-                }
-                continue;
-            }
-        }
-        'script: for b in tsql::batches(&script.text, &tokens) {
-            let before = script.first_line.map(|l| l + script.text[..b.text.start].matches('\n').count() as u32);
-            place.lock().unwrap_or_else(PoisonError::into_inner).before = before;
-            for _ in 0..if script.mode.runs() { b.count } else { 1 } {
-                let r = tokio::select! {
-                    r = c.run(&script.text[b.text.clone()], &cancel, &storage) => r,
-                    _ = abandoned.wait_for(|a| *a) => {
-                        outcome = Outcome::Lost;
-                        break 'script;
-                    }
-                };
-                if let Some(plan) = place.lock().unwrap_or_else(PoisonError::into_inner).finished_plan() {
-                    let _ = updates.send(plan);
-                }
-                let _ = updates.send(state(&c));
-                match r {
-                    Ok(()) => {}
-                    Err(Error::Cancelled) if !c.is_dead() => {
-                        outcome = Outcome::Cancelled;
-                        break 'script;
-                    }
-                    Err(e) => {
-                        let _ = updates.send(Update::Message(note(own_error(e.to_string()), before)));
-                        outcome = if c.is_dead() { Outcome::Lost } else { Outcome::Errors };
-                        break 'script;
-                    }
-                }
-            }
-        }
-        if let Some(setting) = script.mode.setting()
-            && outcome != Outcome::Lost
-            && quietly(&mut c, &format!("SET {setting} OFF"), &mut abandoned).await.is_err()
-        {
-            // A session that silently runs nothing would be worse than none.
-            outcome = Outcome::Lost;
-        }
-        let skipped = place.lock().unwrap_or_else(PoisonError::into_inner).plans.saturating_sub(MOST_PLANS);
-        if skipped > 0 {
-            let text = format!("{skipped} more execution plans were left out. Only the first {MOST_PLANS} of a run are kept.");
-            let _ = updates.send(Update::Message(note(Message { severity: 0, ..own_error(text) }, None)));
-        }
-        if outcome == Outcome::Completed && place.lock().unwrap_or_else(PoisonError::into_inner).errors {
-            outcome = Outcome::Errors;
-        }
+        send(Update::Started);
+        let run = Run {
+            script: &script,
+            cancel: lock(&running).cancel.clone(),
+            // Results of the previous run live on for as long as the UI shows them.
+            storage: Arc::new(Storage::new(memory)),
+            place: &place,
+            emit: &emit,
+            send: &send,
+        };
+        let (outcome, done) = run.all(&mut c, &mut abandoned).await;
         lock(&running).busy = false;
-        let _ = updates.send(Update::Finished { outcome, elapsed: started.elapsed() });
+        send(Update::Statistics(done));
+        send(Update::Finished { outcome, elapsed: started.elapsed() });
         if outcome == Outcome::Lost {
             return; // never reconnect silently
         }
     }
     c.close().await;
+}
+
+/// One script on its way through a connection.
+struct Run<'a> {
+    script: &'a Script,
+    cancel: Cancel,
+    storage: Arc<Storage>,
+    place: &'a Arc<Mutex<Place>>,
+    emit: &'a Emit,
+    send: &'a (dyn Fn(Update) + Send + Sync),
+}
+
+impl Run<'_> {
+    async fn all(&self, c: &mut Connection, abandoned: &mut watch::Receiver<bool>) -> (Outcome, Work) {
+        *locked(self.place) = Place::default();
+        let mode = self.script.mode;
+        let steps = self.script.all_steps();
+        let refusal = steps.iter().find_map(|s| if let Step::Run(p) = s { mode.refusal(&p.text, &tsql::lex(&p.text)) } else { None });
+        if let Some(text) = refusal {
+            self.fail(text, &Lines::Nowhere);
+            return (Outcome::Errors, Work::default());
+        }
+        if let Err(e) = self.turn(c, true, abandoned).await {
+            self.fail(e.to_string(), &Lines::Nowhere);
+            // It may have been turned on after all, so make sure.
+            let lost = c.is_dead() || *abandoned.borrow() || self.turn(c, false, abandoned).await.is_err();
+            return (if lost { Outcome::Lost } else { Outcome::Errors }, Work::default());
+        }
+        let mut done = Work::default();
+        let mut outcome = self.steps(&steps, c, abandoned, &mut done).await;
+        if outcome != Outcome::Lost && self.turn(c, false, abandoned).await.is_err() {
+            // A session that silently runs nothing would be worse than none.
+            outcome = Outcome::Lost;
+        }
+        let (plans, errors) = {
+            let p = locked(self.place);
+            (p.plans, p.errors)
+        };
+        if plans > MOST_PLANS {
+            let skipped = plans - MOST_PLANS;
+            self.say(format!("{skipped} more execution plans were left out. Only the first {MOST_PLANS} of a run are kept."));
+        }
+        if outcome == Outcome::Completed && errors > 0 {
+            outcome = Outcome::Errors;
+        }
+        (outcome, done)
+    }
+
+    /// Turns what the mode needs on or off.
+    async fn turn(&self, c: &mut Connection, on: bool, abandoned: &mut watch::Receiver<bool>) -> Result<(), Error> {
+        let Some(setting) = self.script.mode.setting() else { return Ok(()) };
+        quietly(c, &format!("SET {setting} {}", if on { "ON" } else { "OFF" }), abandoned).await.map(|_| ())
+    }
+
+    fn fail(&self, text: String, lines: &Lines) {
+        locked(self.place).errors += 1;
+        let line = if matches!(lines, Lines::Nowhere) { None } else { Some(1) };
+        (self.send)(Update::Message(note(Message { line, ..own_error(text) }, lines)));
+    }
+
+    fn say(&self, text: String) {
+        (self.send)(Update::Message(note(Message { severity: 0, ..own_error(text) }, &Lines::Nowhere)));
+    }
+
+    async fn steps(&self, steps: &[Step], c: &mut Connection, abandoned: &mut watch::Receiver<bool>, done: &mut Work) -> Outcome {
+        // The server that `:connect` named, until the script ends.
+        let mut other: Option<(&str, Connection)> = None;
+        let mut exit = false;
+        let mut outcome = Outcome::Completed;
+        for step in steps {
+            let r = match step {
+                Step::OnError { exit: e } => {
+                    exit = *e;
+                    None
+                }
+                Step::Connect { name, options, at } => {
+                    self.leave(other.take()).await;
+                    match self.connect(name, options, at, abandoned).await {
+                        Ok(o) => {
+                            other = Some((name, o));
+                            None
+                        }
+                        Err(o) => Some(o),
+                    }
+                }
+                Step::Run(p) => match &mut other {
+                    Some((_, o)) => match self.piece(p, o, false, exit, abandoned, done).await {
+                        // Only this one went away, not the connection of the tab.
+                        Some(Outcome::Lost) if !*abandoned.borrow() => {
+                            other = None;
+                            Some(Outcome::Errors)
+                        }
+                        r => r,
+                    },
+                    None => self.piece(p, c, true, exit, abandoned, done).await,
+                },
+            };
+            if let Some(o) = r {
+                outcome = o;
+                break;
+            }
+        }
+        self.leave(other).await;
+        outcome
+    }
+
+    async fn connect(
+        &self,
+        name: &str,
+        options: &Options,
+        at: &sqlcmd::Place,
+        abandoned: &mut watch::Receiver<bool>,
+    ) -> Result<Connection, Outcome> {
+        self.say(format!("Connecting to {name}..."));
+        let (emit, lines) = (self.emit.clone(), Lines::Of(Arc::new([(0, at.clone())])));
+        locked(self.place).lines = lines.clone();
+        let r = tokio::select! {
+            r = Connection::connect(options, &self.cancel, move |e| emit(e)) => r,
+            _ = abandoned.wait_for(|a| *a) => return Err(Outcome::Lost),
+        };
+        let failed = |e: Error| match e {
+            Error::Cancelled => Outcome::Cancelled,
+            e => {
+                self.fail(format!("{name} cannot be used: {e}"), &lines);
+                Outcome::Errors
+            }
+        };
+        let mut o = r.map_err(failed)?;
+        self.turn(&mut o, true, abandoned).await.map_err(failed)?;
+        Ok(o)
+    }
+
+    async fn leave(&self, other: Option<(&str, Connection)>) {
+        let Some((name, o)) = other else { return };
+        if o.in_transaction() {
+            self.say(format!("The script left a transaction open on {name}. The server undoes it."));
+        }
+        o.close().await;
+    }
+
+    /// Runs a batch as often as it asks for. Returns how the script ends, if it does.
+    async fn piece(
+        &self,
+        p: &Piece,
+        c: &mut Connection,
+        ours: bool,
+        exit: bool,
+        abandoned: &mut watch::Receiver<bool>,
+        done: &mut Work,
+    ) -> Option<Outcome> {
+        locked(self.place).lines = Lines::Of(p.lines.clone());
+        for _ in 0..if self.script.mode.runs() { p.count } else { 1 } {
+            let (before, errors) = (c.work(), locked(self.place).errors);
+            let r = tokio::select! {
+                r = c.run(&p.text, &self.cancel, &self.storage) => r,
+                _ = abandoned.wait_for(|a| *a) => return Some(Outcome::Lost),
+            };
+            *done += c.work().since(&before);
+            if let Some(plan) = locked(self.place).finished_plan() {
+                (self.send)(plan);
+            }
+            if ours {
+                (self.send)(state(c));
+            }
+            match r {
+                Ok(()) => {}
+                Err(Error::Cancelled) if !c.is_dead() => return Some(Outcome::Cancelled),
+                Err(e) => {
+                    self.fail(e.to_string(), &Lines::Of(p.lines.clone()));
+                    return Some(if c.is_dead() { Outcome::Lost } else { Outcome::Errors });
+                }
+            }
+            if exit && locked(self.place).errors > errors {
+                self.say("The script ends here, because it says :on error exit.".into());
+                return Some(Outcome::Errors);
+            }
+        }
+        None
+    }
 }
 
 /// How often an idle connection is looked at. That costs nothing on the network.
@@ -492,9 +672,11 @@ fn state(c: &Connection) -> Update {
     Update::State { database: c.database().to_string(), in_transaction: c.in_transaction() }
 }
 
-fn note(message: Message, before: Option<u32>) -> Note {
+fn note(message: Message, lines: &Lines) -> Note {
+    let place = |line| if let Lines::Of(l) = lines { sqlcmd::place_of(l, line) } else { None };
     // PRINT reports line 0 on some servers; that is not a place in the text.
-    let line = message.line.and_then(|l| u32::try_from(l).ok()).filter(|l| *l > 0);
-    let editor_line = if message.procedure.is_none() { line.zip(before).map(|(l, b)| l + b) } else { None };
-    Note { message, editor_line, batch_line: before.map(|b| b + 1) }
+    let line = message.line.and_then(|l| u32::try_from(l).ok()).filter(|l| *l > 0 && message.procedure.is_none());
+    let (at, start) = (line.and_then(|l| place(l - 1)), place(0));
+    let file = at.as_ref().or(start.as_ref()).and_then(|p| p.file.clone());
+    Note { message, file, line: at.map(|p| p.line + 1), batch_line: start.map(|p| p.line + 1) }
 }

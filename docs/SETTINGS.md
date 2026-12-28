@@ -65,6 +65,9 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `live-plan` | Show the plan while it runs |  |
 | `save-plan` | Save the plan |  |
 | `compare-plan` | Compare the plan with a file |  |
+| `client-statistics` | Include statistics of the run | `alt-shift-s` |
+| `run-on-servers` | Run on several servers |  |
+| `sqlcmd-mode` | SQLCMD mode |  |
 | `choose-database` | Change database | `ctrl-u` |
 | `like-application` | Run like my application (ARITHABORT OFF) |  |
 | `history` | Query history | `ctrl-shift-h` |
