@@ -385,6 +385,20 @@ impl Workspace {
                 self.activate(self.tabs.len() - 1, window, cx);
                 return;
             }
+            ExplorerEvent::Compare { login, first, second } => {
+                let tab = self.make_tab(String::new(), window, cx);
+                let mut login = Login::clone(login);
+                login.profile.database.clone_from(&second.database);
+                tab.update(cx, |t, cx| {
+                    t.title = format!("{} / {}", first.database, second.database).into();
+                    // A script from here is for the second one.
+                    t.set_login(login);
+                    t.show_schemas(first.clone(), second.clone(), window, cx);
+                });
+                self.tabs.push(tab);
+                self.activate(self.tabs.len() - 1, window, cx);
+                return;
+            }
             ExplorerEvent::Names => {
                 self.tabs.iter().for_each(|t| self.tell(t, cx));
                 return;
@@ -1153,6 +1167,7 @@ impl Workspace {
         let exporting = exporting.or_else(|| t.trace().map(|v| v.read(cx).status(cx)));
         let exporting = exporting.or_else(|| t.diagram().map(|d| d.read(cx).status()));
         let exporting = exporting.or_else(|| t.comparison().map(|c| c.read(cx).status()));
+        let exporting = exporting.or_else(|| t.schemas().map(|s| s.read(cx).status()));
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -1197,7 +1212,9 @@ enum OfServer {
 
 /// Why a tab without SQL cannot have another connection or database.
 fn belongs(t: &QueryTab) -> &'static str {
-    if t.comparison().is_some() {
+    if t.schemas().is_some() {
+        "This tab compares two databases. Choose others in the tree."
+    } else if t.comparison().is_some() {
         "This tab only compares two results."
     } else if t.store().is_some() || t.diagram().is_some() {
         "This tab belongs to one database. Open another one from the tree."
@@ -1353,6 +1370,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &DesignTable, window, cx| w.explorer.update(cx, |e, cx| e.design(false, window, cx))))
             .on_action(cx.listener(|w, _: &NewTable, window, cx| w.explorer.update(cx, |e, cx| e.design(true, window, cx))))
             .on_action(cx.listener(|w, _: &ShowDiagram, window, cx| w.explorer.update(cx, |e, cx| e.diagram(window, cx))))
+            .on_action(cx.listener(|w, _: &CompareSchemas, window, cx| w.explorer.update(cx, |e, cx| e.compare(window, cx))))
             .on_action(cx.listener(|w, _: &TopQueries, window, cx| w.explorer.update(cx, |e, cx| e.top_queries(window, cx))))
             .on_action(cx.listener(|w, _: &ImportFile, window, cx| w.explorer.update(cx, |e, cx| e.import(window, cx))))
             .on_action(cx.listener(|w, _: &BackUp, window, cx| w.explorer.update(cx, |e, cx| e.back_up(window, cx))))
@@ -3575,6 +3593,53 @@ mod tests {
         press("down enter", cx);
         wait(&w, cx, |w, cx| w.tabs.len() == 4 && w.tabs[3].read(cx).comparison().is_some_and(|c| c.read(cx).is_ready()));
         assert_eq!(tab(&w, cx).read_with(cx, |t, cx| t.comparison().unwrap().read(cx).lines().len()), 4, "one row against three others");
+    }
+
+    #[gpui::test]
+    fn databases_are_compared(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        let other = format!("{name}_copy");
+        run(
+            &w,
+            &format!(
+                "CREATE DATABASE {other};\nGO\nUSE {other};\nGO\nCREATE TABLE dbo.Orders (Id int IDENTITY PRIMARY KEY, Customer nvarchar(99) NULL);\nGO\nUSE {name};"
+            ),
+            cx,
+        );
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(&w, cx));
+        // The tree has to know the new one before it can be chosen.
+        w.update_in(cx, |w, _, cx| w.explorer.update(cx, |e, cx| e.refresh(cx)));
+        let begun = Instant::now();
+        while !tree(&w, cx).iter().any(|r| r.contains(&other)) {
+            assert!(begun.elapsed() < Duration::from_secs(30), "the tree does not show it");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        click(&w, &name, false, cx);
+        cx.dispatch_action(CompareSchemas);
+        assert!(dialog(cx));
+        type_text("_copy", cx);
+        cx.run_until_parked();
+        press("enter", cx);
+        let view = tab(&w, cx).read_with(cx, |t, _| t.schemas().cloned().expect("no comparison"));
+        wait(&w, cx, |_, cx| view.read(cx).is_ready());
+        let found = view.read_with(cx, |v, _| v.found());
+        assert_eq!(found, ["Changed table dbo.Orders", "OnlyFirst view dbo.Names", "OnlyFirst procedure dbo.GetOrders"]);
+        // The two scripts of the table differ in one line.
+        view.read_with(cx, |v, _| v.grid().cloned().unwrap()).update(cx, |g, cx| g.choose_row(0, cx));
+        wait(&w, cx, |_, cx| view.read(cx).differing_lines() > 0);
+        assert_eq!(view.read_with(cx, |v, _| v.differing_lines()), 1);
+        view.update_in(cx, |v, window, cx| v.write_script(window, cx));
+        wait(&w, cx, |w, _| w.tabs.len() == 3);
+        let script = text(&w, cx);
+        assert!(
+            script.contains(&format!("USE [{other}]")) && script.contains("CREATE PROC") && script.contains("dbo.Orders is different"),
+            "{script}"
+        );
+        // Tabs that are connected would keep the databases in use.
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&other, &w, cx);
+        run(&w, &format!("USE {name}"), cx);
+        drop_shop(&name, &w, cx);
     }
 
     #[gpui::test]

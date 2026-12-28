@@ -38,14 +38,28 @@ impl Server {
         for c in self.collections(database, &HashSet::from([o.id])).await? {
             out.not_scripted(&format!("XML schema collection {}.{}, which the database must have", quote(&c.schema), quote(&c.name)));
         }
-        if let Some(d) = self.object_to(database, o, how, &mut out).await? {
-            d.foreign_keys_to(&mut out);
+        self.whole_to(database, o, how, &mut out).await?;
+        Ok(out.0)
+    }
+
+    /// The same for one of many: without the database, and without the XML schemas
+    /// that it needs, because finding those takes a look at every column there is.
+    pub(crate) async fn script_alone(&self, database: &str, o: &Object) -> Result<String, Error> {
+        let mut out = Script::default();
+        self.whole_to(database, o, How::Create, &mut out).await?;
+        Ok(out.0)
+    }
+
+    /// An object with everything that belongs to it.
+    async fn whole_to(&self, database: &str, o: &Object, how: How, out: &mut Script) -> Result<(), Error> {
+        if let Some(d) = self.object_to(database, o, how, out).await? {
+            d.foreign_keys_to(out);
             for t in &d.triggers {
                 let trigger = Object { id: t.id, name: t.name.as_str().into(), kind: Kind::Trigger, parent: o.id, ..o.clone() };
-                self.object_to(database, &trigger, How::Create, &mut out).await?;
+                self.object_to(database, &trigger, How::Create, out).await?;
             }
         }
-        Ok(out.0)
+        Ok(())
     }
 
     /// Without foreign keys and triggers for a table, because those come last.

@@ -516,6 +516,23 @@ Not checked yet:
 - [ ] Results of millions of rows, and what comparing them takes in memory
 - [ ] Following keys into another database
 
+### After 1.0: comparing databases
+
+- [x] Tables with everything that belongs to them, views, procedures, functions, types, sequences, synonyms and triggers of the database
+- [x] Between any two databases of the servers in the tree
+- [x] Both scripts beside each other, with equal lines on the same height
+- [x] A script that makes what is missing and replaces what has a text. A test runs it and compares again
+- [x] About 270 objects a second against LocalDB, for a database with 50,000
+
+Open:
+
+- [ ] DACPAC and BACPAC through Microsoft's `SqlPackage`. It has to be downloaded, and its licence is for the user to accept
+- [ ] A script that changes tables. The designer does that for one table at a time
+
+Not checked yet:
+
+- [ ] Two servers of different versions, or with different collations
+
 ---
 
 ## 5. Risks
@@ -546,6 +563,8 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | Databases are compared by the scripts we write for them, which are checked against SMO already. `SqlPackage` is not needed for that |
+| 2026-12-28 | One script by itself also lists the XML schemas that it needs, which looks at every column of the database. For thousands of scripts that was two thirds of the time, so the comparison leaves it out |
 | 2026-12-28 | Where a result column comes from is asked of `sys.dm_exec_describe_first_result_set`, once for each statement of the script. Names alone would be wrong as soon as somebody writes `AS` |
 | 2026-12-28 | Two results are compared by a number for each row, so they need not be in memory. Only rows that differ are read again |
 | 2026-12-28 | The diagram is made from the names that are read for completion anyway, so it asks the server nothing more |

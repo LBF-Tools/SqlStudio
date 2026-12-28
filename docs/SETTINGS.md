@@ -120,6 +120,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `script-execute` | Script as EXEC |  |
 | `generate-scripts` | Script many objects |  |
 | `diagram` | Diagram of tables and foreign keys |  |
+| `compare-databases` | Compare with another database |  |
 | `top-queries` | Queries that took the most time |  |
 | `import-file` | Import a text file (CSV) |  |
 | `back-up` | Back up a database |  |

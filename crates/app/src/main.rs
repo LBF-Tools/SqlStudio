@@ -25,6 +25,7 @@ mod picture;
 mod plan_view;
 mod query;
 mod row_editor;
+mod schemas_view;
 mod servers;
 mod shared;
 mod sqlcmd;

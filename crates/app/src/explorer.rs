@@ -9,6 +9,7 @@ use crate::commands::*;
 use crate::connect::Login;
 use crate::generate;
 use crate::grid::grouped;
+use crate::picker::{self, Item};
 use crate::shared::{Shared, with_field};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -39,6 +40,8 @@ pub enum ExplorerEvent {
     TopQueries { login: Box<Login>, server: Arc<Server>, database: String },
     /// The tables of a database as a picture, or one and its neighbours.
     Diagram { login: Box<Login>, server: Arc<Server>, database: String, table: Option<Object> },
+    /// How the objects of two databases differ. The login is for the second one.
+    Compare { login: Box<Login>, first: meta::schemas::Place, second: meta::schemas::Place },
     /// More is known about a server than before.
     Names,
 }
@@ -890,7 +893,8 @@ impl Explorer {
                 menu = menu.menu("New table...", Box::new(NewTable)).menu("Import a text file (CSV)...", Box::new(ImportFile));
             }
             if let Some(Node::Database(_)) = &self.selected {
-                menu = menu.menu("Queries that took the most time", Box::new(TopQueries)).separator();
+                menu = menu.menu("Queries that took the most time", Box::new(TopQueries));
+                menu = menu.menu("Compare with another database...", Box::new(CompareSchemas)).separator();
                 menu = menu.menu("Back up...", Box::new(BackUp)).menu("Restore...", Box::new(RestoreBackup)).separator();
             }
         }
@@ -1041,6 +1045,43 @@ impl Explorer {
                 table,
             });
         }
+    }
+
+    /// Lets somebody choose what to compare the chosen database with: any other one of
+    /// the servers in the tree.
+    pub fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, _)) = self.target() else { return nothing(window, cx) };
+        let Some(k) = self.known(p.0) else { return };
+        let first = meta::schemas::Place { server: k.server.clone(), database: p.1.to_string() };
+        let mut items = vec![];
+        for (id, k) in &self.servers {
+            let Load::Ready(all) = &k.databases else { continue };
+            for d in all.iter().filter(|d| d.closed.is_none() && (*id != p.0 || d.name != *p.1)) {
+                items.push((
+                    d.system,
+                    Item { label: d.name.clone().into(), detail: k.login.profile.title().to_string().into(), value: (*id, d.name.clone()) },
+                ));
+            }
+        }
+        // Those of SQL Server itself are hardly ever meant.
+        items.sort_by_key(|i| i.0);
+        let me = cx.entity().downgrade();
+        let choose = move |(id, database): (u32, String), _: &mut Window, cx: &mut App| {
+            let first = first.clone();
+            let _ = me.update(cx, |e, cx| {
+                let Some(k) = e.known(id) else { return };
+                let second = meta::schemas::Place { server: k.server.clone(), database };
+                cx.emit(ExplorerEvent::Compare { login: Box::new(k.login.clone()), first, second });
+            });
+        };
+        picker::open(
+            "Compare with (connect to a server to see its databases here)",
+            items.into_iter().map(|i| i.1).collect(),
+            None,
+            choose,
+            window,
+            cx,
+        );
     }
 
     /// Opens the designer for the chosen table, or for a new one.

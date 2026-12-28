@@ -1532,3 +1532,59 @@ async fn a_row_leads_to_the_rows_that_belong_to_it() {
     assert_eq!(jumps("SELECT Id FROM shop.Customers", &["other"]).await, None);
     db.drop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_databases_are_compared_and_brought_together() {
+    use meta::schemas::{Differs, Place, compare_schemas};
+    let (mut a, mut b) = (Db::new().await, Db::new().await);
+    // The server makes up other names for the keys, and that is no difference.
+    let both = "CREATE TABLE dbo.Same (Id int PRIMARY KEY, X int UNIQUE DEFAULT 1 CHECK (X > 0));\nGO\nCREATE VIEW dbo.V AS SELECT Id FROM dbo.Same;\nGO\n";
+    a.run(&format!(
+        "{both}CREATE SCHEMA shop\nGO\nCREATE TABLE dbo.Orders (Id int PRIMARY KEY, Note nvarchar(50));\nGO\n\
+         CREATE TABLE shop.Lines (Id int PRIMARY KEY, OrderId int REFERENCES dbo.Orders);\nGO\n\
+         CREATE TRIGGER shop.Watch ON shop.Lines AFTER INSERT AS SET NOCOUNT ON;\nGO\n\
+         CREATE FUNCTION shop.Twice (@i int) RETURNS int AS BEGIN RETURN @i * 2 END\nGO\n\
+         CREATE PROC dbo.P AS SELECT 'new' AS v;\nGO\nCREATE VIEW shop.Uses AS SELECT shop.Twice(Id) AS t FROM shop.Lines;"
+    ))
+    .await;
+    b.run(&format!(
+        "{both}CREATE TABLE dbo.Orders (Id int PRIMARY KEY, Note nvarchar(20));\nGO\nCREATE TABLE dbo.Old (Id int);\nGO\n\
+         CREATE PROC dbo.P AS SELECT 'old' AS v;"
+    ))
+    .await;
+    let s = Server::new(options(""), None);
+    let (first, second) = (Place { server: s.clone(), database: a.name.clone() }, Place { server: s.clone(), database: b.name.clone() });
+    let compare = async || compare_schemas(&first, &second, &Progress::default()).await.unwrap().unwrap();
+    let found = |s: &meta::schemas::Schemas| s.differences.iter().map(|d| format!("{:?} {}", d.how, d.object.title())).collect::<Vec<_>>();
+    let one = compare().await;
+    assert_eq!(
+        found(&one),
+        [
+            "OnlySecond dbo.Old",
+            "Changed dbo.Orders",
+            "OnlyFirst shop.Lines",
+            "OnlyFirst shop.Uses",
+            "Changed dbo.P",
+            "OnlyFirst shop.Twice"
+        ]
+    );
+    assert_eq!(one.same, 2);
+    let orders = one.differences.iter().find(|d| d.how == Differs::Changed).unwrap();
+    assert!(orders.first.contains("nvarchar(50)") && orders.second.contains("nvarchar(20)") && !orders.first.contains(&a.name));
+
+    // The script does what can be done without losing anything, and says the rest.
+    let script = one.script(&first, &second).await.unwrap();
+    assert!(script.contains("-- The table dbo.Orders is different.") && script.contains("left alone: the table dbo.Old"), "{script}");
+    assert!(!script.contains("DROP") && !script.contains(&format!("USE [{}]", a.name)), "{script}");
+    b.run(&script).await;
+    assert_eq!(found(&compare().await), ["OnlySecond dbo.Old", "Changed dbo.Orders"], "{script}");
+
+    // Against itself, and stopped.
+    let itself = compare_schemas(&first, &first, &Progress::default()).await.unwrap().unwrap();
+    assert_eq!((itself.differences.len(), itself.same), (0, 7));
+    let stop = Progress::default();
+    stop.stop.store(true, Ordering::Relaxed);
+    assert!(compare_schemas(&first, &second, &stop).await.unwrap().is_none());
+    a.drop().await;
+    b.drop().await;
+}

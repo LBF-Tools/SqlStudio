@@ -44,6 +44,7 @@ actions!(
         RunOnServers,
         TopQueries,
         ShowDiagram,
+        CompareSchemas,
         Stop,
         ChooseDatabase,
         LikeApplication,
@@ -275,6 +276,7 @@ pub const COMMANDS: &[Command] = commands! {
         "script-execute" "Script as EXEC" ScriptExecute [];
         "generate-scripts" "Script many objects..." GenerateScripts [];
         "diagram" "Diagram of tables and foreign keys" ShowDiagram [];
+        "compare-databases" "Compare with another database..." CompareSchemas [];
         "top-queries" "Queries that took the most time" TopQueries [];
         "import-file" "Import a text file (CSV)..." ImportFile [];
         "back-up" "Back up a database..." BackUp [] separate;

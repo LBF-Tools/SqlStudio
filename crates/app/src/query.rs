@@ -16,6 +16,7 @@ use crate::jobs_view::{JobsEvent, JobsView};
 use crate::picker::{self, Item};
 use crate::plan_view::{Moment, PlanEvent, PlanView};
 use crate::row_editor::{RowEditor, RowsEvent};
+use crate::schemas_view::{SchemasEvent, SchemasView};
 use crate::servers::{self, Target};
 use crate::shared::{Shared, kept};
 use crate::sqlcmd::{self, Other};
@@ -299,6 +300,8 @@ pub struct QueryTab {
     diagram: Option<(Entity<DiagramView>, Subscription)>,
     /// Shows how two results differ instead.
     comparison: Option<(Entity<CompareView>, Subscription)>,
+    /// Shows how two databases differ instead.
+    schemas: Option<(Entity<SchemasView>, Subscription)>,
     /// What the results came out of. `None` if that was on other servers.
     source: Option<String>,
     /// Designs a table instead.
@@ -395,6 +398,7 @@ impl QueryTab {
             trace: None,
             diagram: None,
             comparison: None,
+            schemas: None,
             source: None,
             design: None,
             store: None,
@@ -505,6 +509,25 @@ impl QueryTab {
             });
         });
         self.comparison = Some((view, events));
+    }
+
+    /// Makes this a tab for the differences of two databases.
+    pub fn show_schemas(&mut self, first: meta::schemas::Place, second: meta::schemas::Place, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        let view = cx.new(|cx| SchemasView::new(engine, first, second, window, cx));
+        let events = cx.subscribe(&view, |_, _, e: &SchemasEvent, cx| {
+            cx.emit(match e {
+                SchemasEvent::Changed => TabEvent::Changed,
+                SchemasEvent::Open(text) => TabEvent::OpenScript(text.clone()),
+                SchemasEvent::Value { title, text } => TabEvent::OpenValue { title: title.clone(), text: text.clone() },
+                SchemasEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
+            });
+        });
+        self.schemas = Some((view, events));
+    }
+
+    pub fn schemas(&self) -> Option<&Entity<SchemasView>> {
+        self.schemas.as_ref().map(|s| &s.0)
     }
 
     pub fn comparison(&self) -> Option<&Entity<CompareView>> {
@@ -655,6 +678,7 @@ impl QueryTab {
             && self.trace.is_none()
             && self.diagram.is_none()
             && self.comparison.is_none()
+            && self.schemas.is_none()
             && self.design.is_none()
             && self.store.is_none()
     }
@@ -678,6 +702,10 @@ impl QueryTab {
         }
         if let Some(c) = self.comparison().cloned() {
             c.update(cx, |c, cx| c.focus(window, cx));
+            return;
+        }
+        if let Some(s) = self.schemas().cloned() {
+            s.update(cx, |s, cx| s.focus(window, cx));
             return;
         }
         if let Some(d) = self.design().cloned() {
@@ -1121,6 +1149,9 @@ impl QueryTab {
         }
         if let Some(d) = self.diagram().cloned() {
             return d.update(cx, |d, cx| d.read(cx));
+        }
+        if let Some(s) = self.schemas().cloned() {
+            return s.update(cx, |s, cx| s.read(window, cx));
         }
         if self.design.is_some() || self.comparison.is_some() {
             return;
@@ -2224,6 +2255,16 @@ impl Render for QueryTab {
                 .size_full()
                 .key_context("Query")
                 .on_action(move |_: &Execute, window, cx| read.update(cx, |s, cx| s.read(window, cx)))
+                .child(s)
+                .into_any_element();
+        }
+        if let Some(s) = self.schemas().cloned() {
+            let (read, stop) = (s.clone(), s.clone());
+            return div()
+                .size_full()
+                .key_context("Query")
+                .on_action(move |_: &Execute, window, cx| read.update(cx, |s, cx| s.read(window, cx)))
+                .on_action(move |_: &Stop, _, cx| stop.update(cx, |s, cx| s.stop(cx)))
                 .child(s)
                 .into_any_element();
         }

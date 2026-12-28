@@ -18,6 +18,7 @@ mod generate;
 mod import;
 mod jobs;
 mod rows;
+pub mod schemas;
 mod script;
 mod server;
 mod snapshot;
