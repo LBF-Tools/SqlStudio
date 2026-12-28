@@ -1,7 +1,7 @@
 //! Runs against a real server: `TEST_SQL_SERVER`, or the project's LocalDB.
 use meta::{
     Activity, Agent, Backup, BackupKind, Catalog, CheckPart, Design, Field, ForeignPart, Generate, How, Import, ImportColumn, IndexPart,
-    JobOutcome, Kind, Object, Progress, Restore, Server, Session, SessionText, StoreState, Work, chain,
+    JobOutcome, Kind, Object, Progress, Restore, Server, Session, SessionText, StoreState, TraceFilter, Work, chain,
 };
 use results::ResultSet;
 use std::sync::Arc;
@@ -1345,4 +1345,153 @@ async fn jobs_say_what_they_do_and_how_they_went() {
     if agent == Agent::Missing {
         assert!(refused.unwrap_err().to_string().contains("not currently running"));
     }
+}
+
+/// Tests that look at the traces of the whole server take turns.
+static TRACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Runs a trace while `work` goes on, and returns what it saw and lost.
+async fn traced(f: TraceFilter, work: impl Future<Output = ()>) -> (Vec<meta::TraceEvent>, u64) {
+    let s = Server::new(options(""), None);
+    let trace = s.start_trace(&f).await.unwrap();
+    let (stop, seen) = (Cancel::default(), std::sync::Mutex::new((vec![], 0)));
+    let watch = trace.run(stop.clone(), |e, lost| {
+        let mut s = seen.lock().unwrap();
+        s.0.extend(e);
+        s.1 += lost;
+    });
+    let (done, ()) = tokio::join!(watch, async {
+        work.await;
+        // The server passes events on after a second at most.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        stop.cancel();
+    });
+    done.unwrap();
+    seen.into_inner().unwrap()
+}
+
+/// A connection with a name of its own.
+async fn called(application: &str, database: &str) -> Connection {
+    Connection::connect(&Options { application: application.into(), ..options(database) }, &Cancel::default(), |_| {}).await.unwrap()
+}
+
+async fn traces_left(c: &mut Connection) -> i32 {
+    let e = c
+        .run_quietly("SELECT COUNT(*) FROM sys.server_event_sessions WHERE name LIKE 'MsSqlDevClient trace %'", &Cancel::default())
+        .await
+        .unwrap();
+    let Some(Event::Results(s)) = e.into_iter().next() else { panic!() };
+    s.full_text(0, 0).unwrap().unwrap().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_sees_what_the_server_is_asked() {
+    let _turn = TRACES.lock().await;
+    let name = format!("traced {}", std::process::id());
+    let mut c = called(&name, "tempdb").await;
+    // Deadlocks of other tests would turn up here, because those have no filter.
+    let filter = || TraceFilter { application: name.clone(), deadlocks: false, ..Default::default() };
+    let (seen, lost) = traced(filter(), async {
+        for sql in ["SELECT N'سلام ]]> <b>&' AS x", "SELECT 1/0 AS x", "EXEC sp_executesql N'WAITFOR DELAY ''00:00:00.05'''"] {
+            let _ = c.run_quietly(sql, &Cancel::default()).await;
+        }
+        let stop = Cancel::default();
+        let wait = c.run_quietly("WAITFOR DELAY '00:00:20'", &stop);
+        let _ = tokio::join!(wait, async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            stop.cancel();
+        });
+    })
+    .await;
+    assert_eq!(lost, 0);
+    let kinds: Vec<&str> = seen.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "Batch").count(), 4, "{seen:#?}");
+    assert!(kinds.contains(&"Error") && kinds.contains(&"Given up"), "{kinds:?}");
+    assert_eq!(
+        (seen[0].sql.as_str(), seen[0].database.as_str(), seen[0].program.as_str()),
+        ("SELECT N'سلام ]]> <b>&' AS x", "tempdb", name.as_str())
+    );
+    let error = seen.iter().find(|e| e.kind == "Error").unwrap();
+    assert_eq!(
+        (error.message.as_str(), error.sql.as_str()),
+        ("Msg 8134, Level 16, State 1: Divide by zero error encountered.", "SELECT 1/0 AS x")
+    );
+    let slow = seen.iter().find(|e| e.sql.contains("00:00:00.05")).unwrap();
+    assert!(slow.milliseconds.unwrap() >= 45.0, "{slow:?}");
+
+    // Only slow ones, and only of one database.
+    let (seen, _) = traced(TraceFilter { at_least: 40, database: "empd".into(), errors: false, ..filter() }, async {
+        for sql in ["SELECT 1", "WAITFOR DELAY '00:00:00.06'", "USE master", "WAITFOR DELAY '00:00:00.07'"] {
+            c.run_quietly(sql, &Cancel::default()).await.unwrap();
+        }
+    })
+    .await;
+    assert_eq!(seen.iter().map(|e| e.sql.as_str()).collect::<Vec<_>>(), ["WAITFOR DELAY '00:00:00.06'"]);
+
+    // Whatever cannot be kept is counted.
+    let (seen, lost) = traced(TraceFilter { errors: false, ..filter() }, async {
+        for n in 0..3000 {
+            c.run_quietly(&format!("SELECT {n}"), &Cancel::default()).await.unwrap();
+        }
+    })
+    .await;
+    assert_eq!(seen.len() as u64 + lost, 3000, "{} seen, {lost} lost", seen.len());
+
+    // Nothing stays on the server, not even from a program that crashed.
+    assert_eq!(traces_left(&mut c).await, 0);
+    let s = Server::new(options(""), None);
+    drop(s.start_trace(&filter()).await.unwrap());
+    assert_eq!(traces_left(&mut c).await, 1);
+    // Another one that is still wanted stays.
+    let kept = s.start_trace(&filter()).await.unwrap();
+    let mut left = 0;
+    for _ in 0..50 {
+        // The server needs a moment to see that a connection is gone.
+        s.start_trace(&filter())
+            .await
+            .unwrap()
+            .run(
+                {
+                    let c = Cancel::default();
+                    c.cancel();
+                    c
+                },
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        left = traces_left(&mut c).await;
+        if left == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(left, 1);
+    let stop = Cancel::default();
+    stop.cancel();
+    kept.run(stop, |_, _| {}).await.unwrap();
+    assert_eq!(traces_left(&mut c).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deadlock_is_seen() {
+    let _turn = TRACES.lock().await;
+    let mut db = Db::new().await;
+    db.run("CREATE TABLE dbo.a (i int); CREATE TABLE dbo.b (i int); INSERT dbo.a VALUES (1); INSERT dbo.b VALUES (1);").await;
+    let (mut one, mut two) = (called("deadlock", &db.name).await, called("deadlock", &db.name).await);
+    let filter = TraceFilter { queries: false, errors: false, ..Default::default() };
+    let name = db.name.clone();
+    let (seen, _) = traced(filter, async {
+        let never = Cancel::default();
+        one.run_quietly("BEGIN TRAN; UPDATE dbo.a SET i = 2", &never).await.unwrap();
+        two.run_quietly("BEGIN TRAN; UPDATE dbo.b SET i = 2", &never).await.unwrap();
+        let (x, y) = tokio::join!(one.run_quietly("UPDATE dbo.b SET i = 3", &never), two.run_quietly("UPDATE dbo.a SET i = 3", &never));
+        assert!(x.is_err() != y.is_err(), "one of them has to give way");
+    })
+    .await;
+    drop((one, two));
+    db.drop().await;
+    let ours: Vec<_> = seen.iter().filter(|e| e.sql.contains(&name)).collect();
+    assert_eq!(ours.len(), 1, "{seen:?}");
+    assert!(ours[0].kind == "Deadlock" && ours[0].sql.starts_with("<deadlock>") && ours[0].sql.ends_with("</deadlock>"), "{:?}", ours[0]);
 }

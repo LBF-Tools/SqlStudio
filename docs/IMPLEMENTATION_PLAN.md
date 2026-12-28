@@ -475,6 +475,18 @@ Not checked yet, because LocalDB has no Agent:
 - [ ] A job that really runs: its state in the list, starting and stopping it. The server's refusal is shown
 - [ ] A history of many thousands of lines, and jobs that a master server sends out
 
+### After 1.0: live trace
+
+- [x] Queries, calls, errors, queries that were given up, and deadlocks
+- [x] Filters by database, program, login and time, which the server applies
+- [x] Every event has a number, so what was lost is counted and shown
+- [x] Nothing stays on the server: not after Stop, a closed tab or a closed app, and what a crash leaves is removed by the next trace
+
+Not checked yet:
+
+- [ ] What it costs a busy server
+- [ ] Servers before SQL Server 2025, and a login with only the two permissions
+
 ---
 
 ## 5. Risks
@@ -505,6 +517,8 @@ Not checked yet, because LocalDB has no Agent:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | The trace reads the memory of an Extended Events session (`ring_buffer`) every second, faster when much happens. What SSMS uses for its live view is not documented, and a file would have to lie on the server |
+| 2026-12-28 | A trace is named after its connection: number and login time. So a new one can tell which others nobody owns any more, and never takes away one that is in use |
 | 2026-12-28 | Jobs are read with the procedures of `msdb`, not from its tables: the roles of the Agent may only call those. They answer on LocalDB too, so everything but a running job can be tested |
 | 2026-12-28 | The installer uses the 32-bit programs of the packer: 16.6 MB instead of 19.7. The app in it stays 64-bit. On a 32-bit Windows it would install and then not start, instead of saying so at once |
 | 2026-12-28 | A script for `sqlcmd` is worked out as a whole before it runs, because nothing in it depends on the answers of the server. `sqlcmd` finds out in the middle that a file is missing |

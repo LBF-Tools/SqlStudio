@@ -70,7 +70,7 @@ No usage survey of SSMS features was found. This tiering is a judgement based on
 5. Flat-file import. **Built** on 2026-12-28
 6. SQLCMD mode, multi-server queries, client statistics. **Built** on 2026-12-28
 7. SQL Agent: view jobs, start a job, read its history. **Built** on 2026-12-28
-8. Live trace through Extended Events
+8. Live trace through Extended Events. **Built** on 2026-12-28
 9. Read-only relationship diagram
 10. Compare two result sets; follow foreign keys from the grid
 11. Schema compare and DACPAC/BACPAC, through an optional download of Microsoft's `SqlPackage`

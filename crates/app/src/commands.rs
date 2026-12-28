@@ -102,6 +102,7 @@ actions!(
         Disconnect,
         ShowActivity,
         ShowJobs,
+        ShowTrace,
         EndSession,
         ShowPalette,
         NextTab,
@@ -280,6 +281,7 @@ pub const COMMANDS: &[Command] = commands! {
         "object-explorer" "Object Explorer" ToggleExplorer ["f8"];
         "activity" "Activity of the server" ShowActivity ["ctrl-alt-a"];
         "jobs" "Jobs of SQL Server Agent" ShowJobs [];
+        "trace" "Watch the queries of the server" ShowTrace [];
         "palette" "All commands..." ShowPalette ["ctrl-shift-p"] separate;
         "next-tab" "Next tab" NextTab ["ctrl-tab"] separate;
         "previous-tab" "Previous tab" PreviousTab ["ctrl-shift-tab"];

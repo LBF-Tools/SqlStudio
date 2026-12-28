@@ -847,6 +847,7 @@ impl Explorer {
             return menu
                 .menu("Activity", Box::new(ShowActivity))
                 .menu("Jobs of SQL Server Agent", Box::new(ShowJobs))
+                .menu("Watch its queries", Box::new(ShowTrace))
                 .menu("Restore a database...", Box::new(RestoreBackup))
                 .separator()
                 .menu("Refresh", Box::new(RefreshExplorer))

@@ -28,6 +28,7 @@ mod sqlcmd;
 mod stall;
 mod statistics;
 mod store_view;
+mod trace_view;
 mod update;
 mod viewer;
 mod workspace;

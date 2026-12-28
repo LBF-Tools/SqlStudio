@@ -77,6 +77,7 @@ impl Workspace {
         });
         let quit = cx.on_app_quit(|w: &mut Self, cx| {
             w.keep_now(cx);
+            crate::trace_view::end_all();
             async {}
         });
         form.update(cx, |f, cx| f.focus(window, cx));
@@ -414,9 +415,9 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Shows what a server is doing, or its jobs: the one chosen in the tree if the keyboard is
+    /// Opens a tab about a whole server: the one chosen in the tree if the keyboard is
     /// there, or that of the current tab. There is one such tab for each server.
-    fn show_server(&mut self, jobs: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_server(&mut self, about: OfServer, window: &mut Window, cx: &mut Context<Self>) {
         let login = self.explorer.read(cx).server_at_hand(window, cx).or_else(|| self.current().and_then(|t| t.read(cx).login.clone()));
         let Some(login) = login else {
             notice("Connect to a server first.".into(), false, window, cx);
@@ -424,7 +425,11 @@ impl Workspace {
         };
         let same = |t: &Entity<QueryTab>| {
             let t = t.read(cx);
-            let kind = if jobs { t.jobs().is_some() } else { t.activity().is_some() };
+            let kind = match about {
+                OfServer::Sessions => t.activity().is_some(),
+                OfServer::Jobs => t.jobs().is_some(),
+                OfServer::Queries => t.trace().is_some(),
+            };
             let there = t.login.as_ref().filter(|_| kind).map(|l| &l.profile);
             there.is_some_and(|p| p.server.eq_ignore_ascii_case(&login.profile.server) && p.user == login.profile.user)
         };
@@ -438,10 +443,19 @@ impl Workspace {
         }
         let tab = self.make_tab(String::new(), window, cx);
         tab.update(cx, |t, cx| {
-            t.title = format!("{} {}", if jobs { "Jobs of" } else { "Activity of" }, login.profile.server).into();
+            let what = match about {
+                OfServer::Sessions => "Activity",
+                OfServer::Jobs => "Jobs",
+                OfServer::Queries => "Queries",
+            };
+            t.title = format!("{what} of {}", login.profile.server).into();
             let server = Server::new(login.options(""), None);
             t.set_login(login);
-            if jobs { t.show_jobs(server, window, cx) } else { t.show_activity(server, window, cx) }
+            match about {
+                OfServer::Sessions => t.show_activity(server, window, cx),
+                OfServer::Jobs => t.show_jobs(server, window, cx),
+                OfServer::Queries => t.show_trace(server, window, cx),
+            }
         });
         self.tabs.push(tab);
         self.activate(self.tabs.len() - 1, window, cx);
@@ -571,6 +585,8 @@ impl Workspace {
         let changed = count(&|t| t.not_applied(cx).is_some());
         let backup = crate::backup::is_running();
         if self.closing || open + running + changed == 0 && !backup {
+            // Afterwards nobody is there to do it.
+            crate::trace_view::end_all();
             return true;
         }
         let mut losses = vec![];
@@ -590,6 +606,7 @@ impl Workspace {
         let me = cx.entity().downgrade();
         ask(format!("Close {}?", crate::APP_NAME), losses, "Close", window, cx, move |window, cx| {
             let _ = me.update(cx, |w, _| w.closing = true);
+            crate::trace_view::end_all();
             window.remove_window();
         });
         false
@@ -1067,6 +1084,7 @@ impl Workspace {
         let exporting = exporting.or_else(|| t.design().map(|d| d.read(cx).status(cx)));
         let exporting = exporting.or_else(|| t.store().map(|s| s.read(cx).status()));
         let exporting = exporting.or_else(|| t.jobs().map(|j| j.read(cx).status()));
+        let exporting = exporting.or_else(|| t.trace().map(|v| v.read(cx).status(cx)));
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -1100,11 +1118,20 @@ impl Workspace {
     }
 }
 
+/// What a tab about a whole server shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfServer {
+    Sessions,
+    Jobs,
+    /// As they come in.
+    Queries,
+}
+
 /// Why a tab without SQL cannot have another connection or database.
 fn belongs(t: &QueryTab) -> &'static str {
     if t.store().is_some() {
         "This tab belongs to one database. Open another one from the tree."
-    } else if t.activity().is_none() && t.jobs().is_none() {
+    } else if t.activity().is_none() && t.jobs().is_none() && t.trace().is_none() {
         "This tab belongs to one table. Open another one from the tree."
     } else {
         "This tab is about the whole server. Open another one from the tree."
@@ -1233,8 +1260,9 @@ impl Render for Workspace {
                 let on = !Shared::settings(cx).object_explorer;
                 w.show_explorer(on, window, cx);
             }))
-            .on_action(cx.listener(|w, _: &ShowActivity, window, cx| w.show_server(false, window, cx)))
-            .on_action(cx.listener(|w, _: &ShowJobs, window, cx| w.show_server(true, window, cx)))
+            .on_action(cx.listener(|w, _: &ShowActivity, window, cx| w.show_server(OfServer::Sessions, window, cx)))
+            .on_action(cx.listener(|w, _: &ShowJobs, window, cx| w.show_server(OfServer::Jobs, window, cx)))
+            .on_action(cx.listener(|w, _: &ShowTrace, window, cx| w.show_server(OfServer::Queries, window, cx)))
             .on_action(cx.listener(|w, _: &FindObject, window, cx| {
                 if !Shared::settings(cx).object_explorer {
                     w.show_explorer(true, window, cx);
@@ -3305,6 +3333,48 @@ mod tests {
         w.update_in(cx, |w, window, cx| w.activate(1, window, cx));
         cx.simulate_keystrokes("f5");
         wait(&w, cx, |w, cx| ready(w, cx) && w.tabs[1].read(cx).jobs().unwrap().read(cx).jobs().iter().all(|j| j.name != name));
+    }
+
+    #[gpui::test]
+    fn queries_of_the_server_are_watched(cx: &mut TestAppContext) {
+        let (w, cx) = open("", false, cx);
+        cx.dispatch_action(ShowTrace);
+        let view = tab(&w, cx).read_with(cx, |t, _| t.trace().cloned().expect("no trace"));
+        // What makes no sense is said, and nothing starts.
+        view.update_in(cx, |v, window, cx| v.set_filter("", "soon", window, cx));
+        cx.simulate_keystrokes("f5");
+        assert!(view.read_with(cx, |v, _| v.is_off() && v.error().unwrap().contains("not a number")));
+        view.update_in(cx, |v, window, cx| v.set_filter(crate::APP_NAME, "", window, cx));
+        cx.simulate_keystrokes("f5");
+        wait(&w, cx, |_, cx| view.read(cx).is_on());
+        assert_eq!(crate::trace_view::count(), 1);
+        // Queries of the other tab turn up while it goes on.
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        let mark = format!("SELECT {} AS watched", std::process::id());
+        run(&w, &mark, cx);
+        w.update_in(cx, |w, window, cx| w.activate(1, window, cx));
+        let place = |v: &crate::trace_view::TraceView, cx: &App| {
+            let set = v.grid()?.read(cx).set().clone();
+            (0..set.rows()).find(|r| set.full_text(*r, meta::TRACE_SQL).unwrap().as_deref() == Some(&mark))
+        };
+        wait(&w, cx, |_, cx| place(view.read(cx), cx).is_some());
+        let row = view.read_with(cx, |v, cx| place(v, cx).unwrap());
+        let grid = view.read_with(cx, |v, _| v.grid().cloned().unwrap());
+        grid.update(cx, |g, cx| g.choose_row(row, cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, cx| v.shown_sql(cx)), mark);
+        cx.simulate_keystrokes("shift-escape");
+        wait(&w, cx, |_, cx| view.read(cx).is_off());
+        assert_eq!((view.read_with(cx, |v, _| v.error().map(str::to_string)), crate::trace_view::count()), (None, 0));
+        assert!(grid.read_with(cx, |g, _| g.set().is_finished()));
+        // Closing the window waits until the server has none any more.
+        cx.simulate_keystrokes("f5");
+        wait(&w, cx, |_, cx| view.read(cx).is_on());
+        crate::trace_view::end_all();
+        assert_eq!(crate::trace_view::count(), 0);
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        run(&w, "SELECT COUNT(*) FROM sys.server_event_sessions WHERE name LIKE 'MsSqlDevClient trace %'", cx);
+        assert_eq!(answer(&w, cx), "0");
     }
 
     #[gpui::test]

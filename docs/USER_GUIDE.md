@@ -97,6 +97,14 @@ The list is read every 5 seconds while you can see it, and waits while several c
 
 **Its plan so far** opens the plan of what a session runs, with the rows counted up to now. That needs SQL Server 2016 SP1 or later. Before 2019 the server counts nothing unless it was told to, and then there may be no plan.
 
+## Watch the queries of a server
+
+**View > Watch the queries of the server** shows every query from the moment you press **Start** (F5), with its time, processor time, reads and rows, and who sent it. Errors come with the SQL that caused them, a deadlock with its XML. **Given up** means that a program did not wait any longer, often because of a timeout. Stop with **Stop** or Shift+Escape; after that the list can be sorted and filtered.
+
+On a busy server, say first what you look for: a part of the name of a database, program or login, or the least time in milliseconds. If events come faster than they can be read, the oldest are lost, and you see how many. The filters do not apply to deadlocks.
+
+It needs the permissions `ALTER ANY EVENT SESSION` and `VIEW SERVER STATE`. While it runs, the server keeps an Extended Events session whose name begins with `MsSqlDevClient trace`. It is removed when you stop, close the tab or close the app. If the app is broken off, the next trace on that server removes it.
+
 ## Look at jobs
 
 **View > Jobs of SQL Server Agent**, or a right-click on a server in the tree, lists its jobs: what each does now, how it went the last time and when it runs next. While one runs, the list is read again every three seconds.

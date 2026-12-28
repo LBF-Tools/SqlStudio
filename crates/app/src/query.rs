@@ -18,6 +18,7 @@ use crate::shared::{Shared, kept};
 use crate::sqlcmd::{self, Other};
 use crate::statistics::{Cost, Costs};
 use crate::store_view::{StoreEvent, StoreView};
+use crate::trace_view::{TraceView, TraceViewEvent};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{Editor, EditorState, Enter, InputEvent, Position, Rope, RopeExt as _};
@@ -282,6 +283,8 @@ pub struct QueryTab {
     activity: Option<(Entity<ActivityView>, Subscription)>,
     /// Shows the jobs of a server instead.
     jobs: Option<(Entity<JobsView>, Subscription)>,
+    /// Shows what the server is asked instead.
+    trace: Option<(Entity<TraceView>, Subscription)>,
     /// Designs a table instead.
     design: Option<(Entity<Designer>, Subscription)>,
     /// Shows which queries took the most time instead.
@@ -373,6 +376,7 @@ impl QueryTab {
             rows: None,
             activity: None,
             jobs: None,
+            trace: None,
             design: None,
             store: None,
             _changes: [changes, moves],
@@ -438,6 +442,25 @@ impl QueryTab {
             });
         });
         self.jobs = Some((view, events));
+    }
+
+    /// Makes this a tab for the queries that a server gets.
+    pub fn show_trace(&mut self, server: Arc<Server>, window: &mut Window, cx: &mut Context<Self>) {
+        let (engine, production) = (self.engine.clone(), self.is_production());
+        let view = cx.new(|cx| TraceView::new(engine, server, production, window, cx));
+        let events = cx.subscribe(&view, |_, _, e: &TraceViewEvent, cx| {
+            cx.emit(match e {
+                TraceViewEvent::Changed => TabEvent::Changed,
+                TraceViewEvent::Open(text) => TabEvent::OpenScript(text.clone()),
+                TraceViewEvent::Value { title, text } => TabEvent::OpenValue { title: title.clone(), text: text.clone() },
+                TraceViewEvent::Notice { text, error } => TabEvent::Notice { text: text.clone(), error: *error },
+            });
+        });
+        self.trace = Some((view, events));
+    }
+
+    pub fn trace(&self) -> Option<&Entity<TraceView>> {
+        self.trace.as_ref().map(|t| &t.0)
     }
 
     pub fn jobs(&self) -> Option<&Entity<JobsView>> {
@@ -506,7 +529,12 @@ impl QueryTab {
 
     /// Whether this is an ordinary tab, with SQL in it.
     pub fn has_text(&self) -> bool {
-        self.rows.is_none() && self.activity.is_none() && self.jobs.is_none() && self.design.is_none() && self.store.is_none()
+        self.rows.is_none()
+            && self.activity.is_none()
+            && self.jobs.is_none()
+            && self.trace.is_none()
+            && self.design.is_none()
+            && self.store.is_none()
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
@@ -516,6 +544,10 @@ impl QueryTab {
         }
         if let Some(j) = self.jobs().cloned() {
             j.update(cx, |j, cx| j.focus(window, cx));
+            return;
+        }
+        if let Some(t) = self.trace().cloned() {
+            t.update(cx, |t, cx| t.focus(window, cx));
             return;
         }
         if let Some(d) = self.design().cloned() {
@@ -953,6 +985,9 @@ impl QueryTab {
         }
         if let Some(j) = self.jobs().cloned() {
             return j.update(cx, |j, cx| j.read(window, cx));
+        }
+        if let Some(t) = self.trace().cloned() {
+            return t.update(cx, |t, cx| t.start(window, cx));
         }
         if self.design.is_some() {
             return;
@@ -2048,6 +2083,16 @@ impl Render for QueryTab {
                 .key_context("Query")
                 .on_action(move |_: &Execute, window, cx| read.update(cx, |s, cx| s.read(window, cx)))
                 .child(s)
+                .into_any_element();
+        }
+        if let Some(t) = self.trace().cloned() {
+            let (start, stop) = (t.clone(), t.clone());
+            return div()
+                .size_full()
+                .key_context("Query")
+                .on_action(move |_: &Execute, window, cx| start.update(cx, |t, cx| t.start(window, cx)))
+                .on_action(move |_: &Stop, _, cx| stop.update(cx, |t, cx| t.stop(cx)))
+                .child(t)
                 .into_any_element();
         }
         if let Some(j) = self.jobs().cloned() {

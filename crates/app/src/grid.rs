@@ -237,6 +237,17 @@ impl Grid {
         cx.notify();
     }
 
+    /// Rows were added; `before` is how many there were. Whoever looks at the last
+    /// ones goes on doing so.
+    pub fn grew(&mut self, before: u64, cx: &mut Context<Self>) {
+        let last = self.row as f64 + f64::from((self.offset + self.room().1) / ROW);
+        if last >= before as f64 {
+            (self.row, self.offset) = (self.shown_rows(), 0.0);
+            self.clamp();
+        }
+        cx.notify();
+    }
+
     /// All rows are here now, so a search typed earlier can start.
     pub fn finished(&mut self, cx: &mut Context<Self>) {
         if self.finder.as_ref().is_some_and(|f| !f.text.is_empty()) && self.can_arrange() {

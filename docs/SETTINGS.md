@@ -127,6 +127,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `object-explorer` | Object Explorer | `f8` |
 | `activity` | Activity of the server | `ctrl-alt-a` |
 | `jobs` | Jobs of SQL Server Agent |  |
+| `trace` | Watch the queries of the server |  |
 | `palette` | All commands | `ctrl-shift-p` |
 | `next-tab` | Next tab | `ctrl-tab` |
 | `previous-tab` | Previous tab | `ctrl-shift-tab` |

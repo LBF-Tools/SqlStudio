@@ -20,6 +20,7 @@ mod script;
 mod server;
 mod snapshot;
 mod store;
+mod trace;
 mod types;
 mod version;
 
@@ -38,4 +39,5 @@ pub use rows::{quote, text_literal};
 pub use script::How;
 pub use server::{Database, Server};
 pub use store::{StoreState, StoredPlan, TopQuery, query_rows};
+pub use trace::{TRACE_SQL, Trace, TraceEvent, TraceFilter, trace_rows, write_events};
 pub use version::Columns;
