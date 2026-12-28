@@ -55,6 +55,16 @@ Ctrl+S shows the SQL and what it means: columns that are deleted, how many rows 
 
 The table is never copied behind your back. What would need that is refused: another order of columns, or numbering a column that is there already. Whatever stands in the way of a change is set aside and put back as it was. Triggers and special indexes are kept, and you change them with a script.
 
+## Import a text file
+
+Right-click a database or a table and choose **Import a text file (CSV)...**. The file can be separated by commas, semicolons, tabs or bars, and in UTF-8, UTF-16 or the Windows code page. All of that is recognised, and you can change what was guessed wrong.
+
+The whole file is read before anything is proposed, so the types fit every row and not only the first ones. Numbers such as `007` stay texts. If dates can be read in two ways, such as 03/04/2024, choose whether the day or the month comes first.
+
+If the table does not exist, it is made; you can change the names and types of its columns. If it exists, the rows are added to it, and the columns are found by their names. A column with numbers from the server is left out unless you tick it.
+
+All rows are imported, or none. If a value does not fit, you see its line and column. Nothing is cut or rounded to make it fit. An empty place and the word `NULL` mean that there is no value; in quotes they are texts. Binary columns cannot be filled from a file.
+
 ## See what a server is doing
 
 **View > Activity of the server** (Ctrl+Alt+A), or a right click on a server in the tree, lists its sessions. Whoever holds up others is on top, followed by those who wait. **Waiting** shows only them, and **Busy** leaves out connections that do nothing.

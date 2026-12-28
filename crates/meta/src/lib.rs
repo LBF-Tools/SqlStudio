@@ -13,6 +13,7 @@ mod describe;
 mod design;
 mod details;
 mod generate;
+mod import;
 mod rows;
 mod script;
 mod server;
@@ -30,6 +31,7 @@ pub use describe::{Definition, Description, Signature, definition, describe, sig
 pub use design::{CheckPart, Design, Field, ForeignPart, IndexPart, Note, Steps};
 pub use details::{Check, Column, Details, ForeignKey, Index, IndexKind, NamedText, Property, Trigger};
 pub use generate::{Generate, Progress};
+pub use import::{Import, ImportColumn, ImportError, Problem, TableColumn};
 pub use rows::{quote, text_literal};
 pub use script::How;
 pub use server::{Database, Server};

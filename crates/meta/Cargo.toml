@@ -6,6 +6,7 @@ publish.workspace = true
 description = "What is in a database: names, details, search and scripts. Knows nothing about the window."
 
 [dependencies]
+flat = { path = "../flat" }
 profiles = { path = "../profiles" }
 results = { path = "../results" }
 tds = { path = "../tds" }

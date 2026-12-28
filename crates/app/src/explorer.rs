@@ -859,6 +859,7 @@ impl Explorer {
                 menu = menu.menu("Select top 1000 rows", Box::new(SelectTop));
                 if o.kind == Kind::Table {
                     menu = menu.menu("Edit rows...", Box::new(EditRows)).menu("Design...", Box::new(DesignTable));
+                    menu = menu.menu("Import a text file (CSV)...", Box::new(ImportFile));
                 }
                 menu = menu.separator();
             }
@@ -880,7 +881,7 @@ impl Explorer {
         } else {
             menu = menu.menu("New query", Box::new(QueryHere)).menu("Script many objects...", Box::new(GenerateScripts)).separator();
             if let Some(Node::Database(_) | Node::Folder(_, Folder::Tables)) = &self.selected {
-                menu = menu.menu("New table...", Box::new(NewTable));
+                menu = menu.menu("New table...", Box::new(NewTable)).menu("Import a text file (CSV)...", Box::new(ImportFile));
             }
             if let Some(Node::Database(_)) = &self.selected {
                 menu = menu.menu("Queries that took the most time", Box::new(TopQueries)).separator();
@@ -1086,6 +1087,32 @@ impl Explorer {
         if let Some(place) = self.backup_place(p.0, cx) {
             backup::back_up(place, p.1.to_string(), window, cx);
         }
+    }
+
+    /// Imports into the chosen table, or into a new one of the chosen database.
+    pub fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.import_place(cx) {
+            Some((place, database, table)) => crate::import::open(place, database, table, window, cx),
+            None => nothing(window, cx),
+        }
+    }
+
+    fn import_place(&self, cx: &mut Context<Self>) -> Option<(backup::Place, String, Option<String>)> {
+        let (p, object) = self.target()?;
+        let place = self.backup_place(p.0, cx)?;
+        let (me, at) = (cx.entity().downgrade(), p.clone());
+        let done = Rc::new(move |cx: &mut App| {
+            let _ = me.update(cx, |e, cx| e.read_catalog(&at, cx));
+        });
+        let table = object.filter(|o| o.kind == Kind::Table).map(|o| format!("{}.{}", quote(&o.schema), quote(&o.name)));
+        Some((backup::Place { done, ..place }, p.1.to_string(), table))
+    }
+
+    /// Goes on as if somebody had chosen this file.
+    #[cfg(test)]
+    pub fn import_file(&mut self, file: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        let (place, database, table) = self.import_place(cx).unwrap();
+        crate::import::open_file(place, database, table, file.to_path_buf(), window, cx);
     }
 
     pub fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {

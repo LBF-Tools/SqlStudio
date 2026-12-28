@@ -115,6 +115,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `script-execute` | Script as EXEC |  |
 | `generate-scripts` | Script many objects |  |
 | `top-queries` | Queries that took the most time |  |
+| `import-file` | Import a text file (CSV) |  |
 | `back-up` | Back up a database |  |
 | `restore` | Restore a database |  |
 | `copy-name` | Copy name | `ctrl-c` |

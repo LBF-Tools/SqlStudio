@@ -53,6 +53,8 @@ opt-level = 3
 opt-level = 3
 [profile.ship.package.meta]
 opt-level = 3
+[profile.ship.package.flat]
+opt-level = 3
 
 # Buttons, menus and dialogs, settings and files: a few at a time. What the
 # window paints by itself calls GPUI for nearly everything.

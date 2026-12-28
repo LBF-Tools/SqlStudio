@@ -1,7 +1,7 @@
 //! Runs against a real server: `TEST_SQL_SERVER`, or the project's LocalDB.
 use meta::{
-    Activity, Backup, BackupKind, Catalog, CheckPart, Design, Field, ForeignPart, Generate, How, IndexPart, Kind, Object, Progress,
-    Restore, Server, Session, SessionText, StoreState, Work, chain,
+    Activity, Backup, BackupKind, Catalog, CheckPart, Design, Field, ForeignPart, Generate, How, Import, ImportColumn, IndexPart, Kind,
+    Object, Progress, Restore, Server, Session, SessionText, StoreState, Work, chain,
 };
 use results::ResultSet;
 use std::sync::Arc;
@@ -1061,5 +1061,227 @@ async fn query_store_says_what_took_long() {
     let old = Server::new(options("master"), None);
     old.pretend(12).await.unwrap();
     assert_eq!(old.top_queries(&db.name, 1).await.unwrap(), (StoreState::Unknown, vec![]));
+    db.drop().await;
+}
+
+/// A file for an import, and the import as the window would propose it.
+fn import(database: &str, name: &str, bytes: &[u8]) -> (std::path::PathBuf, Import) {
+    let path = std::env::temp_dir().join(format!("{database}_{name}.csv"));
+    std::fs::write(&path, bytes).unwrap();
+    let scan = flat::Scan::of(&path, flat::Format::guess(&path).unwrap(), |_| true).unwrap();
+    let reading = scan.reading();
+    let one = |c: &flat::Column| ImportColumn { name: c.name.clone(), ty: c.sql_type(reading), nullable: true, identity: false };
+    let columns = scan.columns.iter().map(|c| Some(one(c))).collect();
+    let (database, schema, table) = (database.into(), "dbo".into(), name.into());
+    let i = Import { file: path.clone(), format: scan.format, reading, database, schema, table, create: true, columns };
+    (path, i)
+}
+
+fn values(rows: Vec<Vec<(String, Option<String>)>>) -> Vec<Vec<String>> {
+    rows.into_iter().map(|r| r.into_iter().map(|c| c.1.unwrap_or("-".into())).collect()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_becomes_a_table() {
+    let mut db = Db::new().await;
+    let s = Server::new(options("master"), None);
+    let work = Work::default();
+    let text = "Id;Price;Day;At;Zone;Clock;Key;Ok;Rate;Name;Odd ]name\n\
+        1;1,5;03/04/2024;03/04/2024 5:06 PM;2024-01-31T10:00:00.5+02:00;10:00;6F9619FF-8B86-D011-B42D-00C04FC964FF;true;1e-5;caf\u{e9} \u{142} \u{1f600};a\n\
+        -2;;31/12/2023;31/12/2023 00:00;2024-01-31T10:00:00Z;23:59:59.25;{6F9619FF-8B86-D011-B42D-00C04FC964FF};false;-3;\"\";\"x\r\ny\"\n";
+    let (path, i) = import(&db.name, "New", text.as_bytes());
+    // The language of the server's session changes nothing.
+    assert_eq!(s.import(&i, &work).await.unwrap(), 2);
+    let sql = "SELECT Id, Price, CONVERT(char(10), Day, 126) AS d, CONVERT(char(19), At, 126) AS a, CONVERT(varchar(40), Zone, 126) AS z, \
+        CONVERT(varchar(20), Clock) AS c, CONVERT(char(36), [Key]) AS k, Ok, Rate, Name, DATALENGTH([Odd ]]name]) AS o FROM dbo.New ORDER BY Id DESC";
+    let guid = "6F9619FF-8B86-D011-B42D-00C04FC964FF";
+    assert_eq!(
+        values(db.rows(sql).await),
+        [
+            [
+                "1",
+                "1.5",
+                "2024-04-03",
+                "2024-04-03T17:06:00",
+                "2024-01-31T10:00:00.500+02:00",
+                "10:00:00.000",
+                guid,
+                "1",
+                "0.00001",
+                "caf\u{e9} \u{142} \u{1f600}",
+                "2"
+            ],
+            ["-2", "-", "2023-12-31", "2023-12-31T00:00:00", "2024-01-31T10:00:00+00:00", "23:59:59.250", guid, "0", "-3", "", "8"],
+        ]
+    );
+    // It exists now, so it cannot be made again.
+    let e = s.import(&i, &work).await.unwrap_err().to_string();
+    assert!(e.contains("New"), "{e}");
+    std::fs::remove_file(path).unwrap();
+    db.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_added_to_a_table_or_nothing_is() {
+    let mut db = Db::new().await;
+    db.run(
+        "CREATE TYPE dbo.Code FROM varchar(10);
+         GO
+         CREATE TABLE dbo.T (Id int IDENTITY NOT NULL PRIMARY KEY, Name varchar(20) COLLATE Latin1_General_CI_AS NOT NULL, Price decimal(6, 2) NULL CHECK (Price >= 0), \
+             At datetime NOT NULL DEFAULT GETDATE(), Twice AS Price * 2, V rowversion, Code dbo.Code NULL, Doc xml NULL, B varbinary(5) NULL);
+         CREATE TABLE dbo.Log (n int NOT NULL);
+         GO
+         CREATE TRIGGER dbo.Tr ON dbo.T AFTER INSERT AS INSERT dbo.Log SELECT COUNT(*) FROM inserted;
+         GO
+         CREATE VIEW dbo.Vw AS SELECT 1 AS a;",
+    )
+    .await;
+    let s = Server::new(options("master"), None);
+    let columns = s.import_columns(&db.name, "dbo", "T").await.unwrap().unwrap();
+    let short: Vec<_> = columns.iter().map(|c| (c.name.as_str(), c.ty.as_str(), c.nullable, c.identity, c.has_default)).collect();
+    let wanted = [
+        ("Id", "int", false, true, false),
+        ("Name", "varchar(20)", false, false, false),
+        ("Price", "decimal(6, 2)", true, false, false),
+        ("At", "datetime", false, false, true),
+        ("Code", "varchar(10)", true, false, false),
+        ("Doc", "xml", true, false, false),
+        ("B", "varbinary(5)", true, false, false),
+    ];
+    assert_eq!(short, wanted, "without what the server fills in");
+    assert_eq!(s.import_columns(&db.name, "dbo", "Nothing").await.unwrap(), None);
+    assert!(s.import_columns(&db.name, "dbo", "Vw").await.unwrap_err().to_string().contains("no table"));
+    // What an older server lacks is not asked for.
+    let old = Server::new(options("master"), None);
+    old.pretend(11).await.unwrap();
+    assert_eq!(old.import_columns(&db.name, "dbo", "T").await.unwrap().unwrap().len(), 7);
+
+    let to = |names: &[&str]| -> Vec<Option<ImportColumn>> {
+        let one = |n: &&str| {
+            let c = columns.iter().find(|c| c.name == *n)?;
+            Some(ImportColumn { name: c.name.clone(), ty: c.ty.clone(), nullable: c.nullable, identity: c.identity })
+        };
+        names.iter().map(one).collect()
+    };
+    let database = db.name.clone();
+    let add = |name: &str, text: &str, names: &[&str]| {
+        let (path, i) = import(&database, name, text.as_bytes());
+        (path, Import { table: "T".into(), create: false, columns: to(names), ..i })
+    };
+    let work = Work::default();
+    let (path, i) = add("good", "Name,x,Price,Doc\ncaf\u{e9},1,1.50,<a/>\nb,2,NULL,\n", &["Name", "", "Price", "Doc"]);
+    assert_eq!(s.import(&i, &work).await.unwrap(), 2);
+    std::fs::remove_file(path).unwrap();
+    // One can give the numbers oneself.
+    let (path, i) = add("ids", "Id,Name\n70,c\n", &["Id", "Name"]);
+    assert_eq!(s.import(&i, &work).await.unwrap(), 1);
+    std::fs::remove_file(path).unwrap();
+    let all = "SELECT Id, Name, Price, CONVERT(varchar(20), Doc) AS d, CASE WHEN At > DATEADD(day, -1, GETDATE()) THEN 1 ELSE 0 END AS now, \
+        (SELECT STRING_AGG(n, '+') FROM dbo.Log) AS log, (SELECT is_not_trusted FROM sys.check_constraints) AS untrusted FROM dbo.T ORDER BY Id";
+    let now = values(db.rows(all).await);
+    let rows = [
+        ["1", "caf\u{e9}", "1.50", "<a/>", "1", "2+1", "0"],
+        ["2", "b", "-", "-", "1", "2+1", "0"],
+        ["70", "c", "-", "-", "1", "2+1", "0"],
+    ];
+    assert_eq!(now, rows, "defaults, triggers and checks work");
+
+    // Whatever goes wrong late in the file, nothing stays.
+    let many = |last: &str| {
+        let mut t = String::from("Name,Price\n");
+        (0..25_000).for_each(|n| t += &format!("n{n},{}\n", n % 100));
+        t + last
+    };
+    for (name, last, parts) in [
+        (
+            "value",
+            "a,1.234\nb,x\n\"far too long for this\",1\nc,1\n",
+            vec!["Line 25002, Price: '1.234', it has 3 digits after the point, and 2 are kept.", "Line 25003", "3 rows have"],
+        ),
+        ("count", "a\n", vec!["Line 25002: it has 1 values and not 2.", "1 row has"]),
+        ("needed", ",1\n", vec!["Line 25002, Name: '', and this column needs a value."]),
+        ("check", "a,-1\n", vec!["lines 20002 to 25002", "CHECK"]),
+        ("letter", "\u{142}\u{f3}d\u{17a},1\n", vec!["Line 25002, Name", "'\u{142}'", "nvarchar"]),
+    ] {
+        let (path, i) = add(name, &many(last), &["Name", "Price"]);
+        let e = s.import(&i, &Work::default()).await.unwrap_err().to_string();
+        assert!(parts.iter().all(|p| e.contains(p)), "{name}: {e}");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(values(db.rows(all).await), now, "{name}");
+    }
+    // Binary columns are refused before anything is read.
+    let (path, i) = add("binary", "B\n0x01\n", &["B"]);
+    assert!(s.import(&i, &work).await.unwrap_err().to_string().contains("varbinary(5)"));
+    std::fs::remove_file(path).unwrap();
+    db.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_is_stopped_and_leaves_nothing() {
+    let mut db = Db::new().await;
+    let s = Server::new(options("master"), None);
+    let mut text = String::from("Id,Name\n");
+    (0..400_000).for_each(|n| text += &format!("{n},Customer number {n}\n"));
+    let (path, i) = import(&db.name, "Big", text.as_bytes());
+    let work = Arc::new(Work::default());
+    let (w, server, import) = (work.clone(), s.clone(), i.clone());
+    let running = tokio::spawn(async move { server.import(&import, &w).await });
+    while work.percent.load(Ordering::Relaxed) == 0 && !running.is_finished() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    work.cancel.cancel();
+    let r = running.await.unwrap();
+    assert!(matches!(r, Err(meta::ImportError::Server(tds::Error::Cancelled))), "{r:?}");
+    // The server notices the lost connection and takes everything back.
+    let start = std::time::Instant::now();
+    while values(db.rows("SELECT COUNT(*) AS n FROM sys.tables WITH (NOLOCK)").await) != [["0"]] {
+        assert!(start.elapsed().as_secs() < 30, "the table is still there");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(s.import(&i, &Work::default()).await.unwrap(), 400_000);
+    println!("400,000 rows in {:?}", start.elapsed());
+    assert_eq!(values(db.rows("SELECT COUNT(*) AS n, MAX(Id) AS m, MAX(LEN(Name)) AS l FROM dbo.Big").await), [["400000", "399999", "22"]]);
+    std::fs::remove_file(path).unwrap();
+    db.drop().await;
+}
+
+/// Whenever it is stopped, all rows are there or none, and the answer says which.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_import_is_never_half_done() {
+    let mut db = Db::new().await;
+    db.run("CREATE TABLE dbo.Part (Id int NOT NULL)").await;
+    let s = Server::new(options("master"), None);
+    const ROWS: u64 = 60_000;
+    let text = (0..ROWS).fold(String::from("Id\n"), |t, n| t + &format!("{n}\n"));
+    let (path, i) = import(&db.name, "Part", text.as_bytes());
+    let mut i = Import { create: false, ..i };
+    i.columns.iter_mut().flatten().for_each(|c| c.nullable = false);
+    let start = std::time::Instant::now();
+    s.import(&i, &Work::default()).await.unwrap();
+    let whole = start.elapsed();
+    let (mut wanted, mut stopped) = (ROWS, 0);
+    // From the beginning to a little after the end, closer together near the end.
+    for n in 0..25u32 {
+        let work = Arc::new(Work::default());
+        let (w, server, import) = (work.clone(), s.clone(), i.clone());
+        let running = tokio::spawn(async move { server.import(&import, &w).await });
+        tokio::time::sleep(whole.mul_f64(if n < 10 { f64::from(n) / 14.0 } else { 0.7 + f64::from(n - 10) / 33.0 })).await;
+        work.cancel.cancel();
+        match running.await.unwrap() {
+            Ok(rows) => {
+                assert_eq!(rows, ROWS);
+                wanted += ROWS;
+            }
+            Err(meta::ImportError::Server(tds::Error::Cancelled)) => stopped += 1,
+            Err(e) => panic!("{e}"),
+        }
+        // Waits until the server has taken back what was stopped.
+        let now = values(db.rows("SELECT COUNT(*) AS n FROM dbo.Part WITH (TABLOCKX)").await);
+        assert_eq!(now, [[wanted.to_string()]], "stopped at step {n}");
+    }
+    println!("{stopped} of 25 were stopped");
+    assert!(stopped > 0);
+    std::fs::remove_file(path).unwrap();
     db.drop().await;
 }

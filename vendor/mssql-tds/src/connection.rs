@@ -22,7 +22,9 @@ pub(crate) mod datasource_parser;
 pub(crate) mod dns_cache;
 pub(crate) mod execution_context;
 pub(crate) mod instance_cache;
-pub(crate) mod metadata_retriever;
+// LOCAL PATCH (importing texts): public, so that a caller can describe the columns
+// it sends. The server converts them to those of the table.
+pub mod metadata_retriever;
 pub mod multi_subnet_failover;
 pub(crate) mod session_recovery;
 /// Primary client type and result set traits.

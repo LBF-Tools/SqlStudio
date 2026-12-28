@@ -8,6 +8,7 @@ description = "The window. The only crate that knows about GPUI."
 [dependencies]
 # The bundled SQL grammar stays off: see docs/M0_RESULTS.md.
 gpui-kit = "=1.1.0"
+flat = { path = "../flat" }
 edit = { path = "../edit" }
 local = { path = "../local" }
 # The editor takes its suggestions in these types.

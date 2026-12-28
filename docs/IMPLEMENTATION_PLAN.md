@@ -428,6 +428,21 @@ Not checked yet:
 - [ ] A login without VIEW SERVER STATE, and a Query Store with weeks of a busy server in it
 - [ ] The file dialog of the comparison. The test gives it the path
 
+### After 1.0: import of text files
+
+- [x] Encoding, separator and a line of names are recognised, and can be changed
+- [x] Types come from all rows. Numbers and dates that can be read in two ways stay texts until somebody says which
+- [x] A new table, or more rows for one that exists. Columns are found by name, or by their place in a file without names
+- [x] All or nothing, in one transaction. Checks, triggers and defaults work as for any other row
+- [x] A value that does not fit is named with its line and column. Nothing is rounded, cut or replaced by a similar letter
+- [x] It can be stopped, and goes on when the dialog is closed
+
+Not checked yet:
+
+- [ ] A file of several gigabytes, and a server on another computer
+- [ ] Always Encrypted, memory-optimized and temporal tables
+- [ ] The file dialog. The test gives it the path
+
 ---
 
 ## 5. Risks
@@ -458,6 +473,11 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | Fifth driver patch, one word: how a bulk load describes its columns is public. All values are sent as texts and the server converts them, so there is one way for every type. Only binary types cannot be filled like that |
+| 2026-12-28 | The server rounds `1.26` to `1.3` for a `decimal(5, 1)` and puts `l` for `ł` into a `varchar`, both without a word. Digits are checked before sending, and each letter outside ASCII is tried once before the end |
+| 2026-12-28 | A bulk load must say whether a column can be empty, exactly as the table does. Otherwise the server answers "Invalid column type from bcp client" |
+| 2026-12-28 | An import is stopped by closing its connection. The server then takes everything back, and nothing half sent has to be cancelled |
+| 2026-12-28 | A dialog gives the keyboard to its first button when it opens. Where Enter would do something there, the focus is set afterwards |
 | 2026-12-28 | The number of a session is asked for together with its settings, so connecting takes no extra round trip. The live plan needs it, because the connection itself is busy |
 | 2026-12-28 | The findings about a plan are for a query that has ended. While it runs they are left out |
 | 2026-12-28 | Plans are compared by what their operators do, not by where they stand. One more join moves everything else, and would make all of it look different |

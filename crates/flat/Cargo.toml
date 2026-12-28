@@ -1,0 +1,9 @@
+[package]
+name = "flat"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Text files with rows: how they are written, what types their columns have, and their values."
+
+[lints]
+workspace = true

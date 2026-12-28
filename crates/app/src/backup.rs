@@ -34,14 +34,14 @@ pub struct Place {
 }
 
 impl Place {
-    fn title(&self) -> String {
+    pub fn title(&self) -> String {
         let server = &self.server.options().server;
         if self.production { format!("PRODUCTION: {server}") } else { server.clone() }
     }
 }
 
 thread_local! {
-    /// Backups and restores that run now. Only the thread of the window counts them.
+    /// Backups, restores and imports that run now. Only the thread of the window counts them.
     static RUNNING: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -50,9 +50,9 @@ pub fn is_running() -> bool {
 }
 
 /// Counts one as running until it is dropped.
-struct Running;
+pub struct Running;
 impl Running {
-    fn new() -> Self {
+    pub fn new() -> Self {
         RUNNING.set(RUNNING.get() + 1);
         Self
     }
@@ -147,7 +147,7 @@ trait HasWork {
     fn work(&mut self) -> &mut Option<Arc<Work>>;
 }
 
-fn progress(work: Option<&Arc<Work>>, cx: &App) -> Option<AnyElement> {
+pub fn progress(work: Option<&Arc<Work>>, cx: &App) -> Option<AnyElement> {
     let work = work?.clone();
     let text = if work.cancel.is_cancelled() {
         "Stopping...".into()

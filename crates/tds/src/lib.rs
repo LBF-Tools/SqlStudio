@@ -3,9 +3,11 @@
 //! Everything a query produces is reported in order through one callback, and
 //! rows go straight from the wire into a [`results::ResultSet`].
 
+mod bulk;
 mod options;
 mod sink;
 
+pub use bulk::{BulkColumn, TextRows};
 pub use options::{Auth, Encryption, Options, ParseError};
 
 use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
@@ -137,6 +139,12 @@ impl Cancel {
 
     pub fn is_cancelled(&self) -> bool {
         *self.0.borrow()
+    }
+
+    /// Waits until somebody cancels.
+    pub async fn cancelled(&self) {
+        // It cannot fail: the sender lives as long as this.
+        let _ = self.0.subscribe().wait_for(|c| *c).await;
     }
 
     /// Passes the request on to the driver. For a batch, `sent` says when it was

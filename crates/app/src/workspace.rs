@@ -1250,6 +1250,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &DesignTable, window, cx| w.explorer.update(cx, |e, cx| e.design(false, window, cx))))
             .on_action(cx.listener(|w, _: &NewTable, window, cx| w.explorer.update(cx, |e, cx| e.design(true, window, cx))))
             .on_action(cx.listener(|w, _: &TopQueries, window, cx| w.explorer.update(cx, |e, cx| e.top_queries(window, cx))))
+            .on_action(cx.listener(|w, _: &ImportFile, window, cx| w.explorer.update(cx, |e, cx| e.import(window, cx))))
             .on_action(cx.listener(|w, _: &BackUp, window, cx| w.explorer.update(cx, |e, cx| e.back_up(window, cx))))
             .on_action(cx.listener(|w, _: &RestoreBackup, window, cx| w.explorer.update(cx, |e, cx| e.restore(window, cx))))
             .on_action(cx.listener(|w, _: &QueryHere, window, cx| w.explorer.update(cx, |e, cx| e.query_here(window, cx))))
@@ -3101,6 +3102,86 @@ mod tests {
         assert!(!d.read_with(cx, |d, cx| d.has_changes(cx)));
         press("ctrl-w", cx);
         assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 1, "nothing to ask");
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn a_file_is_imported(cx: &mut TestAppContext) {
+        use crate::backup::is_running;
+        use crate::import::testing::form;
+        let (name, w, cx) = shop(cx);
+        let folder = Folder::new();
+        let ready = |_: &Workspace, cx: &App| form().read(cx).is_ready();
+        let go = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let button = cx.debug_bounds("import-go").unwrap().center();
+            cx.simulate_click(button, Modifiers::none());
+        };
+        // A new table, named after the file.
+        let file = folder.file("new prices.csv", "Id;Price;From\n1;1,5;03/04/2024\n2;2,25;05/06/2024\n");
+        click(&w, &name, false, cx);
+        w.update_in(cx, |w, window, cx| w.explorer.update(cx, |e, cx| e.import_file(&file, window, cx)));
+        assert!(dialog(cx));
+        wait(&w, cx, ready);
+        assert_eq!(form().read_with(cx, |f, cx| f.shown(cx)), ["Id int", "Price decimal(18, 2)", "From nvarchar(50)"]);
+        form().update_in(cx, |f, window, cx| f.read_dates(flat::DateOrder::Day, window, cx));
+        assert_eq!(form().read_with(cx, |f, cx| f.shown(cx))[2], "From date");
+        press("enter", cx);
+        assert!(dialog(cx), "Enter does not close it");
+        wait(&w, cx, ready);
+        assert_eq!(form().read_with(cx, |f, cx| f.table(cx)), "dbo.new_prices");
+        type_text("Prices", cx);
+        assert_eq!(form().read_with(cx, |f, cx| f.table(cx)), "dbo.Prices", "typing replaces the name");
+        wait(&w, cx, ready);
+        assert_eq!(form().read_with(cx, |f, cx| f.problem(cx)), None);
+        go(cx);
+        assert!(cx.update(|_, _| is_running()));
+        wait(&w, cx, |_, _| !is_running());
+        cx.run_until_parked();
+        assert!(!dialog(cx), "it is done, so the dialog is gone");
+        wait(&w, cx, |w, cx| !w.explorer.read(cx).is_reading());
+        run(&w, "SELECT CONCAT(COUNT(*), ' ', SUM(Price), ' ', MONTH(MAX([From]))) FROM dbo.Prices", cx);
+        assert_eq!(answer(&w, cx), "2 3.75 6");
+
+        // More rows for it. Its columns are found by name, whatever else is there.
+        let file = folder.file("more.csv", "from,ID,Other\n2024-07-01,3,x\nsoon,4,y\n");
+        w.update_in(cx, |w, window, cx| w.explorer.update(cx, |e, cx| e.import_file(&file, window, cx)));
+        wait(&w, cx, ready);
+        assert_eq!(form().read_with(cx, |f, cx| f.shown(cx)).len(), 3, "it would make a table of that name");
+        form().update_in(cx, |f, window, cx| f.set_table("[dbo].prices", window, cx));
+        wait(&w, cx, ready);
+        assert_eq!(form().read_with(cx, |f, cx| f.shown(cx)), ["From date", "Id int"]);
+        form().update_in(cx, |f, window, cx| f.set_line(2, "Nowhere", None, window, cx));
+        assert!(form().read_with(cx, |f, cx| f.problem(cx)).unwrap().contains("no column Nowhere"));
+        form().update_in(cx, |f, window, cx| f.set_line(2, "", None, window, cx));
+        assert_eq!(form().read_with(cx, |f, cx| f.problem(cx)), None);
+        // What does not fit is said in the dialog, and nothing is added.
+        go(cx);
+        wait(&w, cx, |_, _| !is_running());
+        cx.run_until_parked();
+        assert!(dialog(cx));
+        let problem = form().read_with(cx, |f, cx| f.problem(cx)).unwrap();
+        assert!(problem.contains("Nothing was imported") && problem.contains("Line 3, From: 'soon', this is no date."), "{problem}");
+        // What the file lacks is known before anything is sent.
+        while dialog(cx) {
+            press("escape", cx);
+        }
+        run(&w, "CREATE TABLE dbo.Strict (Id int NOT NULL, Name nvarchar(9) NOT NULL)", cx);
+        let strict = folder.file("strict.csv", "Id,Name\n1,a\n2,\n");
+        w.update_in(cx, |w, window, cx| w.explorer.update(cx, |e, cx| e.import_file(&strict, window, cx)));
+        wait(&w, cx, ready);
+        assert_eq!(form().read_with(cx, |f, cx| f.problem(cx)).unwrap(), "Name needs a value in every row, and 1 row has none.");
+        form().update_in(cx, |f, window, cx| f.set_line(1, "", None, window, cx));
+        assert_eq!(form().read_with(cx, |f, cx| f.problem(cx)).unwrap(), "Name needs a value, and nothing in the file goes there.");
+        // The wrong separator is noticed.
+        form().update_in(cx, |f, window, cx| f.separate_by(b'a', window, cx));
+        wait(&w, cx, ready);
+        assert!(form().read_with(cx, |f, cx| f.problem(cx)).unwrap().contains("another number of values"));
+        while dialog(cx) {
+            press("escape", cx);
+        }
+        run(&w, "SELECT COUNT(*) FROM dbo.Prices", cx);
+        assert_eq!(answer(&w, cx), "2");
         drop_shop(&name, &w, cx);
     }
 

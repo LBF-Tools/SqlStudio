@@ -16,6 +16,7 @@ mod explorer;
 mod generate;
 mod grid;
 mod highlight;
+mod import;
 mod picker;
 mod plan_view;
 mod query;

@@ -91,6 +91,7 @@ actions!(
         ScriptExecute,
         GenerateScripts,
         BackUp,
+        ImportFile,
         RestoreBackup,
         QueryHere,
         CopyName,
@@ -261,6 +262,7 @@ pub const COMMANDS: &[Command] = commands! {
         "script-execute" "Script as EXEC" ScriptExecute [];
         "generate-scripts" "Script many objects..." GenerateScripts [];
         "top-queries" "Queries that took the most time" TopQueries [];
+        "import-file" "Import a text file (CSV)..." ImportFile [];
         "back-up" "Back up a database..." BackUp [] separate;
         "restore" "Restore a database..." RestoreBackup [];
         "copy-name" "Copy name" CopyName ["ctrl-c"] separate;

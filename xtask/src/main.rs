@@ -257,7 +257,7 @@ fn layers() -> Res {
             let allowed = match dependency {
                 d if d.starts_with("gpui") => name == "app",
                 "mssql-tds" => name == "tds",
-                _ => !["tsql", "markup"].contains(&name.as_str()),
+                _ => !["tsql", "markup", "flat"].contains(&name.as_str()),
             };
             if !allowed {
                 broken.push(format!("{name} must not depend on {dependency}"));
