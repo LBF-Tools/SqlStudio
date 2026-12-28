@@ -100,6 +100,7 @@ actions!(
         BackUp,
         ImportFile,
         RestoreBackup,
+        DatabaseFiles,
         QueryHere,
         CopyName,
         RefreshExplorer,
@@ -284,6 +285,7 @@ pub const COMMANDS: &[Command] = commands! {
         "import-file" "Import a text file (CSV)..." ImportFile [];
         "back-up" "Back up a database..." BackUp [] separate;
         "restore" "Restore a database..." RestoreBackup [];
+        "database-files" "Database files (DACPAC, BACPAC)..." DatabaseFiles [];
         "copy-name" "Copy name" CopyName ["ctrl-c"] separate;
         "refresh" "Refresh" RefreshExplorer ["f5"];
         "disconnect" "Remove server from the list" Disconnect [];

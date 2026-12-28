@@ -526,12 +526,27 @@ Not checked yet:
 
 Open:
 
-- [ ] DACPAC and BACPAC through Microsoft's `SqlPackage`. It has to be downloaded, and its licence is for the user to accept
 - [ ] A script that changes tables. The designer does that for one table at a time
 
 Not checked yet:
 
 - [ ] Two servers of different versions, or with different collations
+
+### After 1.0: DACPAC and BACPAC
+
+- [x] A database into a file, with or without rows, and a new database from one
+- [x] A script that gives a database the structure of a file, which runs in SQLCMD mode here
+- [x] `SqlPackage` is found if it is installed, and otherwise downloaded after a question
+- [x] Its parameters go to it in a file that is removed as soon as it has read them, so no password is on a command line
+- [x] Its usage data is switched off
+- [x] A file is only replaced by a complete one, and it can be stopped
+
+The tests for it need `SqlPackage` in `target/tools/sqlpackage` or installed, and say that they were skipped without it.
+
+Not checked yet:
+
+- [ ] A large database, SQL sign-in, and a server on another computer
+- [ ] The file dialogs. The tests give it the paths
 
 ### After 1.0: users, roles and permissions
 
@@ -577,6 +592,9 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-28 | The user agreed to download `SqlPackage` for building and testing this. It lies in `target/tools` and is not in the repository. Everybody who uses the app is asked for themselves |
+| 2026-12-28 | A DACPAC is never published into a database that is there. It becomes a script that somebody reads and runs, because that can lose data |
+| 2026-12-28 | `SqlPackage` has a way to read its parameters from a file, but no way to write a double quote in it. Such a password is refused with a reason |
 | 2026-12-28 | Changes to users and permissions run one at a time after a question, not collected as in the table designer. Each is one statement, and somebody who gets a role should not wait for the rest |
 | 2026-12-28 | Databases are compared by the scripts we write for them, which are checked against SMO already. `SqlPackage` is not needed for that |
 | 2026-12-28 | One script by itself also lists the XML schemas that it needs, which looks at every column of the database. For thousands of scripts that was two thirds of the time, so the comparison leaves it out |

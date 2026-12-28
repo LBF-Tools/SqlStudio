@@ -171,6 +171,16 @@ To restore, enter the file and press Enter. If the backup you choose needs earli
 
 You can close the dialog while it works. Only **Stop** ends it. A database whose restore was stopped cannot be used: restore it again, or drop it.
 
+## Databases as files
+
+Right-click a database or a server and choose **Database files (DACPAC, BACPAC)...**.
+
+- A **DACPAC** has the structure of a database without rows, a **BACPAC** has the rows as well. Nobody should change rows while a BACPAC is saved, or what is in it may not fit together.
+- From either you can make a new database. One that is there is never changed that way.
+- From a DACPAC you can also get a script that gives a database the same structure. It opens in a tab with SQLCMD mode on, and you decide whether to run it. It adds and changes, and says what could lose rows.
+
+Microsoft's program `SqlPackage` does the work. If it is not on your computer, the dialog offers to download it from Microsoft, about 50 MB, under Microsoft's licence terms. It takes ten seconds and more to start. A password with a double quote in it cannot be handed to it.
+
 ## Settings
 
 File > Settings file opens a text file with every setting. Changes work as soon as you save. Set `"theme"` to `"dark"`, `"light"` or `"contrast"`. Any command can have another shortcut under `"keys"`.

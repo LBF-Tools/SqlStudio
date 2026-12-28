@@ -426,6 +426,8 @@ impl Workspace {
         let mut login = login.clone();
         login.profile.database = database.into();
         tab.update(cx, |t, cx| {
+            // Such as one that was made by SqlPackage.
+            t.sqlcmd = tsql::sqlcmd::has_commands(text);
             // Only what has more than a SELECT in it is worth a question.
             t.edited = !run && !text.is_empty();
             if run { t.connect_and_run(login, cx) } else { t.connect(login, cx) }
@@ -1398,6 +1400,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ImportFile, window, cx| w.explorer.update(cx, |e, cx| e.import(window, cx))))
             .on_action(cx.listener(|w, _: &BackUp, window, cx| w.explorer.update(cx, |e, cx| e.back_up(window, cx))))
             .on_action(cx.listener(|w, _: &RestoreBackup, window, cx| w.explorer.update(cx, |e, cx| e.restore(window, cx))))
+            .on_action(cx.listener(|w, _: &DatabaseFiles, window, cx| w.explorer.update(cx, |e, cx| e.files(window, cx))))
             .on_action(cx.listener(|w, _: &QueryHere, window, cx| w.explorer.update(cx, |e, cx| e.query_here(window, cx))))
             .on_action(cx.listener(|w, _: &CopyName, _, cx| w.explorer.update(cx, |e, cx| e.copy_name(cx))))
             .on_action(cx.listener(|w, _: &RefreshExplorer, _, cx| w.explorer.update(cx, |e, cx| e.refresh(cx))))
@@ -3707,6 +3710,54 @@ mod tests {
         wait(&w, cx, |_, cx| logins.read(cx).is_ready());
         assert!(logins.read_with(cx, |v, _| v.find("sa").is_some() && v.find("sysadmin").unwrap().1.fixed));
         w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
+    }
+
+    #[gpui::test]
+    fn a_database_file_becomes_a_script_that_runs(cx: &mut TestAppContext) {
+        use crate::dac_view::testing::form;
+        let ours = std::path::absolute(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tools/sqlpackage")).unwrap();
+        let Some(tool) = meta::dac::find_tool(&ours) else {
+            println!("SKIPPED: there is no SqlPackage here");
+            return;
+        };
+        let (name, w, cx) = shop(cx);
+        let folder = Folder::new();
+        let file = folder.0.join("shop.dacpac");
+        let done = |_: &Workspace, cx: &App| form().read(cx).is_done();
+        // Its structure goes into a file, and something is taken away.
+        click(&w, &name, false, cx);
+        cx.dispatch_action(DatabaseFiles);
+        assert!(dialog(cx));
+        form().update_in(cx, |f, window, cx| f.go(0, file.clone(), tool.clone(), window, cx));
+        assert!(cx.update(|_, _| crate::backup::is_running()));
+        wait_for(120, &w, cx, done);
+        assert!(!dialog(cx) && file.is_file(), "{:?}", form().read_with(cx, |f, _| f.error().map(str::to_string)));
+        quiet(&w, cx);
+        run(&w, "DROP VIEW dbo.Names; ALTER TABLE dbo.Orders ALTER COLUMN Customer nvarchar(20) NULL;", cx);
+        quiet(&w, cx);
+        // A name that is taken is no new database.
+        click(&w, &name, false, cx);
+        cx.dispatch_action(DatabaseFiles);
+        form().update_in(cx, |f, window, cx| {
+            f.set_name(&name, window, cx);
+            f.go(3, file.clone(), tool.clone(), window, cx);
+        });
+        wait(&w, cx, done);
+        assert!(dialog(cx) && form().read_with(cx, |f, _| f.error().unwrap().contains("already")));
+        // The script opens in a tab that knows how to run it.
+        form().update_in(cx, |f, window, cx| f.go(2, file, tool, window, cx));
+        wait_for(120, &w, cx, |w, cx| done(w, cx) && w.tabs.len() == 2 && w.tabs[1].read(cx).status == Status::Ready);
+        assert!(tab(&w, cx).read_with(cx, |t, cx| t.sqlcmd && t.text(cx).contains(":setvar")));
+        cx.simulate_keystrokes("f5");
+        wait(&w, cx, idle);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(&w, cx));
+        // Nobody has to be asked about a script that is not needed any more.
+        tab(&w, cx).update(cx, |t, _| t.edited = false);
+        w.update_in(cx, |w, window, cx| w.close(1, window, cx));
+        wait(&w, cx, |w, _| w.tabs.len() == 1);
+        run(&w, "SELECT CONCAT((SELECT COUNT(*) FROM sys.views), ' ', COL_LENGTH('dbo.Orders', 'Customer'))", cx);
+        assert_eq!(answer(&w, cx), "1 100", "as it was before");
         drop_shop(&name, &w, cx);
     }
 

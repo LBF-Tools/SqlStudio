@@ -10,6 +10,7 @@ mod builtin;
 mod catalog;
 mod check;
 mod complete;
+pub mod dac;
 mod describe;
 mod design;
 mod details;

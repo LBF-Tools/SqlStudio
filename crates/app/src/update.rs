@@ -100,7 +100,8 @@ fn parts(place: &str) -> Option<(&str, u16, &str)> {
     (!host.is_empty()).then_some((host, port, folder.trim_end_matches('/')))
 }
 
-fn fetch(place: &str, name: &str, to: &mut dyn Write) -> Result<(), Error> {
+/// Writes a file from the web. Only from https addresses, also after a redirection.
+pub fn fetch(place: &str, name: &str, to: &mut dyn Write) -> Result<(), Error> {
     let bad = |text: &str| Error::Other(text.into());
     let (host, port, folder) = parts(place).ok_or_else(|| bad("the address of the updates is not an https address"))?;
     if name.contains(['/', '\\', '?', '#']) || name.contains("..") {

@@ -126,6 +126,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `import-file` | Import a text file (CSV) |  |
 | `back-up` | Back up a database |  |
 | `restore` | Restore a database |  |
+| `database-files` | Database files (DACPAC, BACPAC) |  |
 | `copy-name` | Copy name | `ctrl-c` |
 | `refresh` | Refresh | `f5` |
 | `disconnect` | Remove server from the list |  |

@@ -857,6 +857,7 @@ impl Explorer {
                 .menu("Watch its queries", Box::new(ShowTrace))
                 .menu("Logins and server roles", Box::new(ShowLogins))
                 .menu("Restore a database...", Box::new(RestoreBackup))
+                .menu("Database files (DACPAC, BACPAC)...", Box::new(DatabaseFiles))
                 .separator()
                 .menu("Refresh", Box::new(RefreshExplorer))
                 .menu("Remove from the list", Box::new(Disconnect));
@@ -899,7 +900,8 @@ impl Explorer {
                 menu = menu.menu("Queries that took the most time", Box::new(TopQueries));
                 menu = menu.menu("Compare with another database...", Box::new(CompareSchemas));
                 menu = menu.menu("Users, roles and permissions", Box::new(ShowUsers)).separator();
-                menu = menu.menu("Back up...", Box::new(BackUp)).menu("Restore...", Box::new(RestoreBackup)).separator();
+                menu = menu.menu("Back up...", Box::new(BackUp)).menu("Restore...", Box::new(RestoreBackup));
+                menu = menu.menu("Database files (DACPAC, BACPAC)...", Box::new(DatabaseFiles)).separator();
             }
         }
         menu.menu("Refresh", Box::new(RefreshExplorer))
@@ -1185,6 +1187,18 @@ impl Explorer {
     pub fn import_file(&mut self, file: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
         let (place, database, table) = self.import_place(cx).unwrap();
         crate::import::open_file(place, database, table, file.to_path_buf(), window, cx);
+    }
+
+    /// Databases as files: of the chosen database, or a new one on the chosen server.
+    pub fn files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (id, database) = match (&self.selected, self.target()) {
+            (Some(Node::Server(id) | Node::SystemDatabases(id)), _) => (*id, None),
+            (_, Some((p, _))) => (p.0, Some(p.1.to_string())),
+            _ => return nothing(window, cx),
+        };
+        if let Some(place) = self.backup_place(id, cx) {
+            crate::dac_view::open(place, database, window, cx);
+        }
     }
 
     pub fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {

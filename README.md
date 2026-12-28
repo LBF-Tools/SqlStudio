@@ -38,10 +38,11 @@ SSMS does far more, and part of its size is what that needs. SqlStudio does not 
 - **Manage who may do what**: logins, users, roles and permissions. Every change shows its statement and runs only after a yes.
 - **Look after jobs** of SQL Server Agent: which one failed, every run with its steps and messages, and a way to start or stop one.
 - **Design tables**: columns, keys, indexes, foreign keys and checks, always changed in place. It counts the rows that would lose something before anything happens.
+- **Save a database as a file**: its structure as a DACPAC or with all rows as a BACPAC, and make a database from one. This uses Microsoft's free `SqlPackage`, which the app downloads if you want it.
 - **Back up and restore** a database. A backup never overwrites a file, and a restore makes a new database unless you say otherwise.
 - **Stay safe**: `UPDATE` or `DELETE` without `WHERE` asks first, production servers are shown in red, and nothing is sent a second time by itself after a lost connection.
 
-Nothing about you or your queries is sent anywhere. The app talks to the servers you connect to, and looks for a new version only when you ask it to.
+Nothing about you or your queries is sent anywhere. The app talks to the servers you connect to, and looks for a new version or downloads `SqlPackage` only when you ask it to. The usage data that `SqlPackage` sends to Microsoft by itself is switched off.
 
 The [user guide](docs/USER_GUIDE.md) is two minutes of reading. [Settings](docs/SETTINGS.md) lists every command and shortcut.
 

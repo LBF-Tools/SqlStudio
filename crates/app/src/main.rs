@@ -12,6 +12,7 @@ mod compare_view;
 mod connect;
 mod contrast;
 mod crash;
+mod dac_view;
 mod designer;
 mod diagram_view;
 mod edit;

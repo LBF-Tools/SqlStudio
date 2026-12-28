@@ -1690,3 +1690,92 @@ async fn users_and_permissions_are_read_and_changed() {
     assert!(find("o'app").await.is_none());
     db.drop().await;
 }
+
+/// Microsoft's program, if somebody has put it into `target/tools/sqlpackage` or has
+/// it anyway. Without it these tests have nothing to do.
+fn sqlpackage() -> Option<std::path::PathBuf> {
+    let ours = std::path::absolute(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tools/sqlpackage")).unwrap();
+    let found = meta::dac::find_tool(&ours);
+    if found.is_none() {
+        println!("SKIPPED: there is no SqlPackage here");
+    }
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_goes_into_a_file_and_comes_back() {
+    use meta::dac::{Dac, DacProgress};
+    let Some(tool) = sqlpackage() else { return };
+    let mut db = Db::new().await;
+    db.run("CREATE TABLE dbo.T (Id int PRIMARY KEY, Name nvarchar(20));\nGO\nCREATE VIEW dbo.V AS SELECT Id FROM dbo.T;\nGO\nINSERT dbo.T VALUES (1, N'سلام'), (2, NULL)").await;
+    let folder = std::env::temp_dir().join(format!("dac test {}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let go = async |d: Dac| {
+        let tool = tool.clone();
+        tokio::task::spawn_blocking(move || d.run(&tool, &options(""), &DacProgress::default())).await.unwrap()
+    };
+    let base = db.name.clone();
+    let name = |end: &str| format!("{base}_{end}");
+    let (rows, structure) = (folder.join("rows.bacpac"), folder.join("only structure.dacpac"));
+    // Side by side, because each takes ten seconds and more only to begin.
+    let (a, b) = tokio::join!(
+        go(Dac::WithRows { database: db.name.clone(), file: rows.clone() }),
+        go(Dac::Structure { database: db.name.clone(), file: structure.clone() })
+    );
+    assert_eq!((a, b), (Ok(true), Ok(true)));
+    // Two new databases, and a script for one that lacks something.
+    db.run("DROP VIEW dbo.V;").await;
+    let script = folder.join("update.sql");
+    let (a, b, c) = tokio::join!(
+        go(Dac::Create { file: rows, database: name("rows") }),
+        go(Dac::Create { file: structure.clone(), database: name("structure") }),
+        go(Dac::Script { file: structure, database: db.name.clone(), script: script.clone() })
+    );
+    let count = |of: &str| {
+        format!(
+            "SELECT (SELECT COUNT(*) FROM {0}.dbo.T) AS a, (SELECT COUNT(*) FROM {0}.sys.views) AS b, (SELECT MAX(Name) FROM {0}.dbo.T) AS c",
+            name(of)
+        )
+    };
+    let mut seen = vec![];
+    if a == Ok(true) && b == Ok(true) {
+        for of in ["rows", "structure"] {
+            seen.push(db.rows(&count(of)).await[0].iter().map(|c| c.1.clone().unwrap_or("-".into())).collect::<Vec<_>>().join(" "));
+        }
+    }
+    for of in ["rows", "structure"] {
+        db.run(&format!(
+            "IF DB_ID('{0}') IS NOT NULL BEGIN ALTER DATABASE {0} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {0} END",
+            name(of)
+        ))
+        .await;
+    }
+    assert_eq!((a, b, c), (Ok(true), Ok(true), Ok(true)));
+    assert_eq!(seen, ["2 1 سلام", "0 1 -"]);
+    let script = std::fs::read_to_string(&script).unwrap();
+    assert!(script.contains("CREATE VIEW dbo.V") && tsql::sqlcmd::has_commands(&script), "{script}");
+    // Nothing is left beside the files, and no parameters in the temp folder.
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+    std::fs::remove_dir_all(&folder).unwrap();
+    db.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_only_replaced_by_a_whole_one() {
+    use meta::dac::{Dac, DacProgress};
+    let Some(tool) = sqlpackage() else { return };
+    let file = std::env::temp_dir().join(format!("dac-test-{}.dacpac", std::process::id()));
+    std::fs::write(&file, "the old one").unwrap();
+    let progress = Arc::new(DacProgress::default());
+    let d = Dac::Structure { database: "msdb".into(), file: file.clone() };
+    let (p, begun) = (progress.clone(), std::time::Instant::now());
+    let work = tokio::task::spawn_blocking(move || d.run(&tool, &options(""), &p));
+    // Once it speaks it is at work.
+    while progress.line.lock().unwrap().is_empty() && begun.elapsed().as_secs() < 60 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    progress.stop.store(true, Ordering::Relaxed);
+    assert_eq!(work.await.unwrap(), Ok(false));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "the old one");
+    std::fs::remove_file(&file).unwrap();
+}
