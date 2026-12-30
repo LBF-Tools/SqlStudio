@@ -187,11 +187,14 @@ fn bench() -> Res {
     let exe = build()?;
     let size = fs::metadata(&exe).map_err(|e| e.to_string())?.len();
     let out = env::temp_dir().join(format!("app-bench-{}.txt", std::process::id()));
+    // Not the data of whoever works here. The first launch fills it for the others.
+    let data = env::temp_dir().join(format!("app-bench-{}", std::process::id()));
+    fs::create_dir_all(&data).map_err(|e| e.to_string())?;
     let (mut ms, mut mb) = (vec![], vec![]);
     let load = cpu_load();
     for i in 0..RUNS {
         let _ = fs::remove_file(&out);
-        let s = Command::new(&exe).arg("-bench").arg(&out).status().map_err(|e| e.to_string())?;
+        let s = Command::new(&exe).arg("-bench").arg(&out).env("LOCALAPPDATA", &data).status().map_err(|e| e.to_string())?;
         let text = fs::read_to_string(&out).map_err(|e| format!("no result from the app ({s}): {e}"))?;
         let (a, b) = text.split_once(',').ok_or("unexpected result")?;
         // The first launch warms the file cache.
@@ -200,7 +203,7 @@ fn bench() -> Res {
             mb.push(b.parse::<u64>().map_err(|e| e.to_string())?);
         }
     }
-    let _ = fs::remove_file(&out);
+    let _ = (fs::remove_file(&out), fs::remove_dir_all(&data));
     ms.sort_unstable();
     mb.sort_unstable();
     let (n, commit) =
