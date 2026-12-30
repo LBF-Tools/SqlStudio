@@ -330,7 +330,10 @@ impl Server {
         if !catalog.complete {
             head.not_scripted("anything this login may not see (it lacks VIEW DEFINITION)");
         }
-        let (order, circles) = self.order(database, picked).await?;
+        let (order, circles, sure) = self.order(database, picked).await?;
+        if !sure && order.len() > 1 {
+            head.0.push_str("-- This login may not see everything that objects need. If one is missing below, its place is wrong.\n");
+        }
         for name in circles {
             head.0.push_str(&format!("-- {name} is part of a circle of objects that need each other. Its place may be wrong.\n"));
         }
@@ -407,10 +410,10 @@ impl Server {
     }
 
     /// Puts what others need first. Also names objects that need each other in
-    /// a circle, for which no order works.
-    async fn order(&self, database: &str, picked: &[Object]) -> Result<(Vec<Object>, Vec<String>), Error> {
+    /// a circle, for which no order works. `false` when it may be wrong.
+    async fn order(&self, database: &str, picked: &[Object]) -> Result<(Vec<Object>, Vec<String>, bool), Error> {
         let mut lease = self.lease(database).await?;
-        let t = lease.query(DEPENDENCIES).await?;
+        let (t, all) = lease.dependencies(DEPENDENCIES, None).await?;
         let at: HashMap<(i32, bool), usize> = picked.iter().enumerate().map(|(i, o)| ((o.id, o.kind == Kind::Type), i)).collect();
         let mut needs: Vec<HashSet<usize>> = vec![HashSet::new(); picked.len()];
         for r in t.iter().flat_map(Rows::rows) {
@@ -422,7 +425,8 @@ impl Server {
                 needs[*a].insert(*b);
             }
         }
-        Ok(sorted(picked, needs))
+        let (order, circles) = sorted(picked, needs);
+        Ok((order, circles, all))
     }
 
     /// Schemas with their descriptions. One that exists stays as it is.
@@ -552,6 +556,12 @@ impl Server {
         if d.table.graph == Some(Graph::Edge) {
             // They point to rows by numbers that are others in another database.
             return out.write_all(format!("-- not scripted: the rows of the edges {}\n", d.quoted()).as_bytes()).map_err(Error::Disk);
+        }
+        if let Some(c) = d.columns.iter().find(|c| c.encrypted.is_some() && !c.nullable) {
+            // The server would refuse every row without a value there.
+            let name = c.name.replace(['\r', '\n'], " ");
+            let note = format!("-- not scripted: the rows of {}, because {name} needs a value and is encrypted\n", d.quoted());
+            return out.write_all(note.as_bytes()).map_err(Error::Disk);
         }
         for c in d.columns.iter().filter(|c| c.encrypted.is_some()) {
             let note = format!("-- not scripted: the values of {}, because they are encrypted\n", c.name.replace(['\r', '\n'], " "));
@@ -760,8 +770,8 @@ CROSS JOIN (SELECT 0 AS allow_enclave_computations, 0x AS signature) old ORDER B
 const SYNONYM: &str = "SELECT base_object_name AS target FROM sys.synonyms WHERE object_id = @id;";
 
 const PARAMETERS: &str = "\
-SELECT p.name, t.name AS type_name, t.is_user_defined, s.name AS type_schema, p.max_length, p.precision, p.scale, p.is_output
-FROM sys.parameters p JOIN sys.types t ON t.user_type_id = p.user_type_id JOIN sys.schemas s ON s.schema_id = t.schema_id
+SELECT p.name, ISNULL(t.name, ISNULL(TYPE_NAME(p.system_type_id), 'unknown')) AS type_name, t.is_user_defined, s.name AS type_schema, p.max_length, p.precision, p.scale, p.is_output
+FROM sys.parameters p LEFT JOIN sys.types t ON t.user_type_id = p.user_type_id LEFT JOIN sys.schemas s ON s.schema_id = t.schema_id
 WHERE p.object_id = @id AND p.parameter_id > 0 ORDER BY p.parameter_id;";
 
 /// What needs what. A constraint counts as its table.

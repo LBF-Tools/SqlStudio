@@ -481,7 +481,7 @@ impl Render for ActivityView {
             );
         let line = |t: String, color| div().flex_none().px_3().py_1().text_sm().text_color(color).child(t);
         let limited = self.activity.as_ref().is_some_and(|a| !a.sees_all);
-        let nothing = self.sessions.is_empty().then_some(match self.show {
+        let nothing = (self.sessions.is_empty() && !limited).then_some(match self.show {
             Show::All => "Nobody else is connected.",
             Show::Busy => "Nothing is running, and no transaction is open.",
             Show::Blocked => "Nobody waits for anybody.",
@@ -506,7 +506,10 @@ impl Render for ActivityView {
             .children(self.error.clone().map(|e| line(format!("{e} Press F5 to try again."), danger)))
             .children(self.blocking().map(|t| line(t, warning).debug_selector(|| "blocking".into())))
             .when(limited, |d| {
-                d.child(line("This login only sees its own sessions. To see all it needs the permission VIEW SERVER STATE.".into(), muted))
+                d.child(line(
+                    "The server does not show this login who else is connected. For that it needs the permission VIEW SERVER STATE.".into(),
+                    muted,
+                ))
             })
             .child(
                 div().flex_1().min_h_0().child(

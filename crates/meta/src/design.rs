@@ -320,6 +320,10 @@ impl Design {
 
     /// How to get from the table as it is to this one.
     pub fn changes(&self, old: &Details) -> Result<Steps, Vec<String>> {
+        if !old.unseen.is_empty() {
+            let text = "This login may not see all of the table, and what it cannot see would be lost. It needs the permission VIEW DEFINITION. Missing:";
+            return Err(vec![format!("{text} {}.", old.unseen.join(", "))]);
+        }
         let mut wrong = self.mistakes();
         let before = Self::of(old);
         let was = |f: &Field| f.from.as_ref().and_then(|n| before.fields.iter().zip(&old.columns).find(|o| o.0.name == *n));
@@ -892,13 +896,14 @@ impl Server {
             }
         }
         if steps.renames {
-            let t = lease.query_object(USED_BY, id).await.map_err(failed)?;
+            let (t, all) = lease.dependencies(USED_BY, Some(id)).await.map_err(failed)?;
             let names: Vec<String> = t.iter().flat_map(Table::rows).map(|r| r.text("name")).collect();
             let text = if names.is_empty() {
                 "Programs that use the old name have to be changed.".into()
             } else {
                 format!("The old name may be used in {}. They are not changed, and neither are programs.", names.join(", "))
             };
+            let text = if all { text } else { text + " This login may not see everything that uses it." };
             steps.notes.push(Note { loses: false, text });
         }
         Ok(())

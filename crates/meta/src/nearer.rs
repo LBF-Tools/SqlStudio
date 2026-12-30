@@ -39,6 +39,11 @@ impl Server {
     /// From the table `id` of ours to `wanted`.
     pub(crate) async fn nearer(&self, database: &str, id: i32, wanted: &Details) -> Result<Nearer, Error> {
         let old = self.details(database, id).await?;
+        // What cannot be seen cannot be compared either.
+        let unseen: Vec<String> = [&old, wanted].iter().flat_map(|d| &d.unseen).map(|u| format!("a login may not see {u}")).collect();
+        if !unseen.is_empty() {
+            return Ok(Nearer { left: unseen, ..Default::default() });
+        }
         let held = self.held(database, id).await?;
         let mut left = vec![];
 
@@ -90,7 +95,7 @@ impl Server {
     /// function bound to the table depends on.
     async fn held(&self, database: &str, id: i32) -> Result<Held, Error> {
         let mut lease = self.lease(database).await?;
-        let t = lease.query_object(HELD, id).await?;
+        let (t, _) = lease.dependencies(HELD, Some(id)).await?;
         Ok(t.iter().flat_map(Table::rows).map(|r| (r.text("name"), r.text("who"))).collect())
     }
 }

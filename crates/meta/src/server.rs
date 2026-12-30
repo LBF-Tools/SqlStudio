@@ -321,6 +321,24 @@ impl Lease {
         self.query(&format!("EXEC sys.sp_executesql {}, N'@id int', @id = {id}", crate::text_literal(&sql))).await
     }
 
+    /// Only those who may read everything may ask what needs what. For others, such as
+    /// `db_ddladmin`, there is an older view, which everybody may read. It does not know
+    /// about what was made before the thing it needs. `false` when it was asked.
+    pub async fn dependencies(&mut self, sql: &str, id: Option<i32>) -> Result<(Vec<Table>, bool), Error> {
+        const NEW: &str = "sys.sql_expression_dependencies d";
+        const OLD: &str = "(SELECT object_id AS referencing_id, referenced_major_id AS referenced_id, referenced_minor_id, \
+            CASE class WHEN 2 THEN 6 WHEN 3 THEN 10 ELSE 1 END AS referenced_class, CASE class WHEN 0 THEN 0 ELSE 1 END AS is_schema_bound_reference \
+            FROM sys.sql_dependencies) d";
+        const MAY: &str = "SELECT HAS_PERMS_BY_NAME('sys.sql_expression_dependencies', 'OBJECT', 'SELECT') AS may;";
+        let all = self.query(MAY).await?.first().and_then(Table::first).is_some_and(|r| r.flag("may"));
+        let sql = if all { sql.to_string() } else { sql.replace(NEW, OLD) };
+        let t = match id {
+            Some(id) => self.query_object(&sql, id).await?,
+            None => self.query(&sql).await?,
+        };
+        Ok((t, all))
+    }
+
     /// The connection itself, for reading large tables.
     pub fn connection(&mut self) -> Result<&mut Connection, Error> {
         self.slot.as_mut().and_then(|s| s.connection.as_mut()).ok_or_else(lost)
@@ -411,18 +429,19 @@ WHERE o.schema_id IN (3, 4) AND o.type IN ('V', 'P', 'X', 'FN', 'IF', 'TF');";
 const OURS: &str = "(o.is_ms_shipped = 0 OR DB_ID() = 4 OR o.type = 'TT')";
 
 /// Columns, parameters and foreign keys, for objects changed since `$since`.
-/// Foreign keys are few, so all of them are read.
+/// Foreign keys are few, so all of them are read. Whoever may read a table may
+/// still not see the types that people made. Then the one below it is named.
 const COLUMNS: &str = "\
-SELECT c.object_id, {?edge_constraints|CASE WHEN c.graph_type IN (2, 5, 8) THEN LEFT(c.name, LEN(c.name) - 33) ELSE c.name END|c.name}, t.name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, \
+SELECT c.object_id, {?edge_constraints|CASE WHEN c.graph_type IN (2, 5, 8) THEN LEFT(c.name, LEN(c.name) - 33) ELSE c.name END|c.name}, ISNULL(t.name, ISNULL(TYPE_NAME(c.system_type_id), 'unknown')), c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, \
     CASE WHEN k.object_id IS NULL THEN 0 ELSE 1 END, 0
-FROM sys.all_objects o JOIN sys.all_columns c ON c.object_id = o.object_id JOIN sys.types t ON t.user_type_id = c.user_type_id
+FROM sys.all_objects o JOIN sys.all_columns c ON c.object_id = o.object_id LEFT JOIN sys.types t ON t.user_type_id = c.user_type_id
 LEFT JOIN (SELECT ic.object_id, ic.column_id FROM sys.indexes i JOIN sys.index_columns ic \
     ON ic.object_id = i.object_id AND ic.index_id = i.index_id WHERE i.is_primary_key = 1) k \
     ON k.object_id = c.object_id AND k.column_id = c.column_id
 WHERE o.modify_date >= '$since' AND o.type IN ('U', 'V', 'IF', 'TF', 'TT') AND ISNULL({c:columns.graph_type|2}, 2) IN (2, 5, 8) AND $which
 ORDER BY c.object_id, c.column_id;
-SELECT p.object_id, p.name, t.name, p.max_length, p.precision, p.scale, 0, 0, 0, 0, p.is_output
-FROM sys.all_objects o JOIN sys.all_parameters p ON p.object_id = o.object_id JOIN sys.types t ON t.user_type_id = p.user_type_id
+SELECT p.object_id, p.name, ISNULL(t.name, ISNULL(TYPE_NAME(p.system_type_id), 'unknown')), p.max_length, p.precision, p.scale, 0, 0, 0, 0, p.is_output
+FROM sys.all_objects o JOIN sys.all_parameters p ON p.object_id = o.object_id LEFT JOIN sys.types t ON t.user_type_id = p.user_type_id
 WHERE o.modify_date >= '$since' AND o.type IN ('P', 'X', 'FN', 'IF', 'TF') AND p.parameter_id > 0 AND $which
 ORDER BY p.object_id, p.parameter_id;
 SELECT k.constraint_object_id, k.parent_object_id, k.referenced_object_id, a.name, b.name

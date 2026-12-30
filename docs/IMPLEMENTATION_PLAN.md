@@ -379,7 +379,7 @@ Begun before the release, because what is open in 1.0 waits for the user.
 - [x] The SQL of a session with the running statement marked, and what the program really sent
 - [x] End a session, after a question. The time of its login is checked too, because numbers are used again
 - [x] Read every 5 seconds, only while somebody can see it, and not any more after an error: a wrong password would lock the account
-- [x] Without VIEW SERVER STATE it shows one's own sessions and says so
+- [x] Without VIEW SERVER STATE it says so. The server then keeps back even one's own other sessions, so the list is empty
 
 Not checked yet:
 
@@ -430,7 +430,8 @@ Not checked yet:
 Not checked yet:
 
 - [ ] SQL Server 2016 and 2017, which count only after they were told to. What a server without these views gets was tried by pretending to be SQL Server 2014
-- [ ] A login without VIEW SERVER STATE, and a Query Store with weeks of a busy server in it
+- [x] A login without VIEW SERVER STATE: the server's own words name the permission
+- [ ] A Query Store with weeks of a busy server in it
 - [ ] The file dialog of the comparison. The test gives it the path
 
 ### After 1.0: import of text files
@@ -449,7 +450,7 @@ Not checked yet:
 - [x] Temporal tables
 - [x] Always Encrypted: such a column is marked and left out, and the dialog says why
 - [ ] Memory-optimized tables
-- [ ] Always Encrypted with a real key. The tests use keys that open nothing, so the encrypted values are all NULL
+- [x] Always Encrypted with a real key: values survive editing the row beside them, the designer and new indexes, and a program with the key still reads them
 - [ ] The file dialog. The test gives it the path
 
 ### After 1.0: SQLCMD mode, several servers and statistics
@@ -602,6 +603,11 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-30 | What a login may not see is named, in the script and in the designer. Whoever may only read a table sees that it has a default, a check or a formula, but not how it is written. Before, the default and the foreign key were missing without a word, a computed column became an ordinary one, and a check made the script invalid. The designer and the comparison leave such a table alone |
+| 2026-12-30 | A column stays even if its type is hidden. An inner join on `sys.types` made it disappear for whoever may not see the types that people made: from the tree, the completion, scripts and imports. Now the type below it is named |
+| 2026-12-30 | `sys.sql_expression_dependencies` is only for those who may read the whole database, not even for `db_ddladmin` or VIEW DEFINITION. For the others the old `sys.sql_dependencies` is asked, which lacks only what was made before the thing it needs, and the script says that its order may be wrong. Before, scripts of several objects, renaming a column and comparing failed for them |
+| 2026-12-30 | Rows of a table are left out of a script if an encrypted column of it needs a value. The server would refuse every one of them |
+| 2026-12-30 | A key for Always Encrypted that only exists during the test: .NET lets a program be its own key store. So nothing goes into the certificates of whoever runs the tests (`crates/meta/tests/encrypted.ps1`) |
 | 2026-12-28 | Scripts create encrypted columns, graph tables and ledger tables as what they are. Before, they made ordinary ones of them with a note at the end, so an encrypted column would have been readable by everybody. The keys of Always Encrypted come along, guarded by `IF NOT EXISTS`: the server only knows where a key is kept, not the key. If the login may not see a key, the script fails instead of leaving the encryption out |
 | 2026-12-28 | Views and histories that the server makes for ledger tables are neither scripted nor compared. Nobody but the server can make them, and their names differ in every database |
 | 2026-12-28 | A name in a subquery that `sys.columns` does not have is looked for further out. So one query asks for columns that only newer servers have, with a default beside it, where the placeholders of `meta` cannot be used. No `MAX` around such a name: it would belong to the outer query |

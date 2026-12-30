@@ -95,7 +95,9 @@ Not compared are rows, permissions, users, .NET objects, database settings and t
 
 Choose **Edit rows...** on a table. Type into a cell, or press F2 to change what is there. Ctrl+0 sets NULL, Ctrl+Delete marks rows for deletion, and the last line makes a new row.
 
-Columns that Always Encrypted protects are shown as bytes and cannot be changed, filled from a file or converted here. Only a program that has their key can do that.
+Columns that Always Encrypted protects are shown as bytes and cannot be changed, filled from a file or converted here. Only a program that has their key can do that. If such a column needs a value, a script with data leaves out the rows of its table and says so.
+
+If your login may read a table but not see how it is defined (it lacks VIEW DEFINITION), a script names what is missing as "not scripted". The designer does not change such a table.
 
 Nothing is sent until you press Ctrl+S, look at the SQL and choose Apply. If somebody else has changed one of the rows, nothing is written and you see the difference.
 
@@ -123,7 +125,7 @@ All rows are imported, or none. If a value does not fit, you see its line and co
 
 Choose a session to see its SQL. The statement that runs now is marked, and "Sent as" shows what the program really sent. **End session...** asks first; an open transaction of that session is rolled back.
 
-The list is read every 5 seconds while you can see it, and waits while several cells are selected, so that you can copy them. Seeing the sessions of others needs the permission VIEW SERVER STATE, and ending them ALTER ANY CONNECTION.
+The list is read every 5 seconds while you can see it, and waits while several cells are selected, so that you can copy them. Seeing any session but the one that asks needs the permission VIEW SERVER STATE, and ending them ALTER ANY CONNECTION.
 
 **Its plan so far** opens the plan of what a session runs, with the rows counted up to now. That needs SQL Server 2016 SP1 or later. Before 2019 the server counts nothing unless it was told to, and then there may be no plan.
 

@@ -515,3 +515,49 @@ async fn encrypted_and_graph_tables_can_be_edited_where_that_makes_sense() {
     assert!(db.open("dbo.Loose").await.table.read_only().is_some());
     db.drop().await;
 }
+
+/// Runs `encrypted.ps1`, which has a real key, and gives back what it wrote.
+fn with_the_key(database: &str, what: &str) -> Vec<String> {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../meta/tests/encrypted.ps1");
+    let key = std::env::temp_dir().join(format!("{database}.key"));
+    let mut c = std::process::Command::new("powershell");
+    let o = c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, database]).arg(&key).arg(what).output().unwrap();
+    assert!(o.status.success() && o.stderr.is_empty(), "{}", String::from_utf8_lossy(&o.stderr));
+    if what == "read" {
+        std::fs::remove_file(&key).unwrap();
+    }
+    String::from_utf8_lossy(&o.stdout).lines().map(|l| l.chars().take(60).collect()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_with_really_encrypted_values_keep_them() {
+    let mut db = Db::new("SELECT 1").await;
+    with_the_key(&db.name, "make");
+    let mut t = db.open("dbo.Secret").await;
+    let (ssn, pay, note) = (t.column("Ssn"), t.column("Pay"), t.column("Note"));
+    let text = |t: &Editor, r, c| t.rows.set.full_text(r, c).unwrap();
+    // Without the key there is only what the server keeps. The same number twice looks the same here.
+    assert!(text(&t, 0, ssn).unwrap().starts_with("0x01"));
+    assert_eq!(text(&t, 0, ssn), text(&t, 2, ssn));
+    assert_ne!(text(&t, 0, ssn), text(&t, 1, ssn));
+    assert_eq!((text(&t, 1, pay), text(&t, 2, note)), (None, None));
+    assert!(text(&t, 1, note).unwrap().len() > 100_000);
+    for c in [ssn, pay, note] {
+        assert!(t.table.locked(c, &t.rows.set.columns()[c]).unwrap().contains("encrypted"));
+    }
+    t.set(0, "Name", Some("Eve"));
+    t.set(1, "Name", None);
+    t.changes.deleted.insert(2);
+    t.apply().await.unwrap();
+    // Somebody else changed an encrypted value: that is noticed, too.
+    let mut t = db.open("dbo.Secret").await;
+    db.run("UPDATE a SET Pay = NULL FROM dbo.Secret a WHERE Id = 1").await;
+    t.set(0, "Name", Some("late"));
+    let Err(Failure::Conflicts(c)) = t.apply().await else { panic!("no conflict") };
+    assert_eq!(c[0].columns.as_ref().unwrap().iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Pay"]);
+    let read = with_the_key(&db.name, "read");
+    assert_eq!(read[0], "1|Eve|111-11-1111|NULL|first");
+    assert!(read[1].starts_with("2|NULL|222-22-2222|NULL|long long"), "{read:?}");
+    assert_eq!(read.len(), 2);
+    db.drop().await;
+}

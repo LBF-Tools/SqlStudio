@@ -359,12 +359,12 @@ impl Server {
 
 const COLUMNS: &str = "\
 SELECT type FROM sys.objects WHERE object_id = OBJECT_ID($name);
-SELECT c.name, b.name AS type_name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, \
+SELECT c.name, ISNULL(b.name, 'unknown') AS type_name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, \
     CASE WHEN c.default_object_id = 0 THEN 0 ELSE 1 END AS has_default, \
     CASE WHEN {c:columns.encryption_type|NULL} IS NULL THEN 0 ELSE 1 END AS encrypted \
-FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id \
-    JOIN sys.types b ON b.user_type_id = CASE WHEN t.is_user_defined = 1 AND t.is_assembly_type = 0 THEN c.system_type_id ELSE c.user_type_id END \
-WHERE c.object_id = OBJECT_ID($name) AND c.is_computed = 0 AND {c:columns.generated_always_type|0} = 0 AND {c:columns.graph_type|NULL} IS NULL AND b.name <> 'timestamp' ORDER BY c.column_id;";
+FROM sys.columns c LEFT JOIN sys.types t ON t.user_type_id = c.user_type_id \
+    LEFT JOIN sys.types b ON b.user_type_id = CASE WHEN t.user_type_id IS NULL OR t.is_user_defined = 1 AND t.is_assembly_type = 0 THEN c.system_type_id ELSE c.user_type_id END \
+WHERE c.object_id = OBJECT_ID($name) AND c.is_computed = 0 AND {c:columns.generated_always_type|0} = 0 AND {c:columns.graph_type|NULL} IS NULL AND c.system_type_id <> 189 ORDER BY c.column_id;";
 
 #[cfg(test)]
 mod tests {

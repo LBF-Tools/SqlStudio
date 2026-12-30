@@ -332,6 +332,7 @@ impl Details {
 
     pub(crate) fn notes_to(&self, out: &mut Script) {
         self.unsupported.iter().for_each(|u| out.not_scripted(&format!("{u} ({}.{})", self.schema, self.name)));
+        self.unseen.iter().for_each(|u| out.not_scripted(&format!("{u} ({}.{}), which this login may not see", self.schema, self.name)));
     }
 
     /// CREATE TYPE ... AS TABLE. Constraints in it cannot have names.

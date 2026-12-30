@@ -2396,3 +2396,194 @@ async fn another_encryption_is_named_and_left_alone() {
     a.drop().await;
     b.drop().await;
 }
+
+/// Runs `encrypted.ps1`, which has a real key, and gives back what it wrote.
+fn with_the_key(database: &str, what: &str) -> Vec<String> {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/encrypted.ps1");
+    let key = std::env::temp_dir().join(format!("{database}.key"));
+    let mut c = std::process::Command::new("powershell");
+    let o = c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, database]).arg(&key).arg(what).output().unwrap();
+    assert!(o.status.success() && o.stderr.is_empty(), "{}", String::from_utf8_lossy(&o.stderr));
+    if what == "read" {
+        std::fs::remove_file(&key).unwrap();
+    }
+    String::from_utf8_lossy(&o.stdout).lines().map(|l| l.chars().take(60).collect()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn really_encrypted_values_survive_the_designer_and_stay_out_of_scripts() {
+    let (mut a, mut b) = (Db::new().await, Db::new().await);
+    with_the_key(&a.name, "make");
+    let s = Server::new(options("master"), None);
+    // One of the columns needs a value that the script cannot know, so no row can come along.
+    let all = generate(&s, &a.name, Generate { drop: false, data: true }).await;
+    assert!(
+        all.contains("-- not scripted: the rows of [dbo].[Secret], because Ssn needs a value and is encrypted") && !all.contains("INSERT"),
+        "{all}"
+    );
+    b.run(&all.replace(&a.name, &b.name)).await;
+    // The locked key goes along unharmed, so whoever can open it can use the copy, too.
+    let keys = "SELECT CONVERT(varchar(max), encrypted_value, 1) AS v FROM sys.column_encryption_key_values";
+    assert_eq!(values(a.rows(keys).await), values(b.rows(keys).await));
+    let c = s.catalog(&a.name, None).await.unwrap();
+    let id = c.objects().iter().find(|o| &*o.name == "Secret").unwrap().id;
+    let old = s.details(&a.name, id).await.unwrap();
+    let mut d = Design::of(&old);
+    let mut set = |name: &str, f: &dyn Fn(&mut Field)| f(d.fields.iter_mut().find(|x| x.name == name).unwrap());
+    set("Name", &|f| f.type_name = "nvarchar(50)".into());
+    set("Pay", &|f| f.name = "Wage".into());
+    set("Id", &|f| f.type_name = "bigint".into());
+    d.indexes.push(meta::IndexPart { name: "IX_Ssn".into(), columns: "Ssn".into(), included: "Wage".into(), ..Default::default() });
+    let mut steps = d.changes(&old).unwrap();
+    s.check_design(&a.name, id, &old, &mut steps).await.unwrap();
+    assert!(steps.notes.iter().all(|n| !n.loses), "{:#?}", steps.notes);
+    s.apply_design(&a.name, Some((id, &old)), &steps).await.unwrap();
+    a.run("EXEC sp_rename 'dbo.Secret.Wage', 'Pay', 'COLUMN'").await;
+    let read = with_the_key(&a.name, "read");
+    assert_eq!((read[0].as_str(), read[2].as_str()), ("1|Ann|111-11-1111|1234.50|first", "3|Cid|111-11-1111|0.00|NULL"));
+    assert!(read[1].starts_with("2|Bob|222-22-2222|NULL|long long"), "{read:?}");
+    a.drop().await;
+    b.drop().await;
+}
+
+/// Whoever may only read a table does not see how its rules are written. What is
+/// missing has to be said: without it another table would come out of the script.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_is_told_what_stays_hidden() {
+    let mut db = Db::new().await;
+    db.run(
+        "CREATE TYPE dbo.Phone FROM varchar(20);\nGO\nCREATE TABLE dbo.Far (Id int PRIMARY KEY);\nGO\n\
+         CREATE XML SCHEMA COLLECTION dbo.Rules AS N'<xsd:schema xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\"><xsd:element name=\"a\" type=\"xsd:string\"/></xsd:schema>';\nGO\n\
+         CREATE TABLE dbo.T (Id int NOT NULL CONSTRAINT PK_T PRIMARY KEY, Name nvarchar(20) NULL CONSTRAINT DF_Name DEFAULT N'x', Twice AS (Id * 2), Call dbo.Phone NULL, \
+             Doc xml(dbo.Rules) NULL, FarId int NULL CONSTRAINT FK_Far REFERENCES dbo.Far, S datetime2 GENERATED ALWAYS AS ROW START NOT NULL, E datetime2 GENERATED ALWAYS AS ROW END NOT NULL, \
+             PERIOD FOR SYSTEM_TIME (S, E), CONSTRAINT CK_Id CHECK (Id > 0)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.Old));\nGO\n\
+         CREATE INDEX IX_Some ON dbo.T (Name) WHERE Name > N'b';\nGO\nINSERT dbo.T (Id, Call) VALUES (1, '12');\nGO\n\
+         CREATE TABLE dbo.Plain (Id int NOT NULL PRIMARY KEY, Name nvarchar(20) NULL);\nGO\n\
+         CREATE PROCEDURE dbo.P @call dbo.Phone, @n int AS SELECT @n AS n;\nGO\nALTER DATABASE CURRENT SET QUERY_STORE = ON;",
+    )
+    .await;
+    let rights = format!(
+        "USE {}; CREATE USER {{}} FOR LOGIN {{}}; GRANT SELECT, INSERT ON dbo.T TO {{}}; GRANT SELECT ON dbo.Plain TO {{}}; GRANT EXECUTE ON dbo.P TO {{}}; USE master",
+        db.name
+    );
+    let g = Guest::new("reader", &[&rights]).await;
+    let (s, all) = (Server::new(g.options("master"), None), Server::new(options("master"), None));
+
+    // No column and no parameter is missing, only because its type is hidden.
+    let c = s.catalog(&db.name, None).await.unwrap();
+    assert!(!c.complete);
+    let find = |name: &str| c.objects().iter().find(|o| &*o.name == name).unwrap_or_else(|| panic!("{name} is missing")).clone();
+    let columns: Vec<String> = c.columns(find("T").id).map(|c| format!("{} {}", c.name, c.type_name)).collect();
+    let want = ["Id int", "Name nvarchar(20)", "Twice int", "Call varchar(20)", "Doc xml", "FarId int", "S datetime2(7)", "E datetime2(7)"];
+    assert_eq!(columns, want);
+    assert_eq!(c.parameters(find("P").id).map(|p| p.name.to_string()).collect::<Vec<_>>(), ["@call", "@n"]);
+    let run = s.execute(&db.name, &find("P")).await.unwrap();
+    assert!(run.contains("@call = /* varchar(20) */"), "{run}");
+    let into = s.import_columns(&db.name, "dbo", "T").await.unwrap().unwrap();
+    assert_eq!(into.iter().map(|c| c.ty.as_str()).collect::<Vec<_>>(), ["int", "nvarchar(20)", "varchar(20)", "xml", "int"]);
+
+    let one = s.script(&db.name, &find("T"), How::Create).await.unwrap();
+    for hidden in [
+        "the formula of Twice",
+        "the default of Name",
+        "the own type of Call",
+        "the XML schema of Doc",
+        "the check CK_Id",
+        "the index IX_Some, because of its filter",
+        "the foreign key FK_Far, because of the other table",
+        "the table with the history",
+    ] {
+        assert!(one.contains(&format!("-- not scripted: {hidden} (dbo.T), which this login may not see")), "{hidden} is not in\n{one}");
+    }
+    assert!(!one.contains("CHECK ;") && !one.contains("[Twice] int"), "{one}");
+    // Nothing is made of what is only half known, and what is known is as before.
+    let old = s.details(&db.name, find("T").id).await.unwrap();
+    let mut d = Design::of(&old);
+    d.fields[1].name = "Other".into();
+    let e = d.changes(&old).unwrap_err();
+    assert!(e.len() == 1 && e[0].contains("VIEW DEFINITION") && e[0].contains("the default of Name"), "{e:?}");
+    let plain = find("Plain");
+    assert_eq!(s.script(&db.name, &plain, How::Create).await.unwrap(), all.script(&db.name, &plain, How::Create).await.unwrap());
+    assert!(all.details(&db.name, find("T").id).await.unwrap().unseen.is_empty());
+    {
+        use meta::schemas::{Place, compare_schemas};
+        let mut other = Db::new().await;
+        other.run("CREATE TABLE dbo.T (Id int NOT NULL)").await;
+        let (first, second) =
+            (Place { server: s.clone(), database: db.name.clone() }, Place { server: all.clone(), database: other.name.clone() });
+        let found = compare_schemas(&first, &second, &Progress::default()).await.unwrap().unwrap();
+        assert!(!found.complete);
+        let script = found.script(&first, &second).await.unwrap();
+        assert!(
+            script.contains("In the table dbo.T: a login may not see the default of Name") && !script.contains("ALTER TABLE [dbo].[T]"),
+            "{script}"
+        );
+        other.drop().await;
+    }
+
+    // What the server refuses says which permission is missing.
+    let mut own = Connection::connect(&g.options("tempdb"), &Cancel::default(), |_| {}).await.unwrap();
+    own.run_quietly("SELECT 1 AS mine", &Cancel::default()).await.unwrap();
+    assert!(s.activity().await.unwrap().sessions.is_empty(), "the server keeps even one's own other sessions back");
+    let me = all.activity().await.unwrap().sessions.into_iter().find(|x| x.user == g.name).unwrap();
+    for e in [s.session_text(&me).await.unwrap_err(), s.live_plan(&me).await.unwrap_err(), s.top_queries(&db.name, 24).await.unwrap_err()] {
+        assert!(e.to_string().contains("permission") && e.to_string().contains("STATE"), "{e}");
+    }
+    assert!(s.jobs().await.unwrap_err().to_string().contains("permission was denied"));
+    let b =
+        Backup { database: db.name.clone(), kind: BackupKind::Full, file: "x.bak".into(), copy_only: true, compress: false, verify: false };
+    let e = s.back_up(&b, &Work::default()).await.unwrap_err().to_string();
+    assert!(e.contains("BACKUP DATABASE permission denied"), "{e}");
+    let (path, i) = import(&db.name, "New", b"a,b\n1,2\n");
+    let e = format!("{:?}", s.import(&i, &Work::default()).await.unwrap_err());
+    assert!(e.contains("permission denied"), "{e}");
+    std::fs::remove_file(path).unwrap();
+    drop((s, own));
+    db.drop().await;
+    g.drop().await;
+}
+
+/// Whoever may change tables may still not read what needs what, which the server only
+/// shows to those who may read everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_can_be_changed_without_the_right_to_read_everything() {
+    let mut db = Db::new().await;
+    db.run(
+        "CREATE TABLE dbo.Z (Id int NOT NULL CONSTRAINT PK_Z PRIMARY KEY, Name nvarchar(20) NULL CONSTRAINT DF_Z DEFAULT N'x', CONSTRAINT CK_Z CHECK (Id > 0));\nGO\n\
+         CREATE VIEW dbo.Y AS SELECT Id, Name FROM dbo.Z;\nGO\nCREATE VIEW dbo.A AS SELECT Id FROM dbo.Y;\nGO\nCREATE VIEW dbo.B WITH SCHEMABINDING AS SELECT Id FROM dbo.Z;",
+    )
+    .await;
+    let rights = format!("USE {}; CREATE USER {{}} FOR LOGIN {{}}; ALTER ROLE db_ddladmin ADD MEMBER {{}}; USE master", db.name);
+    let g = Guest::new("ddl", &[&rights]).await;
+    let (s, all) = (Server::new(g.options("master"), None), Server::new(options("master"), None));
+    let script = generate(&s, &db.name, Generate::default()).await;
+    let place = |what: &str| script.find(what).unwrap_or_else(|| panic!("{what} is not in\n{script}"));
+    assert!(place("-- table dbo.Z") < place("-- view dbo.Y") && place("-- view dbo.Y") < place("-- view dbo.A"), "{script}");
+    assert!(
+        script.contains("its place is wrong") && script.contains("DEFAULT (N'x')") && !script.contains("which this login may not see"),
+        "{script}"
+    );
+    assert!(!generate(&all, &db.name, Generate::default()).await.contains("its place is wrong"));
+
+    let id = s.catalog(&db.name, None).await.unwrap().objects().iter().find(|o| &*o.name == "Z").unwrap().id;
+    let old = s.details(&db.name, id).await.unwrap();
+    assert!(old.unseen.is_empty(), "{:?}", old.unseen);
+    let mut d = Design::of(&old);
+    d.fields[1].name = "Title".into();
+    let mut steps = d.changes(&old).unwrap();
+    s.check_design(&db.name, id, &old, &mut steps).await.unwrap();
+    assert!(steps.notes.iter().any(|n| n.text.contains("dbo.Y") && n.text.contains("may not see everything")), "{:#?}", steps.notes);
+    s.apply_design(&db.name, Some((id, &old)), &steps).await.unwrap();
+
+    // A comparison writes its script, too, and leaves alone what a view holds on to.
+    use meta::schemas::{Place, compare_schemas};
+    let mut wanted = Db::new().await;
+    wanted.run("CREATE TABLE dbo.Z (Id bigint NOT NULL CONSTRAINT PK_Z PRIMARY KEY, Title nvarchar(20) NULL CONSTRAINT DF_Z DEFAULT N'x', New int NULL, CONSTRAINT CK_Z CHECK (Id > 0));").await;
+    let (first, second) = (Place { server: all, database: wanted.name.clone() }, Place { server: s.clone(), database: db.name.clone() });
+    let script = compare_schemas(&first, &second, &Progress::default()).await.unwrap().unwrap().script(&first, &second).await.unwrap();
+    assert!(script.contains("ADD [New] int NULL") && script.contains("Id stays int NOT NULL, because B needs it as it is"), "{script}");
+    drop((s, first, second));
+    db.drop().await;
+    wanted.drop().await;
+    g.drop().await;
+}

@@ -20,6 +20,9 @@ pub struct Details {
     pub properties: Vec<Property>,
     /// What we know is there and cannot script.
     pub unsupported: Vec<String>,
+    /// What is there without this login being allowed to see how it is written. The
+    /// table is not what it seems, so nothing may change it on the grounds of this.
+    pub unseen: Vec<String>,
     pub(crate) table: TableOptions,
 }
 
@@ -236,7 +239,22 @@ fn read(t: &[Rows]) -> Option<Details> {
             10 => Some("SEQUENCE_NUMBER END"),
             _ => None,
         };
-        let (identity, computed) = (r.flag("is_identity"), r.maybe("computed"));
+        let (identity, mut computed) = (r.flag("is_identity"), r.maybe("computed"));
+        let name = r.text("name");
+        if r.flag("is_computed") && computed.is_none() {
+            // A script with it fails. As an ordinary column it would be another table.
+            computed = Some("(a formula you may not see)".into());
+            d.unseen.push(format!("the formula of {name}"));
+        }
+        if r.flag("default_unseen") {
+            d.unseen.push(format!("the default of {name}"));
+        }
+        if r.flag("type_unseen") {
+            d.unseen.push(format!("the own type of {name}"));
+        }
+        if r.flag("xml_unseen") {
+            d.unseen.push(format!("the XML schema of {name}"));
+        }
         let encrypted = (r.number("encryption_type") > 0).then(|| Encrypted {
             // Whoever may not see the key gets a script that fails, not a table without protection.
             key: r.maybe("encryption_key").unwrap_or("a key you may not see".into()),
@@ -245,7 +263,7 @@ fn read(t: &[Rows]) -> Option<Details> {
         });
         d.columns.push(Column {
             id: r.number("column_id"),
-            name: r.text("name"),
+            name,
             nullable: r.flag("is_nullable"),
             identity: identity.then(|| (r.text("seed_value"), r.text("increment_value"))),
             identity_not_for_replication: r.flag("identity_nfr"),
@@ -293,6 +311,10 @@ fn read(t: &[Rows]) -> Option<Details> {
                 d.unsupported.push(format!("{} index {}", r.text("type_desc").to_lowercase(), r.text("name")));
                 continue;
             }
+        }
+        if r.flag("filter_unseen") {
+            d.unseen.push(format!("the index {}, because of its filter", r.text("name")));
+            continue;
         }
         let columnstore = matches!(kind, 5 | 6);
         let mut mine: Vec<_> = index_columns.rows().filter(|c| c.number("index_id") == id).collect();
@@ -360,9 +382,17 @@ fn read(t: &[Rows]) -> Option<Details> {
         not_for_replication: r.flag("nfr"),
     };
     for r in checks.rows() {
+        if r.maybe("definition").is_none() {
+            d.unseen.push(format!("the check {}", r.text("name")));
+            continue;
+        }
         d.checks.push(Check { name: r.text("name"), unnamed: r.flag("system_named"), text: r.text("definition"), state: state(r) });
     }
     for r in keys.rows() {
+        if r.maybe("target_name").is_none() {
+            d.unseen.push(format!("the foreign key {}, because of the other table", r.text("name")));
+            continue;
+        }
         let action = |t: String| if t == "NO_ACTION" { String::new() } else { t.replace('_', " ") };
         let id = r.number("object_id");
         let mine: Vec<_> = key_columns.rows().filter(|c| c.number("object_id") == id).collect();
@@ -390,6 +420,9 @@ fn read(t: &[Rows]) -> Option<Details> {
         };
         let value = r.maybe("value").filter(|_| r.flag("is_text"));
         d.properties.push(Property { name: r.text("name"), value, level: level.map(|l| (l, r.text("level_name"))) });
+    }
+    if o.flag("history_unseen") {
+        d.unseen.push("the table with the history".into());
     }
     d.table.ansi_nulls = o.flag("uses_ansi_nulls");
     d.table.lock_escalation = o.text("lock_escalation_desc");
@@ -441,6 +474,7 @@ SELECT ISNULL(ts.name, s.name) AS schema_name, ISNULL(tt.name, o.name) AS name, 
     t.lock_escalation_desc, lob.name AS large_values, \
     {?periods|(SELECT QUOTENAME(hs.name) + '.' + QUOTENAME(h.name) FROM sys.tables h JOIN sys.schemas hs ON hs.schema_id = h.schema_id \
         WHERE h.object_id = t.history_table_id)|NULL} AS history, \
+    {?periods|CASE WHEN t.history_table_id IS NOT NULL AND OBJECT_NAME(t.history_table_id) IS NULL THEN 1 ELSE 0 END|0} AS history_unseen, \
     {t:tables.history_retention_period|0} AS retention, {t:tables.history_retention_period_unit_desc|''} AS retention_unit, \
     {t:tables.is_node|0} AS is_node, {t:tables.is_edge|0} AS is_edge, {t:tables.ledger_type|0} AS ledger_type, \
     (SELECT QUOTENAME(OBJECT_SCHEMA_NAME(v.id)) + '.' + QUOTENAME(OBJECT_NAME(v.id)) FROM (SELECT {t:tables.ledger_view_id|NULL} AS id) v) AS ledger_view
@@ -448,7 +482,9 @@ FROM sys.all_objects o JOIN sys.schemas s ON s.schema_id = o.schema_id LEFT JOIN
 LEFT JOIN sys.table_types tt ON tt.type_table_object_id = o.object_id LEFT JOIN sys.schemas ts ON ts.schema_id = tt.schema_id
 LEFT JOIN sys.data_spaces lob ON lob.data_space_id = t.lob_data_space_id
 WHERE o.object_id = @id;
-SELECT c.column_id, c.name, t.name AS type_name, t.is_user_defined, t.is_assembly_type, ts.name AS type_schema, c.max_length, c.precision, c.scale, \
+SELECT c.column_id, c.name, ISNULL(t.name, ISNULL(TYPE_NAME(c.system_type_id), 'a type you may not see')) AS type_name, \
+    CASE WHEN t.user_type_id IS NULL THEN 1 ELSE 0 END AS type_unseen, CASE WHEN c.xml_collection_id > 0 AND x.name IS NULL THEN 1 ELSE 0 END AS xml_unseen, \
+    CASE WHEN d.object_id IS NOT NULL AND d.definition IS NULL THEN 1 ELSE 0 END AS default_unseen, c.is_computed, t.is_user_defined, t.is_assembly_type, ts.name AS type_schema, c.max_length, c.precision, c.scale, \
     c.is_nullable, c.is_identity, CONVERT(nvarchar(50), i.seed_value) AS seed_value, CONVERT(nvarchar(50), i.increment_value) AS increment_value, \
     i.is_not_for_replication AS identity_nfr, cc.definition AS computed, cc.is_persisted, \
     CASE WHEN c.collation_name <> CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')) THEN c.collation_name END AS collation_name, \
@@ -459,7 +495,7 @@ SELECT c.column_id, c.name, t.name AS type_name, t.is_user_defined, t.is_assembl
     {?masked_columns|(SELECT m.masking_function FROM sys.masked_columns m WHERE m.object_id = c.object_id AND m.column_id = c.column_id AND m.is_masked = 1)|NULL} AS masking_function, \
     {c:columns.encryption_type|0} AS encryption_type, {c:columns.encryption_algorithm_name|NULL} AS encryption_algorithm, \
     {?column_encryption_keys|(SELECT k.name FROM sys.column_encryption_keys k WHERE k.column_encryption_key_id = c.column_encryption_key_id)|NULL} AS encryption_key
-FROM sys.all_columns c JOIN sys.types t ON t.user_type_id = c.user_type_id JOIN sys.schemas ts ON ts.schema_id = t.schema_id
+FROM sys.all_columns c LEFT JOIN sys.types t ON t.user_type_id = c.user_type_id LEFT JOIN sys.schemas ts ON ts.schema_id = t.schema_id
 LEFT JOIN sys.identity_columns i ON i.object_id = c.object_id AND i.column_id = c.column_id
 LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
 LEFT JOIN sys.default_constraints d ON d.parent_object_id = c.object_id AND d.parent_column_id = c.column_id
@@ -467,7 +503,8 @@ LEFT JOIN sys.xml_schema_collections x ON x.xml_collection_id = c.xml_collection
 LEFT JOIN sys.schemas xs ON xs.schema_id = x.schema_id
 WHERE c.object_id = @id AND {c:columns.graph_type|NULL} IS NULL ORDER BY c.column_id;
 SELECT i.index_id, i.name, i.type, i.type_desc, i.is_unique, i.ignore_dup_key, i.is_primary_key, i.is_unique_constraint, i.fill_factor, i.is_padded, \
-    i.is_disabled, i.allow_row_locks, i.allow_page_locks, i.filter_definition, ds.name AS space_name, RTRIM(ds.type) AS space_type, ds.is_default AS space_default, \
+    i.is_disabled, i.allow_row_locks, i.allow_page_locks, i.filter_definition, \
+    CASE WHEN i.has_filter = 1 AND i.filter_definition IS NULL THEN 1 ELSE 0 END AS filter_unseen, ds.name AS space_name, RTRIM(ds.type) AS space_type, ds.is_default AS space_default, \
     ISNULL(st.no_recompute, 0) AS no_recompute, {st:stats.is_incremental|0} AS is_incremental, ISNULL(k.is_system_named, 0) AS system_named, \
     {i:indexes.optimize_for_sequential_key|0} AS sequential, {i:indexes.compression_delay|0} AS compression_delay
 FROM sys.indexes i LEFT JOIN sys.data_spaces ds ON ds.data_space_id = i.data_space_id
@@ -482,7 +519,7 @@ SELECT c.name, c.definition, c.is_disabled, c.is_not_trusted, c.is_not_for_repli
 FROM sys.check_constraints c WHERE c.parent_object_id = @id ORDER BY c.name;
 SELECT f.object_id, f.name, s.name AS target_schema, o.name AS target_name, f.delete_referential_action_desc AS delete_action, \
     f.update_referential_action_desc AS update_action, f.is_disabled, f.is_not_trusted, f.is_not_for_replication AS nfr, f.is_system_named AS system_named
-FROM sys.foreign_keys f JOIN sys.objects o ON o.object_id = f.referenced_object_id JOIN sys.schemas s ON s.schema_id = o.schema_id
+FROM sys.foreign_keys f LEFT JOIN sys.objects o ON o.object_id = f.referenced_object_id LEFT JOIN sys.schemas s ON s.schema_id = o.schema_id
 WHERE f.parent_object_id = @id ORDER BY f.name;
 SELECT k.constraint_object_id AS object_id, k.parent_column_id AS column_id, c.name AS target_column
 FROM sys.foreign_key_columns k JOIN sys.columns c ON c.object_id = k.referenced_object_id AND c.column_id = k.referenced_column_id
