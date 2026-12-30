@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tds::{Auth, Encryption, Options};
 
-/// Names the data folder and the stored passwords. Neutral on purpose, because
-/// the product name will change and this must not.
+/// Names the data folder and the stored passwords. It must never change, or people
+/// lose sight of what they have saved.
 pub const APP_ID: &str = "MsSqlDevClient";
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

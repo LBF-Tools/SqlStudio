@@ -48,7 +48,7 @@ use std::path::PathBuf;
 use tds::{Auth, Encryption, Options};
 use workspace::Workspace;
 
-/// The only place the product name appears. It will change before release.
+/// The only place in the program with its name.
 pub const APP_NAME: &str = "SqlStudio";
 
 /// What the command line asked for. The switches match SSMS:

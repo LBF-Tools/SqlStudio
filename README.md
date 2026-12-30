@@ -2,7 +2,7 @@
 
 A light, fast SQL Server client for Windows. It is made for a developer's normal day: write a query, press F5, read the results, look something up, change a row. It keeps the shortcuts and habits of SQL Server Management Studio (SSMS), and it starts in a fifth of a second.
 
-> **Status: before the first release.** Everything under [What it does](#what-it-does) is built and tested, but there is no installer to download yet, so you have to [build it](#build-it). *SqlStudio* is a working name and will change.
+> **Status: before the first release.** Everything under [What it does](#what-it-does) is built and tested, but there is no installer to download yet, so you have to [build it](#build-it).
 
 ## How it compares
 

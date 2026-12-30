@@ -350,7 +350,7 @@ Left out on purpose:
 ### M7: release 1.0
 
 - [x] An icon, in the program, the window, the taskbar and the installer
-- [ ] Final name (**user decision** on 2026-12-28: SqlStudio stays for now). The app ID is neutral and can stay whatever the name becomes
+- [x] The name is SqlStudio (**user decision** on 2026-12-30)
 - [x] Import connections from `.regsrvr`, Azure Data Studio and VS Code, without passwords
 - [x] Velopack installer and updates (`cargo xtask package`)
 - [x] A place to publish updates: the releases on GitHub (**user decision** on 2026-12-30). An installer is built there after each push
@@ -598,7 +598,6 @@ Not checked yet:
 | Install SQL Server LocalDB, or provide a test server | M0 | LocalDB 2025 CU3 or later |
 | Install MSVC Build Tools | Optional, before M7 | Yes, before the first release |
 | Which older SQL Server versions to support | M0 | Test the oldest one early; it decides protocol and encryption settings |
-| Public name | M7 | Decide early, it affects the app ID |
 | Open source or commercial, and which licence | Decided: MIT, see `LICENSE` | |
 | Code signing certificate | M7 | Needed for a smooth install |
 
@@ -607,6 +606,7 @@ Not checked yet:
 | Date | Decision |
 |---|---|
 | 2026-12-30 | `cargo xtask check` runs six tests of a program at a time against the server, not one for each core. They crowded LocalDB: it locks the list of databases while one is made or dropped, and even `sp_rename` reads that list on SQL Server 2025. It takes about as long as before |
+| 2026-12-30 | The name is SqlStudio, and stays (**user decision**) |
 | 2026-12-30 | Updates come from the newest release on GitHub (**user decision**). The updater follows its redirections, which a test tries. GitHub builds the installer from the source with the exact Rust version and with actions pinned by checksum, may only read, and publishes nothing. Tests that need a server stay on the development machine |
 | 2026-12-30 | LocalDB 2017 and 2022 as well (**user approval**), with the instances `SqlStudio2017` and `SqlStudio2022`. 2022 passed at once. The first LocalDB 2017 forgets a backslash and cannot make a database without being told where (KB4096875, mended in CU6), so the tests tell it. The program needed no change |
 | 2026-12-30 | `exit` and `quit` end a script in SQLCMD mode without their colon, too. `sqlcmd` still knows them that way, and here the rest of the script ran after them |
@@ -732,4 +732,3 @@ Not checked yet:
 | 2026-12-22 | User approved installing LocalDB 2025. Using KB5133577 (CU11 plus security fix, 17.0.5075.4) |
 | 2026-12-22 | Rust + GPUI chosen over .NET after local measurement; the user asked for performance to decide the stack |
 | 2026-12-22 | GPUI and `mssql-tds` confirmed to build with the GNU toolchain, so Visual Studio is optional |
-| 2026-12-22 | "SqlStudio" kept as a codename only, because the name is already in use |

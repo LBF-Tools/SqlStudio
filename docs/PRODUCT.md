@@ -1,7 +1,5 @@
 # SqlStudio: product scope
 
-*SqlStudio is a codename. At least four live products are already called "SQL Studio", so the public name must change before release. The name lives in one constant and never appears in crate names, settings paths or file formats.*
-
 ## What it is
 
 A native Windows client for Microsoft SQL Server, built for application developers. It opens in well under a second, installs without admin rights, and behaves like SSMS where habits matter.
