@@ -373,38 +373,58 @@ impl Server {
         self.partitions_to(database, &new, &mut head).await?;
         out.write_all(head.0.as_bytes()).map_err(disk)?;
 
+        // Each object takes a few questions. So several are read side by side, and then
+        // written in their order.
+        let others = if order.len() > AHEAD { vec![self.beside().await, self.beside().await, self.beside().await] } else { vec![] };
         let mut last = Script::default();
-        for o in order.iter().filter(|o| o.kind != Kind::Trigger) {
-            stopped()?;
-            if let Some(Instead::Table { now, keys }) = instead(o) {
-                if !now.is_empty() {
-                    out.write_all(format!("\n-- {} {}, changed\n{now}", o.kind.name(), o.title()).as_bytes()).map_err(disk)?;
-                }
-                last.0.push_str(keys);
-                continue;
+        let (triggers, rest): (Vec<&Object>, Vec<&Object>) = order.iter().partition(|o| o.kind == Kind::Trigger);
+        for (i, group) in [rest, triggers].iter().enumerate() {
+            if i == 1 && !last.0.is_empty() {
+                out.write_all(format!("\n-- foreign keys\n{}", last.0).as_bytes()).map_err(disk)?;
             }
-            let (how, what) = if instead(o).is_some() { (How::Alter, ", changed") } else { (How::Create, "") };
-            let mut one = Script(format!("\n-- {} {}{what}\n", o.kind.name(), o.title()), WithData(options.data));
-            let table = self.object_to(database, o, how, &mut one).await?;
-            out.write_all(one.0.as_bytes()).map_err(disk)?;
-            if let Some(d) = table {
-                if options.data {
-                    self.data_to(database, &d, out, progress).await?;
+            for some in group.chunks(AHEAD) {
+                stopped()?;
+                let read = async |s: &Self, first: usize| {
+                    let mut texts = vec![];
+                    for (i, o) in some.iter().enumerate().skip(first).step_by(others.len() + 1) {
+                        if matches!(instead(o), Some(Instead::Table { .. })) {
+                            continue;
+                        }
+                        let (how, what) = if instead(o).is_some() { (How::Alter, ", changed") } else { (How::Create, "") };
+                        let mut one = Script(format!("\n-- {} {}{what}\n", o.kind.name(), o.title()), WithData(options.data));
+                        let table = Box::pin(s.object_to(database, o, how, &mut one)).await?;
+                        texts.push((i, (one, table)));
+                    }
+                    Ok::<_, Error>(texts)
+                };
+                let texts = match &others[..] {
+                    [a, b, c] => {
+                        let all =
+                            tokio::try_join!(Box::pin(read(self, 0)), Box::pin(read(a, 1)), Box::pin(read(b, 2)), Box::pin(read(c, 3)))?;
+                        [all.0, all.1, all.2, all.3].into_iter().flatten().collect()
+                    }
+                    _ => Box::pin(read(self, 0)).await?,
+                };
+                let mut texts: HashMap<usize, _> = texts.into_iter().collect();
+                for (i, o) in some.iter().enumerate() {
+                    if let Some(Instead::Table { now, keys }) = instead(o) {
+                        if !now.is_empty() {
+                            out.write_all(format!("\n-- {} {}, changed\n{now}", o.kind.name(), o.title()).as_bytes()).map_err(disk)?;
+                        }
+                        last.0.push_str(keys);
+                    }
+                    let Some((one, table)) = texts.remove(&i) else { continue };
+                    out.write_all(one.0.as_bytes()).map_err(disk)?;
+                    if let Some(d) = table {
+                        if options.data {
+                            stopped()?;
+                            self.data_to(database, &d, out, progress).await?;
+                        }
+                        d.foreign_keys_to(&mut last);
+                    }
+                    progress.done.fetch_add(1, Relaxed);
                 }
-                d.foreign_keys_to(&mut last);
             }
-            progress.done.fetch_add(1, Relaxed);
-        }
-        if !last.0.is_empty() {
-            out.write_all(format!("\n-- foreign keys\n{}", last.0).as_bytes()).map_err(disk)?;
-        }
-        for o in order.iter().filter(|o| o.kind == Kind::Trigger) {
-            stopped()?;
-            let (how, what) = if instead(o).is_some() { (How::Alter, ", changed") } else { (How::Create, "") };
-            let mut one = Script(format!("\n-- {} {}{what}\n", o.kind.name(), o.title()), WithData(options.data));
-            self.object_to(database, o, how, &mut one).await?;
-            out.write_all(one.0.as_bytes()).map_err(disk)?;
-            progress.done.fetch_add(1, Relaxed);
         }
         out.flush().map_err(disk)
     }
@@ -598,6 +618,9 @@ impl Server {
         Ok(())
     }
 }
+
+/// So many objects are read before they are written.
+const AHEAD: usize = 64;
 
 /// Names and statements.
 type Named = Vec<(String, String)>;

@@ -1,5 +1,5 @@
 //! Times what goes through a whole database: a script with its rows, or a file.
-//! usage: cargo run --release -p meta --example large -- <server> <database> script|structure|rows <seconds>
+//! usage: cargo run --release -p meta --example large -- <server> <database> script|structure|rows <seconds> [keep it here]
 use meta::dac::{Dac, DacProgress};
 use meta::{Generate, Progress, Server};
 use std::path::PathBuf;
@@ -21,6 +21,11 @@ async fn main() {
         let progress = Arc::new(Progress::default());
         let p = progress.clone();
         tokio::spawn(async move {
+            // What comes before the first object is told apart from the rest.
+            while p.done.load(Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            println!("first object after {:.1?}", start.elapsed());
             tokio::time::sleep(most).await;
             p.stop.store(true, Relaxed);
         });
@@ -45,5 +50,8 @@ async fn main() {
         format!("{r:?}")
     };
     println!("{what}: {done} after {:.1?}, {} MB", start.elapsed(), std::fs::metadata(&file).map_or(0, |m| m.len() >> 20));
-    let _ = std::fs::remove_file(&file);
+    let _ = match a.get(5) {
+        Some(to) => std::fs::rename(&file, to),
+        None => std::fs::remove_file(&file),
+    };
 }

@@ -59,6 +59,13 @@ impl Server {
         Arc::new(Self { options, folder, columns: AsyncMutex::default(), slots: Mutex::default() })
     }
 
+    /// Another one for the same server, with connections of its own, for work that is
+    /// done side by side. What is known about its version goes along.
+    pub(crate) async fn beside(&self) -> Self {
+        let columns = AsyncMutex::new(self.columns.lock().await.clone());
+        Self { options: self.options.clone(), folder: None, columns, slots: Mutex::default() }
+    }
+
     pub fn options(&self) -> &Options {
         &self.options
     }

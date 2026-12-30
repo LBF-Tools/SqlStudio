@@ -557,7 +557,7 @@ Not checked yet:
 
 - [x] SQL sign-in, with a password that has quotes and semicolons in it
 - [x] A database of 592 MB: 18 s into a BACPAC of 115 MB. As a script with its rows 10 s and at most 93 MB of memory (`cargo run --release -p meta --example large`)
-- [ ] A structure of many thousand tables, and a server on another computer. A script of 50,000 objects goes at about 150 a second
+- [ ] A structure of many thousand tables, and a server on another computer. A script of 50,000 objects goes at about 270 a second
 - [ ] The file dialogs. The tests give it the paths
 
 ### After 1.0: users, roles and permissions
@@ -604,6 +604,7 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-30 | Scripts of more than 64 objects are read over four connections, as comparisons are, and written in the same order as before. About 270 objects a second instead of 150, measured in turns while other programs used a third of the CPU. The output was the same, byte for byte, as far as both got |
 | 2026-12-30 | Editing rows asks the server first what this login may do. One column that it may not read kept it from the whole table before. Now that column is left out and named, and what may not be changed, added or deleted is said before somebody types, not when they save |
 | 2026-12-30 | "Access is denied" for a backup gets a sentence more: it is about the account of the server, not about whoever reads it. The number of the Windows error decides, because its words are in the language of the server |
 | 2026-12-30 | What a login may not see is named, in the script and in the designer. Whoever may only read a table sees that it has a default, a check or a formula, but not how it is written. Before, the default and the foreign key were missing without a word, a computed column became an ordinary one, and a check made the script invalid. The designer and the comparison leave such a table alone |

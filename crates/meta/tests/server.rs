@@ -399,7 +399,17 @@ async fn databases_say_whether_they_can_be_opened() {
     assert!(state(&list, "master").system && !state(&list, &a.name).system);
     assert_eq!(state(&list, &a.name).closed, None);
     a.run(&format!("USE master;\nGO\nALTER DATABASE {} SET OFFLINE WITH ROLLBACK IMMEDIATE", a.name)).await;
-    assert_eq!(state(&s.databases().await.unwrap(), &a.name).closed.as_deref(), Some("offline"));
+    // While other tests make and change databases, only the names may be there to have,
+    // and then all count as open. A list that is wrong stays wrong.
+    let mut closed = None;
+    for _ in 0..10 {
+        closed = state(&s.databases().await.unwrap(), &a.name).closed;
+        if closed.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    assert_eq!(closed.as_deref(), Some("offline"));
     a.run(&format!("ALTER DATABASE {} SET ONLINE", a.name)).await;
     a.drop().await;
 }
@@ -2615,5 +2625,48 @@ async fn a_folder_that_the_server_may_not_use_is_explained() {
     }
     assert!(said[1].as_ref().unwrap_err().contains("on the computer of the server"), "{said:?}");
     db.run("SELECT 1").await;
+    db.drop().await;
+}
+
+/// More than a few objects are read side by side. The script has to be the one that
+/// reading them one by one gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_objects_keep_their_order_in_a_script() {
+    let mut db = Db::new().await;
+    // Each table needs the one before, and each view the table and the view before.
+    let mut make =
+        String::from("CREATE TABLE dbo.T0 (Id int NOT NULL PRIMARY KEY);\nGO\nCREATE VIEW dbo.V0 AS SELECT Id FROM dbo.T0;\nGO\n");
+    for i in 1..90 {
+        let p = i - 1;
+        make += &format!(
+            "CREATE TABLE dbo.T{i} (Id int NOT NULL PRIMARY KEY, Up int NULL REFERENCES dbo.T{p});\nGO\nINSERT dbo.T{i} (Id) VALUES ({i});\nGO\n"
+        );
+        make += &format!("CREATE VIEW dbo.V{i} AS SELECT v.Id FROM dbo.V{p} v JOIN dbo.T{i} t ON t.Id = v.Id;\nGO\n");
+        if i % 10 == 0 {
+            make += &format!("CREATE TRIGGER dbo.R{i} ON dbo.T{i} AFTER INSERT AS SET NOCOUNT ON;\nGO\n");
+        }
+    }
+    db.run(&make).await;
+    let s = Server::new(options("master"), None);
+    let all = generate(&s, &db.name, Generate { drop: false, data: true }).await;
+    let place = |what: String| all.find(&what).unwrap_or_else(|| panic!("{what} is missing"));
+    for i in 1..90 {
+        assert!(place(format!("-- view dbo.V{}\n", i - 1)) < place(format!("-- view dbo.V{i}\n")), "{i}");
+        let (table, rows) = (place(format!("-- table dbo.T{i}\n")), place(format!("INSERT INTO [dbo].[T{i}] ")));
+        assert!(table < rows && !all[table + 1..rows].contains("-- table "), "the rows of T{i} come right after it");
+    }
+    assert_eq!((all.matches("\n-- table ").count(), all.matches("\n-- trigger ").count()), (90, 8));
+    // It runs, and gives the same again.
+    let mut copy = Db::new().await;
+    copy.run(&all.replace(&db.name, &copy.name)).await;
+    let again = generate(&s, &copy.name, Generate { drop: false, data: true }).await;
+    assert_eq!(again.replace(&copy.name, &db.name), all);
+    // Stopping it says so.
+    let c = s.catalog(&db.name, None).await.unwrap();
+    let p = Progress::default();
+    p.stop.store(true, Ordering::Relaxed);
+    let e = s.generate(&db.name, &c, c.objects(), Generate::default(), &mut vec![], &p).await;
+    assert!(matches!(e, Err(tds::Error::Cancelled)));
+    copy.drop().await;
     db.drop().await;
 }
