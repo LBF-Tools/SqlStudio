@@ -417,7 +417,7 @@ Not checked yet:
 
 - [x] A table with 5 million rows: 3 to 5 s to count what would be lost, 5 s for fewer decimals, 33 s for a key that becomes `bigint`
 - [x] Temporal tables. Their history follows and is still kept
-- [ ] Memory-optimized tables. This LocalDB (17.0.5075) falls over when one is made, with an assertion of its own in `hkhost.cpp`, also without this program
+- [ ] Memory-optimized tables. No LocalDB here can make one: 2025 (17.0.5075) falls over with an assertion of its own in `hkhost.cpp`, 2019 has no compiler for them, and 2016 breaks the connection, all without this program
 
 ### After 1.0: live plans, plan comparison and Query Store
 
@@ -540,7 +540,7 @@ Not checked yet:
 
 - [x] A database where `item` and `Item` are two tables. They were taken for one at first; now the very same name counts first
 - [x] A server on another computer. The script for changed tables was run there too
-- [ ] Two servers of different versions
+- [x] Two servers of different versions: a script with rows moves a database between 2016, 2019 and 2025 in both directions, and comparing finds no difference afterwards, except where a sequence goes on. Without what only the newer one knows; the older server refuses that
 
 ### After 1.0: DACPAC and BACPAC
 

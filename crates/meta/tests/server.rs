@@ -45,10 +45,13 @@ struct Db {
 
 impl Db {
     async fn new() -> Self {
+        Self::on(options("master")).await
+    }
+    async fn on(server: Options) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
         let name = format!("meta_test_{now}_{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        let mut c = Connection::connect(&options("master"), &Cancel::default(), |_| {}).await.unwrap();
+        let mut c = Connection::connect(&server, &Cancel::default(), |_| {}).await.unwrap();
         create(&mut c, &format!("CREATE DATABASE {name}")).await;
         c.run_quietly(&format!("ALTER DATABASE {name} SET RECOVERY SIMPLE; USE {name}"), &Cancel::default()).await.unwrap();
         // A file for the extra filegroup, beside the others.
@@ -81,12 +84,17 @@ impl Db {
 }
 
 async fn everything() -> Db {
+    everything_since(u8::MAX).await
+}
+
+/// Only what a server of this version knows, too.
+async fn everything_since(major: u8) -> Db {
     let mut db = Db::new().await;
     let mut all = include_str!("everything.sql").to_string();
     // Without what this server does not know yet.
     for (since, what) in [(14, ", HISTORY_RETENTION_PERIOD = 6 MONTHS"), (15, ", OPTIMIZE_FOR_SEQUENTIAL_KEY = ON"), (16, " ORDER (Day)")] {
         assert!(all.contains(what), "{what}");
-        if db.major < since {
+        if db.major.min(major) < since {
             all = all.replace(what, "");
         }
     }
@@ -2756,4 +2764,40 @@ async fn it_is_known_which_version_added_what() {
     let wrong: Vec<_> = meta::ADDED.iter().filter(|(name, since)| there.contains(*name) != (u32::from(db.major) >= *since)).collect();
     assert!(wrong.is_empty(), "SQL Server {}: {wrong:?}", db.major);
     db.drop().await;
+}
+
+/// From one version to another, up or down: `TEST_SQL_OTHER` is the server that gets what this one has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_moves_to_another_version() {
+    use meta::schemas::{Place, compare_schemas};
+    let Ok(other) = std::env::var("TEST_SQL_OTHER") else {
+        println!("SKIPPED: TEST_SQL_OTHER names no second server");
+        return;
+    };
+    let there = |database: &str| Options { server: other.clone(), auth: tds::Auth::Windows, ..options(database) };
+    let mut b = Db::on(there("master")).await;
+    let mut a = everything_since(b.major).await;
+    b.run("ALTER DATABASE CURRENT ADD FILEGROUP Extra").await;
+    b.add_file().await;
+    let (s, t) = (Server::new(options("master"), None), Server::new(there("master"), None));
+    let all = generate(&s, &a.name, Generate { data: true, drop: false }).await;
+    b.run(&all.replace(&a.name, &b.name)).await;
+    let (first, second) = (Place { server: s.clone(), database: a.name.clone() }, Place { server: t.clone(), database: b.name.clone() });
+    let left = |found: meta::schemas::Schemas| -> Vec<String> {
+        // A sequence goes on where it was, and the server calls that its start.
+        let other = found.differences.iter().filter(|d| d.object.title() != "sales.Numbers");
+        other.map(|d| format!("{:?} {}\n{}\n---\n{}", d.how, d.object.title(), d.first, d.second)).collect()
+    };
+    let compare = async || compare_schemas(&first, &second, &Progress::default()).await.unwrap().unwrap();
+    let found = left(compare().await);
+    assert!(found.is_empty(), "the copy is not the same:\n{}", found.join("\n=====\n"));
+    // What changes later comes over as well.
+    a.run("ALTER TABLE sales.Customers ADD Later int NULL CONSTRAINT DF_Later DEFAULT 5;\nGO\nCREATE VIEW dbo.New AS SELECT 1 AS a;\nGO\nCREATE TABLE dbo.Fresh (Id int NOT NULL PRIMARY KEY, D datetime2 NULL);").await;
+    let script = compare().await.script(&first, &second).await.unwrap();
+    b.run(&script).await;
+    let found = left(compare().await);
+    assert!(found.is_empty(), "after the script:\n{}\n{script}", found.join("\n=====\n"));
+    drop((s, t, first, second));
+    a.drop().await;
+    b.drop().await;
 }
