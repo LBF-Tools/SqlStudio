@@ -102,8 +102,10 @@ fn tests() -> Res {
     if window.is_empty() {
         return Err("the tests of the window were not found".into());
     }
-    at_once(&others)?;
-    at_once(&window)?;
+    // They share one small server, which makes and drops databases one by one. With
+    // more tests at a time they only wait for each other, and some give up.
+    at_once(&others, Some("6"))?;
+    at_once(&window, None)?;
     run("cargo", &["test", "--workspace", "--doc", "-q"])
 }
 
@@ -113,7 +115,7 @@ fn test_programs(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Runs test programs beside each other and shows what each said, one by one.
-fn at_once(programs: &[&PathBuf]) -> Res {
+fn at_once(programs: &[&PathBuf], tests: Option<&str>) -> Res {
     let mut running = vec![];
     for p in programs {
         let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
@@ -122,7 +124,12 @@ fn at_once(programs: &[&PathBuf]) -> Res {
         let krate = name.rsplit_once('-').map_or("", |n| n.0).to_string();
         let folder = Some(root().join("crates").join(&krate)).filter(|d| d.is_dir()).unwrap_or_else(root);
         let p = p.to_path_buf();
-        running.push((name, std::thread::spawn(move || Command::new(p).current_dir(folder).output())));
+        let mut c = Command::new(p);
+        c.current_dir(folder);
+        if let Some(n) = tests.filter(|_| env::var_os("RUST_TEST_THREADS").is_none()) {
+            c.env("RUST_TEST_THREADS", n);
+        }
+        running.push((name, std::thread::spawn(move || c.output())));
     }
     let mut failed = vec![];
     for (name, r) in running {

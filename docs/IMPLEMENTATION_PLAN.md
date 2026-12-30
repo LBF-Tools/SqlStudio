@@ -353,7 +353,8 @@ Left out on purpose:
 - [ ] Final name (**user decision** on 2026-12-28: SqlStudio stays for now). The app ID is neutral and can stay whatever the name becomes
 - [x] Import connections from `.regsrvr`, Azure Data Studio and VS Code, without passwords
 - [x] Velopack installer and updates (`cargo xtask package`)
-- [ ] Code signing (**user decision**, needs a certificate; unsigned installers trigger SmartScreen) and a place to publish updates
+- [x] A place to publish updates: the releases on GitHub (**user decision** on 2026-12-30). An installer is built there after each push
+- [ ] Code signing. Recommended: SignPath Foundation, after the first version is published ([RELEASE.md](RELEASE.md))
 - [x] Local crash reports with secrets removed; nothing is sent
 - [x] Names and roles for screen readers in everything painted by hand; contrast theme
 - [ ] A pass with Narrator itself, by hand (docs/RELEASE.md)
@@ -605,6 +606,8 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-30 | `cargo xtask check` runs six tests of a program at a time against the server, not one for each core. They crowded LocalDB: it locks the list of databases while one is made or dropped, and even `sp_rename` reads that list on SQL Server 2025. It takes about as long as before |
+| 2026-12-30 | Updates come from the newest release on GitHub (**user decision**). The updater follows its redirections, which a test tries. GitHub builds the installer from the source with the exact Rust version and with actions pinned by checksum, may only read, and publishes nothing. Tests that need a server stay on the development machine |
 | 2026-12-30 | LocalDB 2017 and 2022 as well (**user approval**), with the instances `SqlStudio2017` and `SqlStudio2022`. 2022 passed at once. The first LocalDB 2017 forgets a backslash and cannot make a database without being told where (KB4096875, mended in CU6), so the tests tell it. The program needed no change |
 | 2026-12-30 | `exit` and `quit` end a script in SQLCMD mode without their colon, too. `sqlcmd` still knows them that way, and here the rest of the script ran after them |
 | 2026-12-30 | `:connect` needs a `GO` after the SQL above it, and a variable one before it changes. `sqlcmd` sends such SQL to the new server and uses the last value for the whole batch, we did the opposite. Either may hit the wrong database, so the script is refused before anything runs |

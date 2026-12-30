@@ -14,9 +14,12 @@ use velopack::{Error, UpdateCheck, UpdateManager, VelopackApp, VelopackAsset, Ve
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{HSTRING, PCWSTR};
 
-/// Where new versions are published. Given when the program is built, because
-/// it is not decided yet.
-const PLACE: Option<&str> = option_env!("APP_UPDATES");
+/// Where new versions are published: the files of the newest release on GitHub.
+/// Another place can be given when the program is built.
+const PLACE: &str = match option_env!("APP_UPDATES") {
+    Some(place) => place,
+    None => "https://github.com/LBF-Tools/SqlStudio/releases/latest/download",
+};
 
 /// Has to come first in the program: the installer starts it to finish its work.
 /// Also puts an update in place that was downloaded the last time.
@@ -26,12 +29,8 @@ pub fn finish_install() {
 
 /// Looks for a newer version and downloads it.
 pub fn check(window: &mut Window, cx: &mut App) {
-    let Some(place) = PLACE else {
-        notice("This version does not know where new ones are published, so it cannot look for them.".into(), false, window, cx);
-        return;
-    };
     notice("Looking for a new version...".into(), false, window, cx);
-    let work = cx.background_executor().spawn(async move { download(place) });
+    let work = cx.background_executor().spawn(async move { download(PLACE) });
     window
         .spawn(cx, async move |cx| {
             let result = work.await;
@@ -65,7 +64,10 @@ struct Web(&'static str);
 impl UpdateSource for Web {
     fn get_release_feed(&self, channel: &str, _: &Manifest, _: &str) -> Result<VelopackAssetFeed, Error> {
         let mut list = vec![];
-        fetch(self.0, &format!("releases.{channel}.json"), &mut list)?;
+        fetch(self.0, &format!("releases.{channel}.json"), &mut list).map_err(|e| {
+            let missing = e.to_string().contains("answered 404");
+            if missing { Error::Other("no version has been published yet".into()) } else { e }
+        })?;
         Ok(serde_json::from_slice(&list)?)
     }
 
@@ -153,6 +155,7 @@ mod tests {
 
     #[test]
     fn only_safe_addresses_are_used() {
+        assert!(parts(PLACE).is_some(), "{PLACE}");
         assert_eq!(parts("https://a.example/x/y/"), Some(("a.example", 443, "x/y")));
         assert_eq!(parts("https://a.example:8443"), Some(("a.example", 8443, "")));
         assert_eq!(parts("http://a.example/x"), None);
@@ -171,5 +174,9 @@ mod tests {
         assert!(String::from_utf8(got).unwrap().contains("Rust"));
         let missing = fetch("https://raw.githubusercontent.com/rust-lang/rust/main", "nothing-here", &mut vec![]);
         assert!(missing.unwrap_err().to_string().contains("404"));
+        // The files of a release on GitHub are somewhere else, and it says where.
+        let mut got = vec![];
+        fetch("https://github.com/cli/cli/releases/download/v2.60.0", "gh_2.60.0_checksums.txt", &mut got).unwrap();
+        assert!(String::from_utf8(got).unwrap().contains("windows_amd64"));
     }
 }
