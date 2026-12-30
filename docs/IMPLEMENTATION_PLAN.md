@@ -264,7 +264,7 @@ Measured with `cargo xtask seed` and `cargo run --release -p meta --example meas
 
 Not checked yet:
 
-- [ ] An older server. The queries were run without the catalog columns that newer versions added, but only on SQL Server 2025
+- [x] Older servers: LocalDB 2016 SP2 and 2019. A test checks for each version that it has what we believe it has. 2017 and 2022 are not tried
 - [x] The scripts against SMO's: SMO scripts a database and the copy that our script made of it, and says the same of both (`crates/meta/examples/copy.rs`, then `tools/smo`). It found masks with quotes, XML schema collections, descriptions outside of tables, and the order of triggers. The round-trip test covers them now, with 24 views of the catalog column by column
 
 **Exit:** the 50,000-object database opens without a UI pause. Every seeded table passes the round-trip test.
@@ -429,7 +429,7 @@ Not checked yet:
 
 Not checked yet:
 
-- [ ] SQL Server 2016 and 2017, which count only after they were told to. What a server without these views gets was tried by pretending to be SQL Server 2014
+- [x] SQL Server 2016, which counts only for a session that asked for its actual plan. The app says so. What a server without these views gets was tried by pretending to be SQL Server 2014
 - [x] A login without VIEW SERVER STATE: the server's own words name the permission
 - [ ] A Query Store with weeks of a busy server in it
 - [ ] The file dialog of the comparison. The test gives it the path
@@ -496,7 +496,7 @@ Not checked yet:
 
 - [x] A login with only the two permissions
 - [x] What it costs a server: about 3% with one connection that sends 14,000 tiny queries a second, perhaps 17% with four that send 39,000 (that one scatters a lot), and nothing that can be seen with ordinary ones
-- [ ] Servers before SQL Server 2025
+- [x] Servers before SQL Server 2025: LocalDB 2016 and 2019
 
 ### After 1.0: diagram
 
@@ -604,6 +604,9 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-30 | LocalDB 2016 SP2 and 2019 stand beside 2025 on the development machine (**user approval**), with the instances `SqlStudio2016` and `SqlStudio2019`. All tests run on them. What failed was mostly the tests themselves, which used `STRING_AGG`, graph and ledger tables. They follow the version now |
+| 2026-12-30 | A statement in a plan is known by its number or its cost. While a query runs, SQL Server 2016 leaves out the number, the kind and the text, so no operator of its plan was found |
+| 2026-12-30 | SQL Server 2016 and 2017 show the plan of a running query only if the run asked for its actual plan. The app says that instead of waiting for a picture that never comes. It does not turn it on by itself, because that adds a result to every statement |
 | 2026-12-30 | Scripts of more than 64 objects are read over four connections, as comparisons are, and written in the same order as before. About 270 objects a second instead of 150, measured in turns while other programs used a third of the CPU. The output was the same, byte for byte, as far as both got |
 | 2026-12-30 | Editing rows asks the server first what this login may do. One column that it may not read kept it from the whole table before. Now that column is left out and named, and what may not be changed, added or deleted is said before somebody types, not when they save |
 | 2026-12-30 | "Access is denied" for a backup gets a sentence more: it is about the account of the server, not about whoever reads it. The number of the Windows error decides, because its words are in the language of the server |

@@ -14,6 +14,23 @@ fn options(database: &str) -> Options {
     o
 }
 
+/// The server makes one database at a time. Whoever waits too long for a turn gets an
+/// error, and everybody else waits for locks meanwhile. So the tests stand in a queue, and
+/// those of other programs are only waited for.
+async fn create(c: &mut Connection, sql: &str) {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = TURN.lock().await;
+    for left in (0..10).rev() {
+        match c.run_quietly(sql, &Cancel::default()).await {
+            Ok(_) => return,
+            Err(tds::Error::Server(m)) if left > 0 && m.iter().any(|m| m.number == 1807) => {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("{e}\nin: {sql}"),
+        }
+    }
+}
+
 /// A database that goes away with the test, and somebody else who uses it.
 struct Db {
     name: String,
@@ -26,9 +43,8 @@ impl Db {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
         let name = format!("meta_test_{now}_9{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let mut other = Connection::connect(&options("master"), &Cancel::default(), |_| {}).await.unwrap();
-        for sql in [format!("CREATE DATABASE {name} COLLATE Latin1_General_CI_AS"), format!("USE {name}")] {
-            other.run_quietly(&sql, &Cancel::default()).await.unwrap();
-        }
+        create(&mut other, &format!("CREATE DATABASE {name} COLLATE Latin1_General_CI_AS")).await;
+        other.run_quietly(&format!("USE {name}"), &Cancel::default()).await.unwrap();
         let mut db = Self { name, other };
         db.run(script).await;
         db
@@ -482,9 +498,7 @@ async fn encrypted_and_graph_tables_can_be_edited_where_that_makes_sense() {
          CREATE TABLE dbo.People (Id int PRIMARY KEY, Name nvarchar(20) NULL, Ssn char(11) COLLATE Latin1_General_BIN2 {e} NULL);\nGO\n\
          INSERT dbo.People (Id, Name) VALUES (1, N'a');\nGO\n\
          CREATE TABLE dbo.Secret (Ssn char(11) COLLATE Latin1_General_BIN2 {e} NOT NULL PRIMARY KEY, Id int NOT NULL UNIQUE);\nGO\n\
-         CREATE TABLE dbo.Hidden (Ssn char(11) COLLATE Latin1_General_BIN2 {e} NOT NULL PRIMARY KEY);\nGO\n\
-         CREATE TABLE dbo.Town (Name nvarchar(20) NULL, Id int PRIMARY KEY) AS NODE;\nGO\nINSERT dbo.Town VALUES (N'x', 1);\nGO\n\
-         CREATE TABLE dbo.Loose (Name nvarchar(20) NULL) AS NODE;"
+         CREATE TABLE dbo.Hidden (Ssn char(11) COLLATE Latin1_General_BIN2 {e} NOT NULL PRIMARY KEY);"
     ))
     .await;
     let mut t = db.open("dbo.People").await;
@@ -506,7 +520,15 @@ async fn encrypted_and_graph_tables_can_be_edited_where_that_makes_sense() {
     assert!(old.contains("not_known_either"));
     let id = &db.list("SELECT OBJECT_ID('dbo.People')").await[0];
     assert_eq!(db.list(&old.replace("@id", id)).await, ["dbo"]);
-    // Of a graph, only what people put into it.
+    // Of a graph, only what people put into it. They came with SQL Server 2017.
+    if db.other.server_version().unwrap().0 < 14 {
+        return db.drop().await;
+    }
+    db.run(
+        "CREATE TABLE dbo.Town (Name nvarchar(20) NULL, Id int PRIMARY KEY) AS NODE;\nGO\nINSERT dbo.Town VALUES (N'x', 1);\nGO\n\
+         CREATE TABLE dbo.Loose (Name nvarchar(20) NULL) AS NODE;",
+    )
+    .await;
     let mut t = db.open("dbo.Town").await;
     assert_eq!(t.table.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Name", "Id"]);
     t.set(0, "Name", Some("y"));

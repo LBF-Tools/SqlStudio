@@ -127,7 +127,7 @@ Choose a session to see its SQL. The statement that runs now is marked, and "Sen
 
 The list is read every 5 seconds while you can see it, and waits while several cells are selected, so that you can copy them. Seeing any session but the one that asks needs the permission VIEW SERVER STATE, and ending them ALTER ANY CONNECTION.
 
-**Its plan so far** opens the plan of what a session runs, with the rows counted up to now. That needs SQL Server 2016 SP1 or later. Before 2019 the server counts nothing unless it was told to, and then there may be no plan.
+**Its plan so far** opens the plan of what a session runs, with the rows counted up to now. That needs SQL Server 2016 SP1 or later. Before 2019 the server counts nothing unless the session asked for its actual plan, and otherwise there may be no plan.
 
 ## Watch the queries of a server
 
@@ -157,7 +157,7 @@ The role `SQLAgentReaderRole` in `msdb` is enough to see all jobs. Starting one 
 
 ## Find out why a query is slow
 
-**Show the plan while it runs**, in the Query menu or in the list of Ctrl+Shift+P, shows the plan of a long query and counts its rows every second. Each operator says how much of the expected rows have come. More than expected still says 100%, because the expectation was wrong. Looking needs the permission VIEW SERVER STATE. Ctrl+M shows the times afterwards.
+**Show the plan while it runs**, in the Query menu or in the list of Ctrl+Shift+P, shows the plan of a long query and counts its rows every second. Each operator says how much of the expected rows have come. More than expected still says 100%, because the expectation was wrong. Looking needs the permission VIEW SERVER STATE. SQL Server 2016 and 2017 only count if the actual plan is turned on as well (Ctrl+M), and older ones cannot do it. Ctrl+M shows the times afterwards.
 
 **Queries that took the most time**, on a right click on a database, lists them from Query Store, with runs, times and reads. It covers the last hour, day or week. Query Store has to be on; if it is off, the view has the statement to switch it on. SqlStudio's own small queries are in the list too, because the server counts them like all others. If a query has several plans, **Its plans** opens them together and says which operators only one of them has.
 

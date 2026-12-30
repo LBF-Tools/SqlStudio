@@ -51,7 +51,8 @@ The [user guide](docs/USER_GUIDE.md) is two minutes of reading. [Settings](docs/
 | Server | |
 |---|---|
 | SQL Server 2025, with Express and LocalDB | All tests run against LocalDB 2025 |
-| Older versions | Meant to work, but not tested yet. Reports are welcome |
+| SQL Server 2016 SP2 and 2019 | The same tests pass on LocalDB, without what these versions do not have. Not repeated on every change |
+| SQL Server 2017 and 2022 | Meant to work, but not tested yet. Reports are welcome |
 | Azure SQL, Managed Instance, Fabric and Entra sign-in | Not supported for now |
 
 ## Build it

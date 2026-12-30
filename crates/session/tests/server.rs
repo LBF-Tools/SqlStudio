@@ -79,6 +79,7 @@ fn batches_run_in_order_with_editor_lines() {
     assert_eq!(talk(&s, &mut rx, "SELECT i FROM #k", 0), (vec!["results i".into()], Outcome::Completed));
 }
 
+/// Servers before 2019 say `#p____...____0000001A`.
 #[test]
 fn errors_inside_procedures_keep_their_own_line() {
     let e = Engine::new().unwrap();

@@ -34,5 +34,6 @@ The files that begin with `sql20` are unchanged except for their names.
 |---|---|---|
 | `sql2008r2_broadcast`, `sql2012_window_spool`, `sql2016_bitmaps`, `sql2016_cursor`, `sql2017_insert` | 10.50, 11.0, 13.0, 13.0, 14.0 | [html-query-plan](https://github.com/JustinPealing/html-query-plan), `test_plans`. MIT License, Copyright (c) 2011 Justin |
 | `sql2019_missing_indexes` | 15.0 | [SQL Tools Service](https://github.com/microsoft/sqltoolsservice), `TestShowPlanRecommendations.xml`. MIT License, Copyright (c) Microsoft Corporation |
+| `sql2016_running` | 13.0 | Made for this project: a query over the server's own views, looked at while it ran. SQL Server 2016 leaves out the number and the kind of the statement then |
 
 The text of the license above is the same for both.

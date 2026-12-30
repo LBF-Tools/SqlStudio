@@ -228,7 +228,8 @@ async fn values_match_the_servers_own_text() {
         ("varchar(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8", "0", &["N'é😀'"]),
         ("char(5)", "0", &["'ab'"]),
     ];
-    for (ty, style, values) in cases {
+    let utf8 = db.c.server_version().unwrap().0 >= 15;
+    for (ty, style, values) in cases.iter().filter(|c| utf8 || !c.0.ends_with("UTF8")) {
         let (base, collate) = ty.split_once(" COLLATE ").map_or((*ty, String::new()), |(b, c)| (b, format!("COLLATE {c}")));
         for v in *values {
             let value = if collate.is_empty() { format!("CAST({v} AS {base})") } else { format!("CAST({v} {collate} AS {base})") };

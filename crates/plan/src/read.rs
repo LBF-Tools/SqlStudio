@@ -43,7 +43,8 @@ pub(crate) fn read(text: &str) -> Result<Plan, String> {
         let parent = x.parent.map_or("", |p| d.elements[p as usize].name);
         match x.name {
             // Each kind of statement has its own element: StmtSimple, StmtCond, StmtCursor...
-            n if n.starts_with("Stmt") && d.get(e, "StatementId").is_some() => {
+            // While one runs, SQL Server 2016 leaves out its number, its kind and its text.
+            n if n.starts_with("Stmt") && (d.get(e, "StatementId").is_some() || d.get(e, "StatementSubTreeCost").is_some()) => {
                 plan.statements.push(statement(&d, e, x));
                 o = Owner { statement: Some(plan.statements.len() - 1), ..Default::default() };
             }
@@ -121,7 +122,7 @@ fn flag(d: &Document, e: usize, name: &str) -> bool {
 fn statement(d: &Document, e: usize, x: &Element) -> Statement {
     Statement {
         text: text(d, e, "StatementText"),
-        kind: text(d, e, "StatementType"),
+        kind: d.get(e, "StatementType").map_or_else(|| "Query".into(), |k| k.into_owned()),
         cost: number(d, e, "StatementSubTreeCost").unwrap_or(0.0),
         rows: number(d, e, "StatementEstRows").unwrap_or(0.0),
         abort_reason: text(d, e, "StatementOptmEarlyAbortReason"),

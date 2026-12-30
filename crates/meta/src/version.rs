@@ -39,7 +39,7 @@ pub const ADDED: &[(&str, u32)] = &[
     ("columns.vector_dimensions", 17),
     ("indexes.compression_delay", 13),
     ("indexes.optimize_for_sequential_key", 15),
-    ("index_columns.column_store_order_ordinal", 16),
+    ("index_columns.column_store_order_ordinal", 15),
     ("partitions.xml_compression", 16),
     ("stats.is_incremental", 12),
     ("masked_columns", 13),

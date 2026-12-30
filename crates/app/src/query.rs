@@ -1473,6 +1473,18 @@ impl QueryTab {
         const EVERY: Duration = Duration::from_secs(1);
         let number = self.info.as_ref().map_or(0, |i| i.number);
         let Some(login) = self.login.clone().filter(|_| number > 0) else { return };
+        // Otherwise one would wait for a picture that never comes.
+        let year = match self.info.as_ref().and_then(|i| i.version).map(|v| v.0) {
+            Some(..=12) => Some("SQL Server 2014 and older cannot show the plan of a query while it runs."),
+            Some(13 | 14) if !self.actual_plan => Some(
+                "SQL Server 2016 and 2017 only count while the query brings its plan along. Turn on \"Include the actual plan\" (Ctrl+M) and run it again.",
+            ),
+            _ => None,
+        };
+        if let Some(text) = year {
+            cx.emit(TabEvent::Notice { text: text.into(), error: false });
+            return;
+        }
         let (server, engine, lines) = (Server::new(login.options(""), None), self.engine.clone(), self.lines.clone());
         self.plan_watch = Some(cx.spawn(async move |this, cx| {
             loop {

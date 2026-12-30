@@ -29,6 +29,8 @@ mod store;
 mod trace;
 mod types;
 mod version;
+#[doc(hidden)]
+pub use version::ADDED;
 
 pub use activity::{Activity, Session, SessionText, Show, session_rows};
 pub use backup::{Backup, BackupFacts, BackupFile, BackupKind, BackupSet, Restore, Work, chain};

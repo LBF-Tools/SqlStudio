@@ -76,6 +76,7 @@ const EXPECTED: &[(&str, &str)] = &[
         "sql2016_bitmaps",
         "14 | Clustered Index Scan 98% | Wrong row estimate, Reads far more than it needs, Waited, Memory grant, Too much memory granted, Plan made for other values",
     ),
+    ("sql2016_running", "23 | Nested Loops 51% | Wrong row estimate, No join condition, Runs on one thread, Wrong row estimate"),
     ("sql2016_cursor", "5 |  | "),
     ("sql2017_insert", "4 | Sort 64% | Spill to tempdb, No statistics"),
     ("sql2019_missing_indexes", "24 | Table Scan 42% | Reads far more than it needs"),

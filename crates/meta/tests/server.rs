@@ -18,10 +18,29 @@ fn options(database: &str) -> Options {
     o
 }
 
+/// The server makes one database at a time. Whoever waits too long for a turn gets an
+/// error, and everybody else waits for locks meanwhile. So the tests stand in a queue, and
+/// those of other programs are only waited for.
+async fn create(c: &mut Connection, sql: &str) {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = TURN.lock().await;
+    for left in (0..10).rev() {
+        match c.run_quietly(sql, &Cancel::default()).await {
+            Ok(_) => return,
+            Err(tds::Error::Server(m)) if left > 0 && m.iter().any(|m| m.number == 1807) => {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("{e}\nin: {sql}"),
+        }
+    }
+}
+
 /// A database that goes away with the test.
 struct Db {
     name: String,
     c: Connection,
+    /// 13 is SQL Server 2016, 14 is 2017, 15 is 2019, 16 is 2022, 17 is 2025.
+    major: u8,
 }
 
 impl Db {
@@ -30,10 +49,11 @@ impl Db {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
         let name = format!("meta_test_{now}_{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let mut c = Connection::connect(&options("master"), &Cancel::default(), |_| {}).await.unwrap();
-        c.run_quietly(&format!("CREATE DATABASE {name}"), &Cancel::default()).await.unwrap();
+        create(&mut c, &format!("CREATE DATABASE {name}")).await;
         c.run_quietly(&format!("ALTER DATABASE {name} SET RECOVERY SIMPLE; USE {name}"), &Cancel::default()).await.unwrap();
         // A file for the extra filegroup, beside the others.
-        Self { name, c }
+        let major = c.server_version().unwrap().0;
+        Self { name, c, major }
     }
     async fn add_file(&mut self) {
         let sql = "DECLARE @f nvarchar(400) = (SELECT REPLACE(physical_name, '.mdf', '_extra.ndf') FROM sys.database_files WHERE file_id = 1); \
@@ -62,7 +82,15 @@ impl Db {
 
 async fn everything() -> Db {
     let mut db = Db::new().await;
-    let (first, rest) = include_str!("everything.sql").split_once("\nGO").unwrap();
+    let mut all = include_str!("everything.sql").to_string();
+    // Without what this server does not know yet.
+    for (since, what) in [(14, ", HISTORY_RETENTION_PERIOD = 6 MONTHS"), (15, ", OPTIMIZE_FOR_SEQUENTIAL_KEY = ON"), (16, " ORDER (Day)")] {
+        assert!(all.contains(what), "{what}");
+        if db.major < since {
+            all = all.replace(what, "");
+        }
+    }
+    let (first, rest) = all.split_once("\nGO").unwrap();
     db.run(first).await;
     db.add_file().await;
     db.run(rest).await;
@@ -258,9 +286,16 @@ async fn single_objects_can_be_altered_and_called() {
 #[tokio::test]
 async fn unsupported_things_are_named() {
     let mut a = Db::new().await;
+    // Graph tables came with 2017, and what an edge may connect with 2019.
+    if a.major >= 15 {
+        a.run(
+            "CREATE TABLE dbo.Node (Id int) AS NODE;\nGO\nCREATE UNIQUE INDEX IX_G ON dbo.Node ($node_id);\nGO\n\
+             CREATE TABLE dbo.Edge (W int, CONSTRAINT EC CONNECTION (dbo.Node TO dbo.Node)) AS EDGE;",
+        )
+        .await;
+    }
     a.run(
-        "CREATE TABLE dbo.Node (Id int) AS NODE;\nGO\nCREATE UNIQUE INDEX IX_G ON dbo.Node ($node_id);\nGO\n\
-         CREATE TABLE dbo.Edge (W int, CONSTRAINT EC CONNECTION (dbo.Node TO dbo.Node)) AS EDGE;\nGO\nCREATE TABLE dbo.X (Id int NOT NULL CONSTRAINT PK_X PRIMARY KEY, Doc xml, g geometry);\n\
+        "CREATE TABLE dbo.X (Id int NOT NULL CONSTRAINT PK_X PRIMARY KEY, Doc xml, g geometry);\n\
          CREATE PRIMARY XML INDEX XI ON dbo.X (Doc); CREATE STATISTICS mine ON dbo.X (Id); GRANT SELECT ON dbo.X TO public;\nGO\n\
          CREATE PROC dbo.Hidden WITH ENCRYPTION AS SELECT 1;\nGO\nEXEC sp_addextendedproperty N'n', 5, N'SCHEMA', N'dbo', N'TABLE', N'X';\nGO\n\
          CREATE USER someone WITHOUT LOGIN;\nGO\nCREATE SCHEMA owned AUTHORIZATION someone;\nGO\nCREATE PROC owned.Allowed AS SELECT 1;\nGO\n\
@@ -289,8 +324,8 @@ async fn unsupported_things_are_named() {
         "permissions (owned.Kind)",
         "property m (owned.Allowed)",
     ];
-    for w in want {
-        assert!(notes.contains(&w), "{w} is not in {notes:#?}");
+    for w in want.iter().filter(|w| a.major >= 15 || !w.contains("graph") && !w.contains("edge")) {
+        assert!(notes.contains(w), "{w} is not in {notes:#?}");
     }
     // One table alone does not bring what others may use as well.
     let c = s.catalog(&a.name, None).await.unwrap();
@@ -995,6 +1030,10 @@ async fn the_plan_of_a_running_query_counts_up() {
     let number = c.number();
     assert_eq!(self::number(&mut c).await, number, "it is known without asking");
     assert_eq!(s.live_plan_of(number).await.unwrap(), None, "it runs nothing");
+    // Before 2019 the server only counts for whoever wants the plan with the rows.
+    if db.major < 15 {
+        c.run_quietly("SET STATISTICS XML ON", &Cancel::default()).await.unwrap();
+    }
     let stop = Cancel::default();
     let cancel = stop.clone();
     let running = tokio::spawn(async move {
@@ -1193,7 +1232,7 @@ async fn a_file_is_added_to_a_table_or_nothing_is() {
     assert_eq!(s.import(&i, &work).await.unwrap(), 1);
     std::fs::remove_file(path).unwrap();
     let all = "SELECT Id, Name, Price, CONVERT(varchar(20), Doc) AS d, CASE WHEN At > DATEADD(day, -1, GETDATE()) THEN 1 ELSE 0 END AS now, \
-        (SELECT STRING_AGG(n, '+') FROM dbo.Log) AS log, (SELECT is_not_trusted FROM sys.check_constraints) AS untrusted FROM dbo.T ORDER BY Id";
+        STUFF((SELECT CONCAT('+', n) FROM dbo.Log FOR XML PATH('')), 1, 1, '') AS log, (SELECT is_not_trusted FROM sys.check_constraints) AS untrusted FROM dbo.T ORDER BY Id";
     let now = values(db.rows(all).await);
     let rows = [
         ["1", "caf\u{e9}", "1.50", "<a/>", "1", "2+1", "0"],
@@ -2317,6 +2356,12 @@ const ENCRYPTED: &str =
 #[tokio::test(flavor = "multi_thread")]
 async fn encrypted_graph_and_ledger_tables_stay_what_they_are() {
     let (mut a, mut b) = (Db::new().await, Db::new().await);
+    if a.major < 16 {
+        println!("SKIPPED: this server has no ledger tables. What it has is in another test");
+        a.drop().await;
+        b.drop().await;
+        return;
+    }
     a.run(&format!(
         "{KEYS}CREATE TABLE dbo.People (Id int NOT NULL CONSTRAINT PK_People PRIMARY KEY, Name nvarchar(20) NULL, \
              Ssn char(11) COLLATE Latin1_General_BIN2 {ENCRYPTED} NULL, Pay int {} NULL);\nGO\nINSERT dbo.People (Id, Name) VALUES (1, N'a');\nGO\n\
@@ -2388,18 +2433,17 @@ async fn encrypted_graph_and_ledger_tables_stay_what_they_are() {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_encryption_is_named_and_left_alone() {
     let (mut a, mut b) = (Db::new().await, Db::new().await);
+    let (graph, ledger) = (a.major >= 14, a.major >= 16);
     a.run(&format!("{KEYS}CREATE TABLE dbo.T (Id int NOT NULL, Ssn char(11) COLLATE Latin1_General_BIN2 {ENCRYPTED} NULL, Pay int {ENCRYPTED} NULL);\nGO\n\
-        CREATE TABLE dbo.G (Id int NULL) AS NODE;\nGO\nCREATE TABLE dbo.L (Id int NULL) WITH (LEDGER = ON (APPEND_ONLY = ON));")).await;
+        CREATE TABLE dbo.G (Id int NULL){};\nGO\nCREATE TABLE dbo.L (Id int NULL){};",
+        if graph { " AS NODE" } else { "" }, if ledger { " WITH (LEDGER = ON (APPEND_ONLY = ON))" } else { "" })).await;
     b.run("CREATE TABLE dbo.T (Id int NOT NULL, Ssn char(20) COLLATE Latin1_General_BIN2 NULL);\nGO\nCREATE TABLE dbo.G (Id int NULL);\nGO\nCREATE TABLE dbo.L (Id int NULL);").await;
     let (script, _) = bring_nearer(&a, &mut b).await;
-    for want in [
-        "In the table dbo.T: Ssn stays char(20), because it is encrypted",
-        "In the table dbo.T: Ssn has another encryption",
-        "In the table dbo.G: only one of them is a table of a graph",
-        "In the table dbo.L: its ledger is kept in another way",
-    ] {
+    for want in ["In the table dbo.T: Ssn stays char(20), because it is encrypted", "In the table dbo.T: Ssn has another encryption"] {
         assert!(script.contains(want), "{want} is not in\n{script}");
     }
+    assert_eq!(script.contains("In the table dbo.G: only one of them is a table of a graph"), graph, "{script}");
+    assert_eq!(script.contains("In the table dbo.L: its ledger is kept in another way"), ledger, "{script}");
     // A column that is new brings its key along.
     let pay = values(b.rows("SELECT encryption_type_desc AS e FROM sys.columns WHERE name = 'Pay'").await);
     assert_eq!(pay, [["RANDOMIZED"]], "{script}");
@@ -2668,5 +2712,48 @@ async fn many_objects_keep_their_order_in_a_script() {
     let e = s.generate(&db.name, &c, c.objects(), Generate::default(), &mut vec![], &p).await;
     assert!(matches!(e, Err(tds::Error::Cancelled)));
     copy.drop().await;
+    db.drop().await;
+}
+
+/// The same as above without ledgers, for the servers that do not have them yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn encrypted_and_graph_tables_stay_what_they_are_on_older_servers() {
+    let (mut a, mut b) = (Db::new().await, Db::new().await);
+    a.run(&format!(
+        "{KEYS}CREATE TABLE dbo.People (Id int NOT NULL CONSTRAINT PK_People PRIMARY KEY, Name nvarchar(20) NULL, Ssn char(11) COLLATE Latin1_General_BIN2 {ENCRYPTED} NULL);\nGO\n\
+         INSERT dbo.People (Id, Name) VALUES (1, N'a');\nGO\n\
+         CREATE TABLE dbo.Timed (Id int NOT NULL PRIMARY KEY, S datetime2 GENERATED ALWAYS AS ROW START NOT NULL, E datetime2 GENERATED ALWAYS AS ROW END NOT NULL, \
+             PERIOD FOR SYSTEM_TIME (S, E)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.TimedOld));"
+    ))
+    .await;
+    if a.major >= 14 {
+        a.run(
+            "CREATE TABLE dbo.Town (Id int NOT NULL CONSTRAINT PK_Town PRIMARY KEY, Name nvarchar(20) NULL) AS NODE;\nGO\nINSERT dbo.Town VALUES (1, N'x'), (2, N'y');\nGO\n\
+             CREATE TABLE dbo.Rail (Km int NULL) AS EDGE;\nGO\nINSERT dbo.Rail ($from_id, $to_id, Km) SELECT a.$node_id, b.$node_id, 5 FROM dbo.Town a, dbo.Town b;",
+        )
+        .await;
+    }
+    let (script, left) = bring_nearer(&a, &mut b).await;
+    assert!(left.is_empty() && !script.contains("not scripted"), "{}\n\n{script}", left.join("\n"));
+    let s = Server::new(options("master"), None);
+    let all = generate(&s, &a.name, Generate { drop: true, data: true }).await.replace(&a.name, &b.name);
+    b.run(&all).await;
+    let again = generate(&s, &b.name, Generate { drop: true, data: true }).await;
+    assert_eq!(again, all);
+    assert!(all.contains("ENCRYPTED WITH") && all.contains("SYSTEM_VERSIONING = ON"), "{all}");
+    assert_eq!((all.contains("AS NODE"), all.contains("AS EDGE")), (a.major >= 14, a.major >= 14));
+    a.drop().await;
+    b.drop().await;
+}
+
+/// What the program believes about each version is what the server really has.
+#[tokio::test]
+async fn it_is_known_which_version_added_what() {
+    let mut db = Db::new().await;
+    let sql = "SELECT o.name + '.' + c.name AS n FROM sys.all_columns c JOIN sys.all_objects o ON o.object_id = c.object_id WHERE o.schema_id = 4 AND o.type = 'V' \
+        UNION ALL SELECT name FROM sys.all_objects WHERE schema_id = 4 AND type IN ('V', 'IF', 'TF')";
+    let there: std::collections::HashSet<String> = values(db.rows(sql).await).into_iter().map(|mut r| r.remove(0)).collect();
+    let wrong: Vec<_> = meta::ADDED.iter().filter(|(name, since)| there.contains(*name) != (u32::from(db.major) >= *since)).collect();
+    assert!(wrong.is_empty(), "SQL Server {}: {wrong:?}", db.major);
     db.drop().await;
 }

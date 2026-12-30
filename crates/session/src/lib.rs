@@ -196,12 +196,24 @@ impl Note {
         let place = match (&m.procedure, self.line) {
             (Some(p), _) => {
                 let batch = self.batch_line.map(|l| format!(" [Batch Start Line {l}{file}]")).unwrap_or_default();
-                format!("Procedure {p}, Line {}{batch}", m.line.unwrap_or(0))
+                format!("Procedure {}, Line {}{batch}", as_written(p), m.line.unwrap_or(0))
             }
             (None, Some(l)) => format!("Line {l}{file}"),
             (None, None) => "Line unknown".into(),
         };
         Some(format!("Msg {}, Level {}, State {}, {place}", m.number, m.severity, m.state))
+    }
+}
+
+/// Servers before 2019 fill the name of a temporary procedure up to 128 characters:
+/// `#p`, many underscores and a number of eight digits.
+fn as_written(name: &str) -> &str {
+    let end = name.len().saturating_sub(8);
+    match (name.get(..end), name.get(end..)) {
+        (Some(start), Some(number)) if name.starts_with('#') && start.ends_with("___") && number.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            start.trim_end_matches('_')
+        }
+        _ => name,
     }
 }
 

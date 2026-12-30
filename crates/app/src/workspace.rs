@@ -2234,7 +2234,7 @@ mod tests {
         let (name, w, cx) = shop(cx);
         let rows = tree(&w, cx);
         assert!(
-            rows[0].contains("SqlStudioDev") && rows.contains(&"  System databases".into()) && rows.contains(&format!("  {name}")),
+            rows[0].contains(&server().server) && rows.contains(&"  System databases".into()) && rows.contains(&format!("  {name}")),
             "{rows:#?}"
         );
         click(&w, &name, true, cx);
@@ -2681,7 +2681,7 @@ mod tests {
     /// A table to edit: rows 1 to 3, with a note in the first.
     const GOODS: &str = "CREATE TABLE dbo.Goods (Id int IDENTITY PRIMARY KEY, Name nvarchar(20) NOT NULL, Price decimal(9, 2) NULL, Note nvarchar(max) NULL); \
         INSERT dbo.Goods VALUES (N'Apple', 1.5, N'one' + CHAR(13) + CHAR(10) + N'two'), (N'Pear', 2, NULL), (N'Plum', NULL, NULL)";
-    const ALL_GOODS: &str = "SELECT STRING_AGG(CONCAT(Id, ' ', Name, ' ', ISNULL(CONVERT(varchar(20), Price), '-')), '; ') WITHIN GROUP (ORDER BY Id) FROM dbo.Goods";
+    const ALL_GOODS: &str = "SELECT STUFF((SELECT CONCAT('; ', Id, ' ', Name, ' ', ISNULL(CONVERT(varchar(20), Price), '-')) FROM dbo.Goods ORDER BY Id FOR XML PATH('')), 1, 2, '')";
 
     fn row_editor(w: &Entity<Workspace>, cx: &VisualTestContext) -> Entity<crate::row_editor::RowEditor> {
         tab(w, cx).read_with(cx, |t, _| t.rows().cloned().expect("not a tab with rows"))
@@ -3247,7 +3247,7 @@ mod tests {
             w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
             run(
                 w,
-                "SELECT STRING_AGG(name, ',') WITHIN GROUP (ORDER BY column_id) FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Orders')",
+                "SELECT STUFF((SELECT ',' + name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Orders') ORDER BY column_id FOR XML PATH('')), 1, 1, '')",
                 cx,
             );
             let answer = answer(w, cx);
@@ -3285,7 +3285,7 @@ mod tests {
         d.update_in(cx, |d, window, cx| d.write(Some("Buyer"), "Buyer", "nvarchar(2)", window, cx));
         click_apply(&w, cx);
         w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
-        run(&w, "SELECT STRING_AGG(Buyer, ',') WITHIN GROUP (ORDER BY Id) FROM dbo.Orders", cx);
+        run(&w, "SELECT STUFF((SELECT ',' + Buyer FROM dbo.Orders ORDER BY Id FOR XML PATH('')), 1, 1, '')", cx);
         assert_eq!(answer(&w, cx), "One,Two");
         w.update_in(cx, |w, window, cx| w.activate(1, window, cx));
         // What was not applied is not thrown away without a question.
@@ -4102,9 +4102,24 @@ mod tests {
         run(&w, "SELECT 1 AS a", cx);
         assert_eq!(w.read_with(cx, moment), None);
         let slow = "SELECT COUNT_BIG(*) FROM sys.all_columns a CROSS JOIN sys.all_columns b CROSS JOIN sys.all_columns c";
+        let t = tab(&w, cx);
+        if t.read_with(cx, |t, _| t.info.as_ref().unwrap().version.unwrap().0) < 15 {
+            // It only counts together with the actual plan, and says so.
+            let said = Rc::new(std::cell::RefCell::new(vec![]));
+            let s = said.clone();
+            let _heard = cx.update(|_, cx| {
+                cx.subscribe(&t, move |_, e: &TabEvent, _| {
+                    if let TabEvent::Notice { text, .. } = e {
+                        s.borrow_mut().push(text.clone());
+                    }
+                })
+            });
+            run(&w, "SELECT 1 AS a", cx);
+            assert!(said.borrow().len() == 1 && said.borrow()[0].contains("Ctrl+M"), "{:?}", said.borrow());
+            cx.dispatch_action(ActualPlan);
+        }
         start_running(&w, slow, cx);
         wait(&w, cx, |w, cx| moment(w, cx) == Some(Moment::Running));
-        let t = tab(&w, cx);
         assert!(t.read_with(cx, |t, _| t.shows_plan()), "it is brought to the front");
         let view = t.read_with(cx, |t, _| t.plan_view().cloned().unwrap());
         let rows = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.rows_so_far());
