@@ -85,7 +85,7 @@ SSAS, SSIS and SSRS; replication; Always On wizards; Maintenance Plans; Database
 | Server | Level |
 |---|---|
 | SQL Server 2025, including Express and LocalDB | Tested on every change |
-| SQL Server 2016 SP2 and 2019 (LocalDB) | All tests passed on 2026-12-30. To be repeated before a release |
+| SQL Server 2016 SP2, 2017, 2019 and 2022 (LocalDB) | All tests passed on 2026-12-30. To be repeated before a release |
 | Older versions the user runs (exact versions to be confirmed) | Tested before each milestone closes |
 | Azure SQL, Managed Instance, Fabric, and Entra sign-in | Out of scope for now (user decision, 2026-12-22) |
 

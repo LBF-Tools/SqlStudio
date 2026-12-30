@@ -18,6 +18,16 @@ fn options(database: &str) -> Options {
     o
 }
 
+/// The first LocalDB 2017 forgets a backslash and wants its files in `C:\Users`, so it is
+/// told where they go (KB4096875). Everywhere else the server decides.
+fn new_database(name: &str, collation: &str) -> String {
+    format!(
+        "DECLARE @p nvarchar(400) = CONVERT(nvarchar(400), SERVERPROPERTY('InstanceDefaultDataPath')), @s nvarchar(max) = N'CREATE DATABASE {name}'; \
+         IF @p NOT LIKE N'%[\\/]' SET @s += N' ON (NAME = {name}, FILENAME = ''' + @p + N'\\{name}.mdf'')'; \
+         SET @s += N' {collation}'; EXEC(@s);"
+    )
+}
+
 /// The server makes one database at a time. Whoever waits too long for a turn gets an
 /// error, and everybody else waits for locks meanwhile. So the tests stand in a queue, and
 /// those of other programs are only waited for.
@@ -52,7 +62,7 @@ impl Db {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
         let name = format!("meta_test_{now}_{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let mut c = Connection::connect(&server, &Cancel::default(), |_| {}).await.unwrap();
-        create(&mut c, &format!("CREATE DATABASE {name}")).await;
+        create(&mut c, &new_database(&name, "")).await;
         c.run_quietly(&format!("ALTER DATABASE {name} SET RECOVERY SIMPLE; USE {name}"), &Cancel::default()).await.unwrap();
         // A file for the extra filegroup, beside the others.
         let major = c.server_version().unwrap().0;

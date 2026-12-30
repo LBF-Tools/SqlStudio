@@ -14,6 +14,16 @@ fn options(database: &str) -> Options {
     o
 }
 
+/// The first LocalDB 2017 forgets a backslash and wants its files in `C:\Users`, so it is
+/// told where they go (KB4096875). Everywhere else the server decides.
+fn new_database(name: &str, collation: &str) -> String {
+    format!(
+        "DECLARE @p nvarchar(400) = CONVERT(nvarchar(400), SERVERPROPERTY('InstanceDefaultDataPath')), @s nvarchar(max) = N'CREATE DATABASE {name}'; \
+         IF @p NOT LIKE N'%[\\/]' SET @s += N' ON (NAME = {name}, FILENAME = ''' + @p + N'\\{name}.mdf'')'; \
+         SET @s += N' {collation}'; EXEC(@s);"
+    )
+}
+
 /// The server makes one database at a time. Whoever waits too long for a turn gets an
 /// error, and everybody else waits for locks meanwhile. So the tests stand in a queue, and
 /// those of other programs are only waited for.
@@ -43,7 +53,7 @@ impl Db {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
         let name = format!("meta_test_{now}_9{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let mut other = Connection::connect(&options("master"), &Cancel::default(), |_| {}).await.unwrap();
-        create(&mut other, &format!("CREATE DATABASE {name} COLLATE Latin1_General_CI_AS")).await;
+        create(&mut other, &new_database(&name, "COLLATE Latin1_General_CI_AS")).await;
         other.run_quietly(&format!("USE {name}"), &Cancel::default()).await.unwrap();
         let mut db = Self { name, other };
         db.run(script).await;

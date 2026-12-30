@@ -264,7 +264,7 @@ Measured with `cargo xtask seed` and `cargo run --release -p meta --example meas
 
 Not checked yet:
 
-- [x] Older servers: LocalDB 2016 SP2 and 2019. A test checks for each version that it has what we believe it has. 2017 and 2022 are not tried
+- [x] Older servers: LocalDB 2016 SP2, 2017, 2019 and 2022. A test checks for each version that it has what we believe it has
 - [x] The scripts against SMO's: SMO scripts a database and the copy that our script made of it, and says the same of both (`crates/meta/examples/copy.rs`, then `tools/smo`). It found masks with quotes, XML schema collections, descriptions outside of tables, and the order of triggers. The round-trip test covers them now, with 24 views of the catalog column by column
 
 **Exit:** the 50,000-object database opens without a UI pause. Every seeded table passes the round-trip test.
@@ -429,7 +429,7 @@ Not checked yet:
 
 Not checked yet:
 
-- [x] SQL Server 2016, which counts only for a session that asked for its actual plan. The app says so. What a server without these views gets was tried by pretending to be SQL Server 2014
+- [x] SQL Server 2016 and 2017, which count only for a session that asked for its actual plan. The app says so. What a server without these views gets was tried by pretending to be SQL Server 2014
 - [x] A login without VIEW SERVER STATE: the server's own words name the permission
 - [ ] A Query Store with weeks of a busy server in it
 - [ ] The file dialog of the comparison. The test gives it the path
@@ -467,7 +467,7 @@ Left out: `!!`, because a script from somebody else could then start any program
 
 Not checked yet:
 
-- [x] Really different servers: pairs of 2016, 2019 and 2025 (`TEST_SQL_OTHER`). Views with other columns are shown apart
+- [x] Really different servers: pairs of 2016, 2017, 2019, 2022 and 2025 (`TEST_SQL_OTHER`). Views with other columns are shown apart
 - [x] A comparison with `sqlcmd` itself (go-sqlcmd 1.11.0): 42 small scripts, `node tools/sqlcmd/compare.mjs`. 29 do the same, and 13 differ on purpose. The older `sqlcmd` that comes with ODBC, and SSMS, are not compared
 - [x] An installation with the smaller, 32-bit setup: installed twice, started, and uninstalled
 
@@ -496,7 +496,7 @@ Not checked yet:
 
 - [x] A login with only the two permissions
 - [x] What it costs a server: about 3% with one connection that sends 14,000 tiny queries a second, perhaps 17% with four that send 39,000 (that one scatters a lot), and nothing that can be seen with ordinary ones
-- [x] Servers before SQL Server 2025: LocalDB 2016 and 2019
+- [x] Servers before SQL Server 2025: LocalDB 2016, 2017, 2019 and 2022
 
 ### After 1.0: diagram
 
@@ -540,7 +540,7 @@ Not checked yet:
 
 - [x] A database where `item` and `Item` are two tables. They were taken for one at first; now the very same name counts first
 - [x] A server on another computer. The script for changed tables was run there too
-- [x] Two servers of different versions: a script with rows moves a database between 2016, 2019 and 2025 in both directions, and comparing finds no difference afterwards, except where a sequence goes on. Without what only the newer one knows; the older server refuses that
+- [x] Two servers of different versions: a script with rows moves a database between 2016, 2017, 2019, 2022 and 2025 in all 20 directions, and comparing finds no difference afterwards, except where a sequence goes on. Without what only the newer one knows; the older server refuses that
 
 ### After 1.0: DACPAC and BACPAC
 
@@ -605,6 +605,7 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-30 | LocalDB 2017 and 2022 as well (**user approval**), with the instances `SqlStudio2017` and `SqlStudio2022`. 2022 passed at once. The first LocalDB 2017 forgets a backslash and cannot make a database without being told where (KB4096875, mended in CU6), so the tests tell it. The program needed no change |
 | 2026-12-30 | `exit` and `quit` end a script in SQLCMD mode without their colon, too. `sqlcmd` still knows them that way, and here the rest of the script ran after them |
 | 2026-12-30 | `:connect` needs a `GO` after the SQL above it, and a variable one before it changes. `sqlcmd` sends such SQL to the new server and uses the last value for the whole batch, we did the opposite. Either may hit the wrong database, so the script is refused before anything runs |
 | 2026-12-30 | Results of several servers are joined by their batch and their place in it. They were counted through, so an error on one server put everything that came later beside something else, and it was shown apart. Found with servers of different versions, where one did not know a function |

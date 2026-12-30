@@ -2200,6 +2200,15 @@ mod tests {
         quiet(w, cx);
     }
 
+    /// The first LocalDB 2017 forgets a backslash and wants its files in `C:\Users`, so it is
+    /// told where they go (KB4096875). Everywhere else the server decides.
+    fn new_database(name: &str) -> String {
+        format!(
+            "DECLARE @p nvarchar(400) = CONVERT(nvarchar(400), SERVERPROPERTY('InstanceDefaultDataPath')), @s nvarchar(max) = N'CREATE DATABASE {name}'; \
+             IF @p NOT LIKE N'%[\\/]' SET @s += N' ON (NAME = {name}, FILENAME = ''' + @p + N'\\{name}.mdf'')'; EXEC(@s);"
+        )
+    }
+
     /// A database with a few objects. Returns its name.
     fn shop(cx: &mut TestAppContext) -> (String, Entity<Workspace>, &mut VisualTestContext) {
         let (w, cx) = open("", false, cx);
@@ -2210,7 +2219,7 @@ mod tests {
         // First alone: otherwise, if it fails, the rest would end up in tempdb and
         // disturb every later run. Only one can copy `model` at a time.
         for _ in 0..5 {
-            run(&w, &format!("CREATE DATABASE {name};\nGO\nUSE {name};"), cx);
+            run(&w, &format!("{}\nGO\nUSE {name};", new_database(&name)), cx);
             if tab(&w, cx).read_with(cx, |t, _| t.database == name) {
                 break;
             }
@@ -3735,7 +3744,8 @@ mod tests {
         run(
             &w,
             &format!(
-                "CREATE DATABASE {other};\nGO\nUSE {other};\nGO\nCREATE TABLE dbo.Orders (Id int IDENTITY PRIMARY KEY, Customer nvarchar(99) NULL);\nGO\nUSE {name};"
+                "{}\nGO\nUSE {other};\nGO\nCREATE TABLE dbo.Orders (Id int IDENTITY PRIMARY KEY, Customer nvarchar(99) NULL);\nGO\nUSE {name};",
+                new_database(&other)
             ),
             cx,
         );
@@ -3878,6 +3888,9 @@ mod tests {
         // Its database under a name of our own, because tests run at the same time.
         let check = format!("{name}_check");
         let start = std::fs::read_to_string(from.join("start.sql")).unwrap().replace("SqlStudioCheck", &check);
+        let make = format!("CREATE DATABASE {check};");
+        assert!(start.contains(&make), "{start}");
+        let start = start.replace(&make, &new_database(&check));
         run(&w, &start, cx);
         let said = messages(&w, cx);
         assert_eq!(said.last(), Some(&format!("Ready: the database {check} has 2 customers and 4 orders.")), "{said:?}");
