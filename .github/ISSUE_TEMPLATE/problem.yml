@@ -1,0 +1,40 @@
+name: Something is wrong
+description: It crashed, showed something wrong, or did not do what you expected.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Everybody can read this. **Please leave out server names, logins, passwords and real data.** Made-up tables are the best example.
+
+        If it could harm data or let somebody in, do not write it here. Use [Report a vulnerability](https://github.com/LBF-Tools/SqlStudio/security/advisories/new) instead, which only the team can read.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      placeholder: I pressed F5 with a selection, and ...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can somebody else see it?
+      description: The steps, or a small script that makes its own tables.
+  - type: input
+    id: version
+    attributes:
+      label: Version of SqlStudio
+      description: Help > About
+    validations:
+      required: true
+  - type: dropdown
+    id: server
+    attributes:
+      label: SQL Server
+      options: ["2025", "2022", "2019", "2017", "2016", "older", "Azure SQL (not supported)", "It has nothing to do with the server"]
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: The report, if it crashed
+      description: "Help > Reports about failures. Known kinds of secrets are taken out, but read it before you paste it."
