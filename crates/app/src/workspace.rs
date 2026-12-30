@@ -2775,6 +2775,63 @@ mod tests {
     }
 
     #[gpui::test]
+    fn what_a_login_may_not_do_is_said_before_it_types(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        run(&w, GOODS, cx);
+        let (guest, password) = (format!("app_guest_few_{}", std::process::id()), "aA1! ;x'y");
+        let rights = format!(
+            "CREATE LOGIN {guest} WITH PASSWORD = N'{}'; CREATE USER {guest} FOR LOGIN {guest}; GRANT SELECT ON dbo.Goods TO {guest}; \
+             DENY SELECT ON dbo.Goods (Price) TO {guest}; GRANT UPDATE ON dbo.Goods (Name) TO {guest}",
+            password.replace('\'', "''")
+        );
+        run(&w, &rights, cx);
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(&w, cx));
+        let id: i32 = stored(&w, "SELECT OBJECT_ID('dbo.Goods')", cx).parse().unwrap();
+        let few = Options { auth: tds::Auth::Sql { user: guest.clone(), password: password.into() }, ..server() };
+        let few = Server::new(few, None);
+        press("ctrl-n", cx);
+        tab(&w, cx).update_in(cx, |t, window, cx| t.edit_rows(few.clone(), name.clone(), id, window, cx));
+        rows_ready(&w, cx);
+        let note = row_editor(&w, cx).read_with(cx, |r, _| r.note().to_string());
+        assert_eq!(note, "Left out, because this login may not read them: Price.");
+        // Three rows, and no empty one: it may not add any.
+        assert_eq!(row_grid(&w, cx).read_with(cx, |g, _| g.shown_rows()), 3);
+        for (at, keys) in [((0, 2), "x enter"), ((0, 2), "ctrl-0"), ((1, 0), "ctrl-delete")] {
+            choose_cell(&w, at, cx);
+            press(keys, cx);
+            press("escape", cx);
+            assert_eq!(row_status(&w, cx), "No changes", "{at:?} {keys}");
+        }
+        choose_cell(&w, (0, 1), cx);
+        type_text("Fig", cx);
+        press("enter ctrl-s", cx);
+        press_button("apply", cx);
+        wait(&w, cx, |w, cx| w.tabs[w.active].read(cx).rows().unwrap().read(cx).pending(cx) == 0);
+        rows_ready(&w, cx);
+
+        // The same login looks at who is connected.
+        press("ctrl-n", cx);
+        tab(&w, cx).update_in(cx, |t, window, cx| t.show_activity(few.clone(), window, cx));
+        wait(&w, cx, |w, cx| !w.tabs[w.active].read(cx).activity().unwrap().read(cx).is_reading());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("limited").is_some(), "the list is empty, and says why");
+        press("ctrl-w", cx);
+        press("ctrl-w", cx);
+        drop(few);
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        assert_eq!(stored(&w, "SELECT Name FROM dbo.Goods WHERE Id = 1", cx), "Fig");
+        drop_shop(&name, &w, cx);
+        for _ in 0..100 {
+            run(&w, &format!("DROP LOGIN {guest}"), cx);
+            if tab(&w, cx).read_with(cx, |t, _| t.outcome()) == Some(Outcome::Completed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(tab(&w, cx).read_with(cx, |t, _| t.outcome()), Some(Outcome::Completed), "{:?}", messages(&w, cx));
+    }
+
+    #[gpui::test]
     fn a_click_chooses_the_cell_at_once(cx: &mut TestAppContext) {
         let (name, w, cx) = edit_rows("dbo.Goods", GOODS, cx);
         // The first click counts, wherever the keyboard was before.

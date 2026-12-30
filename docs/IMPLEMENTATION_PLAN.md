@@ -398,7 +398,7 @@ Not checked yet:
 
 - [x] A server on another computer, into its own backup folder
 - [x] Compression: 13 MB became 0.6. The backup was verified and restored
-- [ ] A server whose account may not write to the folder
+- [x] A server whose account may not write to the folder: the message says whose rights are missing
 - [ ] Backups in several files, on tape, in Azure or encrypted. They need a script
 - [ ] A database that takes minutes
 
@@ -556,7 +556,8 @@ The tests for it need `SqlPackage` in `target/tools/sqlpackage` or installed, an
 Not checked yet:
 
 - [x] SQL sign-in, with a password that has quotes and semicolons in it
-- [ ] A large database, and a server on another computer
+- [x] A database of 592 MB: 18 s into a BACPAC of 115 MB. As a script with its rows 10 s and at most 93 MB of memory (`cargo run --release -p meta --example large`)
+- [ ] A structure of many thousand tables, and a server on another computer. A script of 50,000 objects goes at about 150 a second
 - [ ] The file dialogs. The tests give it the paths
 
 ### After 1.0: users, roles and permissions
@@ -603,6 +604,8 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-30 | Editing rows asks the server first what this login may do. One column that it may not read kept it from the whole table before. Now that column is left out and named, and what may not be changed, added or deleted is said before somebody types, not when they save |
+| 2026-12-30 | "Access is denied" for a backup gets a sentence more: it is about the account of the server, not about whoever reads it. The number of the Windows error decides, because its words are in the language of the server |
 | 2026-12-30 | What a login may not see is named, in the script and in the designer. Whoever may only read a table sees that it has a default, a check or a formula, but not how it is written. Before, the default and the foreign key were missing without a word, a computed column became an ordinary one, and a check made the script invalid. The designer and the comparison leave such a table alone |
 | 2026-12-30 | A column stays even if its type is hidden. An inner join on `sys.types` made it disappear for whoever may not see the types that people made: from the tree, the completion, scripts and imports. Now the type below it is named |
 | 2026-12-30 | `sys.sql_expression_dependencies` is only for those who may read the whole database, not even for `db_ddladmin` or VIEW DEFINITION. For the others the old `sys.sql_dependencies` is asked, which lacks only what was made before the thing it needs, and the script says that its order may be wrong. Before, scripts of several objects, renaming a column and comparing failed for them |

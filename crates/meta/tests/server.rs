@@ -2587,3 +2587,33 @@ async fn a_table_can_be_changed_without_the_right_to_read_everything() {
     wanted.drop().await;
     g.drop().await;
 }
+
+/// "Access is denied" sounds as if it were about whoever reads it.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_folder_that_the_server_may_not_use_is_explained() {
+    let mut db = Db::new().await;
+    let s = Server::new(options("master"), None);
+    let folder = std::env::temp_dir().join(format!("{} locked", db.name));
+    std::fs::create_dir(&folder).unwrap();
+    // LocalDB runs as whoever runs the tests. Nobody may make files in there now.
+    let icacls = |what: &str, who: &str| {
+        let o = std::process::Command::new("icacls").arg(&folder).args([what, who]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    icacls("/deny", "*S-1-1-0:(WD,AD)");
+    let mut said = vec![];
+    for f in [folder.join("x.bak"), folder.join("nowhere").join("x.bak")] {
+        let b = Backup { database: db.name.clone(), file: f.to_string_lossy().into(), copy_only: true, ..Default::default() };
+        said.push(s.back_up(&b, &Work::default()).await.map_err(|e| e.to_string()));
+    }
+    icacls("/remove:d", "*S-1-1-0");
+    std::fs::remove_dir(&folder).unwrap();
+    // A server on another computer knows neither of them.
+    if std::env::var("TEST_SQL_SERVER").is_err() {
+        assert!(said[0].as_ref().unwrap_err().contains("the account the SQL Server runs under"), "{said:?}");
+    }
+    assert!(said[1].as_ref().unwrap_err().contains("on the computer of the server"), "{said:?}");
+    db.run("SELECT 1").await;
+    db.drop().await;
+}

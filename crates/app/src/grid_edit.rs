@@ -141,9 +141,9 @@ impl Grid {
     }
 
     /// Rows on the screen: those that were read, the new ones and an empty one.
-    pub(super) fn shown_rows(&self) -> u64 {
+    pub(crate) fn shown_rows(&self) -> u64 {
         let more = match &self.edits {
-            Some(e) if self.can_edit() => e.changes.added.len() as u64 + 1,
+            Some(e) if self.can_edit() && e.table.may_insert => e.changes.added.len() as u64 + 1,
             _ => 0,
         };
         self.view.rows() + more
@@ -216,6 +216,9 @@ impl Grid {
     fn locked(&self, at: Place) -> Option<String> {
         let e = self.edits.as_ref()?;
         if let Some(why) = e.table.locked(at.1, &self.set.columns()[at.1]) {
+            return Some(why.into());
+        }
+        if let Some(why) = e.table.forbidden(at.1, !matches!(self.line(at.0), Line::Stored(_))) {
             return Some(why.into());
         }
         matches!(self.line(at.0), Line::Stored(r) if e.changes.deleted.contains(&r))
@@ -460,7 +463,8 @@ impl Grid {
         let Some(a) = self.block(cx).filter(|_| self.can_edit()) else { return };
         let Some(table) = self.edits.as_ref().map(|e| e.table.clone()) else { return };
         for c in a.columns.clone() {
-            if let Some(why) = self.locked((*a.rows.start(), c)) {
+            // Rows that are there come first, new ones last.
+            if let Some(why) = self.locked((*a.rows.start(), c)).or_else(|| self.locked((*a.rows.end(), c))) {
                 return Self::note(why, cx);
             }
             if !table.fields[c].nullable {
@@ -485,6 +489,9 @@ impl Grid {
             return;
         }
         let lines: Vec<Line> = a.rows.map(|r| self.line(r)).collect();
+        if lines.iter().any(|l| matches!(l, Line::Stored(_))) && self.edits.as_ref().is_some_and(|e| !e.table.may_delete) {
+            return Self::note("This login may not delete rows of this table.", cx);
+        }
         self.change(cx, |c, _| {
             let stored: Vec<u64> = lines.iter().filter_map(|l| if let Line::Stored(r) = l { Some(*r) } else { None }).collect();
             if !stored.is_empty() && stored.iter().all(|r| c.deleted.contains(r)) {
@@ -567,6 +574,9 @@ impl Grid {
                         skipped.push(f.name.clone());
                     }
                     continue;
+                }
+                if let Some(why) = table.forbidden(c, !matches!(l, Line::Stored(_))) {
+                    return Self::note(format!("Nothing was pasted. {}: {why}", f.name), cx);
                 }
                 if let Line::Stored(r) = l
                     && e.changes.deleted.contains(&r)

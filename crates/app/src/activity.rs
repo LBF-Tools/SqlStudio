@@ -506,10 +506,14 @@ impl Render for ActivityView {
             .children(self.error.clone().map(|e| line(format!("{e} Press F5 to try again."), danger)))
             .children(self.blocking().map(|t| line(t, warning).debug_selector(|| "blocking".into())))
             .when(limited, |d| {
-                d.child(line(
-                    "The server does not show this login who else is connected. For that it needs the permission VIEW SERVER STATE.".into(),
-                    muted,
-                ))
+                d.child(
+                    line(
+                        "The server does not show this login who else is connected. For that it needs the permission VIEW SERVER STATE."
+                            .into(),
+                        muted,
+                    )
+                    .debug_selector(|| "limited".into()),
+                )
             })
             .child(
                 div().flex_1().min_h_0().child(

@@ -21,6 +21,10 @@ pub struct Table {
     pub triggers: Vec<String>,
     /// Tables whose rows go away or change along with a row deleted here.
     pub cascades: Vec<String>,
+    /// Columns that are left out, because this login may not read them.
+    pub unreadable: Vec<String>,
+    pub may_insert: bool,
+    pub may_delete: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -32,6 +36,8 @@ pub struct Field {
     pub default: bool,
     /// Always Encrypted: only a program that has the key can write it.
     pub encrypted: bool,
+    /// This login may change it in rows that are there.
+    pub may_update: bool,
     collation: String,
 }
 
@@ -72,11 +78,12 @@ impl Table {
             (0..s.rows()).map(|r| (0..s.columns().len()).map(|c| text(r, c)).collect()).collect()
         };
         let first = |s: &ResultSet| rows(s).into_iter().filter_map(|r| r.into_iter().next()).collect::<Vec<_>>();
-        let Some([schema, table]) = rows(name).into_iter().next().and_then(|r| <[String; 2]>::try_from(r).ok()) else {
+        let Some([schema, table, inserts, deletes]) = rows(name).into_iter().next().and_then(|r| <[String; 4]>::try_from(r).ok()) else {
             return Err(Error::Connection("The table is not there any more, or you may not see it.".into()));
         };
         let yes = |t: &str| t == "1";
-        let fields = rows(columns)
+        let (columns, hidden): (Vec<_>, Vec<_>) = rows(columns).into_iter().partition(|r| yes(&r[6]));
+        let fields = columns
             .into_iter()
             .map(|r| Field {
                 nullable: yes(&r[1]),
@@ -84,6 +91,7 @@ impl Table {
                 default: yes(&r[3]),
                 collation: r[4].clone(),
                 encrypted: yes(&r[5]),
+                may_update: yes(&r[7]),
                 name: r[0].clone(),
             })
             .collect::<Vec<_>>();
@@ -104,6 +112,9 @@ impl Table {
             key,
             triggers: first(triggers),
             cascades: first(cascades),
+            unreadable: hidden.into_iter().filter_map(|r| r.into_iter().next()).collect(),
+            may_insert: yes(&inserts),
+            may_delete: yes(&deletes),
         })
     }
 
@@ -115,9 +126,21 @@ impl Table {
 
     /// Why nothing here can be edited, if that is so.
     pub fn read_only(&self) -> Option<&'static str> {
-        self.key.is_empty().then_some(
-            "This table has no primary key and no unique index without NULLs, or it is encrypted, so its rows cannot be told apart. They can only be read.",
-        )
+        if self.key.is_empty() {
+            return Some(
+                "This table has no primary key and no unique index without NULLs, or it is encrypted or hidden from you, so its rows cannot be told apart. They can only be read.",
+            );
+        }
+        let nothing = !self.may_insert && !self.may_delete && !self.fields.iter().any(|f| f.may_update);
+        nothing.then_some("This login may read this table, and change nothing in it.")
+    }
+
+    /// Why this login may not write a column, of a new row or of one that is there.
+    pub fn forbidden(&self, column: usize, new: bool) -> Option<&'static str> {
+        match new {
+            true => (!self.may_insert).then_some("This login may not add rows to this table."),
+            false => (!self.fields[column].may_update).then_some("This login may not change this column."),
+        }
     }
 
     /// Why a column cannot be edited, if that is so.
@@ -174,11 +197,15 @@ impl Table {
 /// triggers, and the tables that a deletion reaches. Asking for everything a
 /// script needs would take the server most of a second the first time.
 const TABLE: &str = "\
-SELECT s.name, o.name FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.object_id = @id;
+SELECT s.name, o.name, ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + '.' + QUOTENAME(o.name), 'OBJECT', 'INSERT'), 1), \
+    ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + '.' + QUOTENAME(o.name), 'OBJECT', 'DELETE'), 1)
+FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.object_id = @id;
 SELECT c.name, CAST(c.is_nullable AS int), CASE WHEN c.is_identity = 1 OR c.is_computed = 1 OR c.system_type_id = 189 OR c.is_column_set = 1 \
     OR COLUMNPROPERTY(c.object_id, c.name, 'GeneratedAlwaysType') > 0 THEN 1 ELSE 0 END, CASE WHEN c.default_object_id <> 0 THEN 1 ELSE 0 END, ISNULL(c.collation_name, ''), \
-    CASE WHEN x.encrypted > 0 THEN 1 ELSE 0 END
-FROM sys.columns c CROSS JOIN $OLD CROSS APPLY $EXTRA x WHERE c.object_id = @id AND x.graph = 0 ORDER BY c.column_id;
+    CASE WHEN x.encrypted > 0 THEN 1 ELSE 0 END, ISNULL(HAS_PERMS_BY_NAME(n.name, 'OBJECT', 'SELECT', c.name, 'COLUMN'), 1), \
+    ISNULL(HAS_PERMS_BY_NAME(n.name, 'OBJECT', 'UPDATE', c.name, 'COLUMN'), 1)
+FROM sys.columns c CROSS JOIN $OLD CROSS APPLY $EXTRA x \
+    CROSS JOIN (SELECT QUOTENAME(OBJECT_SCHEMA_NAME(@id)) + '.' + QUOTENAME(OBJECT_NAME(@id)) AS name) n WHERE c.object_id = @id AND x.graph = 0 ORDER BY c.column_id;
 SELECT i.index_id, c.name FROM sys.indexes i JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id AND k.key_ordinal > 0 \
     JOIN sys.columns c ON c.object_id = k.object_id AND c.column_id = k.column_id CROSS JOIN $OLD CROSS APPLY $EXTRA x
 WHERE i.object_id = @id AND i.is_unique = 1 AND x.graph = 0 AND NOT EXISTS (SELECT 1 FROM sys.index_columns m JOIN sys.columns c \

@@ -210,6 +210,20 @@ impl Restore {
     }
 }
 
+/// The server opens the file, with its own rights and on its own computer. Its words do
+/// not say so. The number of the Windows error is the same in every language.
+fn explained(e: Error) -> Error {
+    let Error::Server(mut m) = e else { return e };
+    for m in m.iter_mut().filter(|m| m.number == 3201) {
+        if m.text.contains(" 5(") {
+            m.text.push_str(" It is the account the SQL Server runs under that must be allowed to use this folder and file.");
+        } else if m.text.contains(" 3(") {
+            m.text.push_str(" The folder has to be there on the computer of the server.");
+        }
+    }
+    Error::Server(m)
+}
+
 impl Server {
     pub async fn backup_facts(&self, database: &str) -> Result<BackupFacts, Error> {
         let mut lease = self.lease(&self.options().database).await?;
@@ -241,7 +255,7 @@ impl Server {
     /// The backups in a file on the server.
     pub async fn backups_in(&self, file: &str) -> Result<Vec<BackupSet>, Error> {
         let mut lease = self.lease(&self.options().database).await?;
-        let t = lease.query(&format!("RESTORE HEADERONLY FROM DISK = {};", text_literal(file))).await?;
+        let t = lease.query(&format!("RESTORE HEADERONLY FROM DISK = {};", text_literal(file))).await.map_err(explained)?;
         let number = |t: String| t.split('.').next().and_then(|t| t.parse().ok()).unwrap_or(0);
         let rows = t.iter().flat_map(Table::rows).map(|r| BackupSet {
             position: r.number("Position"),
@@ -288,13 +302,13 @@ impl Server {
     }
 
     pub async fn back_up(&self, b: &Backup, work: &Work) -> Result<(), Error> {
-        self.run_batches("master", &b.script(), work).await
+        self.run_batches("master", &b.script(), work).await.map_err(explained)
     }
 
     /// If it is stopped or fails in the middle, the database stays unfinished,
     /// and the server says so in its list.
     pub async fn restore(&self, r: &Restore, work: &Work) -> Result<(), Error> {
-        let done = self.run_batches("master", &r.script(), work).await;
+        let done = self.run_batches("master", &r.script(), work).await.map_err(explained);
         if done.is_err()
             && let Some(undo) = r.undo()
             && let Ok(mut lease) = self.lease("master").await

@@ -93,7 +93,7 @@ Not compared are rows, permissions, users, .NET objects, database settings and t
 
 ## Edit rows
 
-Choose **Edit rows...** on a table. Type into a cell, or press F2 to change what is there. Ctrl+0 sets NULL, Ctrl+Delete marks rows for deletion, and the last line makes a new row.
+Choose **Edit rows...** on a table. Type into a cell, or press F2 to change what is there. Ctrl+0 sets NULL, Ctrl+Delete marks rows for deletion, and the last line makes a new row. If your login may not read a column, it is left out and named above the rows. What it may not change says so when you try.
 
 Columns that Always Encrypted protects are shown as bytes and cannot be changed, filled from a file or converted here. Only a program that has their key can do that. If such a column needs a value, a script with data leaves out the rows of its table and says so.
 

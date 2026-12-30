@@ -240,11 +240,15 @@ impl RowEditor {
         if focused {
             grid.update(cx, |g, cx| g.focus(window, cx));
         }
-        self.note = table.read_only().map(Into::into).or_else(|| {
+        let hidden = (!table.unreadable.is_empty())
+            .then(|| format!("Left out, because this login may not read them: {}.", table.unreadable.join(", ")));
+        let more = table.read_only().map(String::from).or_else(|| {
             rows.full.then(|| {
                 format!("These are the first {} rows. There may be more: use the filter, or raise the number.", grouped(rows.set.rows()))
             })
         });
+        let notes: Vec<String> = more.into_iter().chain(hidden).collect();
+        self.note = (!notes.is_empty()).then(|| notes.join(" "));
         (self.table, self.rows, self.grid) = (Some(table), Some(rows), Some(grid));
     }
 
@@ -466,6 +470,10 @@ impl RowEditor {
     #[cfg(test)]
     pub fn grid(&self) -> Option<&Entity<Grid>> {
         self.grid.as_ref()
+    }
+    #[cfg(test)]
+    pub fn note(&self) -> &str {
+        self.note.as_deref().unwrap_or("")
     }
     #[cfg(test)]
     pub fn is_ready(&self) -> bool {

@@ -561,3 +561,52 @@ async fn rows_with_really_encrypted_values_keep_them() {
     assert_eq!(read.len(), 2);
     db.drop().await;
 }
+
+/// Only what is forbidden is missing or locked, and the names may be as odd as they like.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_with_few_rights_edits_what_it_may() {
+    let user = format!("meta_guest_edit_{}", std::process::id());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let password = format!("aA1!{now:x}");
+    let mut db = Db::new(&format!(
+        "CREATE LOGIN {user} WITH PASSWORD = '{password}';\nGO\nCREATE USER {user} FOR LOGIN {user};\nGO\nCREATE SCHEMA [a.b ]]c];\nGO\n\
+         CREATE TABLE [a.b ]]c].[T it's.x] (Id int NOT NULL PRIMARY KEY, [Odd ]]n'ame] nvarchar(20) NULL, Free int NULL, Pay money NULL);\nGO\n\
+         INSERT [a.b ]]c].[T it's.x] VALUES (1, N'a', 1, 5), (2, N'b', 2, 6);\nGO\n\
+         GRANT SELECT, INSERT, UPDATE ON SCHEMA::[a.b ]]c] TO {user}; DENY SELECT, UPDATE ON [a.b ]]c].[T it's.x] (Pay) TO {user}; DENY UPDATE ON [a.b ]]c].[T it's.x] (Free) TO {user};\nGO\n\
+         CREATE TABLE dbo.Look (Id int NOT NULL PRIMARY KEY, V int NULL);\nGO\nGRANT SELECT ON dbo.Look TO {user};\nGO\n\
+         CREATE TABLE dbo.NoKey (Id int NOT NULL PRIMARY KEY, V int NULL);\nGO\nGRANT SELECT, UPDATE ON dbo.NoKey TO {user}; DENY SELECT ON dbo.NoKey (Id) TO {user};"
+    ))
+    .await;
+    let few = Options { auth: tds::Auth::Sql { user: user.clone(), password }, ..options("master") };
+    let name = db.name.clone();
+    let mut open = async |table: &str| {
+        let id: i32 = db.list(&format!("SELECT OBJECT_ID('{}')", table.replace('\'', "''"))).await[0].parse().unwrap();
+        Table::load(&few, &name, id, "", 1000, &Cancel::default()).await.unwrap()
+    };
+    let (t, rows) = open("[a.b ]]c].[T it's.x]").await;
+    assert_eq!((t.unreadable.as_slice(), t.may_insert, t.may_delete, t.read_only()), (&["Pay".to_string()][..], true, false, None));
+    let may: Vec<(&str, bool)> = t.fields.iter().enumerate().map(|(i, f)| (f.name.as_str(), t.forbidden(i, false).is_none())).collect();
+    assert_eq!(may, [("Id", true), ("Odd ]n'ame", true), ("Free", false)]);
+    assert!((0..3).all(|c| t.forbidden(c, true).is_none()), "a new row may have a value everywhere");
+    let mut changes = Changes::default();
+    changes.set(0, 1, Some("new".into()), &Some("a".into()));
+    changes.added.push([(0, Some("3".to_string())), (2, Some("7".to_string()))].into());
+    Script::new(Arc::new(t), rows.set.clone(), &changes).unwrap().apply(&few, &name).await.unwrap();
+    let (t, _) = open("dbo.Look").await;
+    assert_eq!(t.read_only(), Some("This login may read this table, and change nothing in it."));
+    let (t, rows) = open("dbo.NoKey").await;
+    assert!(t.read_only().unwrap().contains("cannot be told apart") && rows.set.columns().len() == 1);
+    let all = "SELECT CONCAT(Id, ' ', [Odd ]]n'ame], ' ', Free, ' ', Pay) FROM [a.b ]]c].[T it's.x] ORDER BY Id";
+    assert_eq!(db.list(all).await, ["1 new 1 5.00", "2 b 2 6.00", "3  7 "]);
+    // For everybody else nothing is different.
+    let t = db.open("[a.b ]]c].[T it''s.x]").await.table;
+    assert!(t.unreadable.is_empty() && t.may_insert && t.may_delete && (0..4).all(|c| t.forbidden(c, false).is_none()));
+    for _ in 0..100 {
+        if db.other.run_quietly(&format!("DROP LOGIN {user}"), &Cancel::default()).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(db.list(&format!("SELECT COUNT(*) FROM sys.server_principals WHERE name = '{user}'")).await, ["0"]);
+    db.drop().await;
+}
