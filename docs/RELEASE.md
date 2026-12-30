@@ -6,6 +6,8 @@
 4. `cargo xtask package` writes the installer to `target/installer`. It says so if the installer is over 20 MB. The first build takes about 15 minutes. GitHub builds it as well, after each push to `main` (`.github/workflows/build.yml`): the run has the files `installer`, with checksums, and `symbols` for two weeks. It publishes nothing. What is published should come from there, because then everybody can see what it was made of.
 5. Keep `target/symbols/<version>.exe` of the same build. Without it, crash reports of that version cannot be read: `cargo xtask where app+0x1234 app+0x5678`.
 6. Install it on a clean Windows and go through the list below.
+7. Write `docs/releases/<version>.md`. Take the installer from the run on GitHub that built this very commit, and compare it with `SHA256SUMS.txt`.
+8. Publish: a release `v<version>` with these notes, a link to the run, and every file of `installer`. Not as a preview, because then nobody's "Check for updates" finds it. In the README, the status and [CODE_SIGNING.md](CODE_SIGNING.md) have to be true again.
 
 ## Decisions that are still open
 

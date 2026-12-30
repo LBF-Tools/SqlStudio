@@ -55,8 +55,10 @@ jobs:
       - name: Checksums
         shell: pwsh
         run: |
-          Get-ChildItem target/installer -File | Get-FileHash | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
-            Tee-Object target/installer/SHA256SUMS.txt | ForEach-Object { "    $_" } >> $env:GITHUB_STEP_SUMMARY
+          $sums = Get-ChildItem target/installer -File | Get-FileHash | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" }
+          # With the line ends that sha256sum understands everywhere.
+          [IO.File]::WriteAllText("$PWD/target/installer/SHA256SUMS.txt", ($sums -join "`n") + "`n")
+          $sums | ForEach-Object { "    $_" } >> $env:GITHUB_STEP_SUMMARY
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
