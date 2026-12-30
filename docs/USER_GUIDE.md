@@ -39,11 +39,11 @@ Turn on **Query > SQLCMD mode** for a tab whose script has lines such as `:setva
 |---|---|
 | `:setvar name "value"` | Sets a variable. `$(name)` is replaced everywhere except in comments. Environment variables work as well |
 | `:r file.sql` | Puts in another file. A name without a folder is looked for beside the script that asks for it |
-| `:connect server` | Goes on with another server until the script ends. `-U user`, `-P password` and `-l seconds` can follow. Encryption is as for the saved connection of that server |
+| `:connect server` | Goes on with another server until the script ends. `-U user`, `-P password` and `-l seconds` can follow. Encryption is as for the saved connection of that server. There has to be a `GO` after the SQL above it |
 | `:on error exit` | Ends the script after the first batch with an error |
-| `:quit`, `:exit` | Ends it here. What stands before it without a `GO` does not run, but it does before `:exit()` |
+| `:quit`, `:exit` | Ends it here, also without the colon. What stands before it without a `GO` does not run, but it does before `:exit()` |
 
-Everything is worked out before anything runs. If a file is missing or a variable has no value, you see the line and nothing was run. The question about `UPDATE` and `DELETE` without `WHERE` also looks into the files.
+Everything is worked out before anything runs. If a file is missing or a variable has no value, you see the line and nothing was run. The same goes for a variable that gets another value in the middle of a batch: `sqlcmd` would use the last value for all of it, so write a `GO` in between. The question about `UPDATE` and `DELETE` without `WHERE` also looks into the files.
 
 Lines that start with `!!` would start programs on your computer, so they are refused. `:out`, `:error` and the other commands are not supported. While the mode is on, mistakes are not underlined.
 

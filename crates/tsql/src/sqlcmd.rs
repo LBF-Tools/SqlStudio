@@ -4,7 +4,7 @@
 //! out before anything runs. A mistake at its end cannot leave half of it done.
 
 use crate::lexer::{Kind, lex};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -92,6 +92,7 @@ pub fn read(src: &str, first_line: u32, before: &str, outside: &Outside) -> Resu
         lines: vec![],
         line: 0,
         values: HashMap::new(),
+        used: HashSet::new(),
         state: State::Code,
         done: false,
         size: 0,
@@ -108,7 +109,8 @@ pub fn read(src: &str, first_line: u32, before: &str, outside: &Outside) -> Resu
 pub fn has_commands(src: &str) -> bool {
     commands(src).any(|r| {
         let c = &src[r];
-        c.starts_with("!!") || KNOWN.iter().chain(REFUSED).any(|k| word(c).eq_ignore_ascii_case(k))
+        // Without a colon it may be anything.
+        c.starts_with("!!") || c.starts_with(':') && KNOWN.iter().chain(REFUSED).any(|k| word(c).eq_ignore_ascii_case(k))
     })
 }
 
@@ -163,14 +165,23 @@ const KNOWN: &[&str] = &["setvar", "r", "connect", "on", "exit", "quit"];
 /// Commands of `sqlcmd` that have no meaning here, or that we do not want.
 const REFUSED: &[&str] = &["out", "error", "perftrace", "list", "listvar", "reset", "serverlist", "help", "ed", "xml"];
 
-/// The word after the colon.
+/// The word after the colon, if there is one.
 fn word(command: &str) -> &str {
-    let c = &command[1..];
+    let c = command.strip_prefix(':').unwrap_or(command);
     &c[..c.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(c.len())]
 }
 
 fn is_command(line: &str) -> bool {
-    line.starts_with("!!") || (line.starts_with(':') && line[1..].starts_with(|c: char| c.is_ascii_alphabetic()))
+    line.starts_with("!!") || (line.starts_with(':') && line[1..].starts_with(|c: char| c.is_ascii_alphabetic())) || is_end(line)
+}
+
+/// `exit` and `quit` are older than the colon, and still work without it. As
+/// ordinary SQL they would be an error, and the rest of the script would run.
+fn is_end(line: &str) -> bool {
+    let w = word(line);
+    let rest = line.get(w.len()..).unwrap_or_default().trim();
+    (w.eq_ignore_ascii_case("exit") || w.eq_ignore_ascii_case("quit"))
+        && (rest.is_empty() || rest.starts_with("--") || rest.starts_with('('))
 }
 
 /// Where the commands are, each without its indentation and its line break.
@@ -282,6 +293,8 @@ struct Reader<'a> {
     line: u32,
     /// In lower case. `None` was taken away.
     values: HashMap<String, Option<String>>,
+    /// Variables that the batch has used so far, in lower case.
+    used: HashSet<String>,
     state: State,
     done: bool,
     size: usize,
@@ -342,6 +355,7 @@ impl Reader<'_> {
         for (i, name) in found {
             self.text.push_str(&line[from..i]);
             self.text.push_str(&self.value(&name, at)?);
+            self.used.insert(name.to_lowercase());
             from = i + name.len() + 3;
         }
         self.text.push_str(&line[from..]);
@@ -362,9 +376,24 @@ impl Reader<'_> {
         let lines = std::mem::take(&mut self.lines).into();
         self.line = 0;
         self.state = State::Code;
+        self.used.clear();
         if lex(&text).iter().any(|t| t.kind != Kind::Comment) {
             self.steps.push(Step::Run(Piece { text, count, lines }));
         }
+    }
+
+    /// `sqlcmd` puts the last value into the whole batch, also above the line that sets
+    /// it. Others go from line to line. A `USE [$(db)]` should not depend on that.
+    fn set(&mut self, name: &str, value: Option<&str>, at: &Place) -> Result<(), Problem> {
+        let key = name.to_lowercase();
+        if self.used.contains(&key) && self.value(name, at).ok().as_deref() != value {
+            let text = format!(
+                "$({name}) has another value above, in the same batch. Write GO before this line. sqlcmd would use the new value there, too."
+            );
+            return Err(Problem { at: at.clone(), text });
+        }
+        self.values.insert(key, value.map(Into::into));
+        Ok(())
     }
 
     fn value(&self, name: &str, at: &Place) -> Result<String, Problem> {
@@ -392,7 +421,13 @@ impl Reader<'_> {
             });
         }
         if name == "quit" || name == "exit" {
-            return match command[1 + name.len()..].split("--").next().unwrap_or_default().replace(char::is_whitespace, "").as_str() {
+            return match command.trim_start_matches(':')[name.len()..]
+                .split("--")
+                .next()
+                .unwrap_or_default()
+                .replace(char::is_whitespace, "")
+                .as_str()
+            {
                 // Without brackets, what was not sent yet is not run.
                 "" => {
                     self.done = true;
@@ -430,13 +465,13 @@ impl Reader<'_> {
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         match (name.as_str(), words.as_slice()) {
             ("setvar", [name]) => {
-                self.values.insert(name.to_lowercase(), None);
+                self.set(name, None, at)?;
             }
             ("setvar", [name, value]) => {
                 if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')) {
                     return wrong(format!("\"{name}\" cannot be the name of a variable."));
                 }
-                self.values.insert(name.to_lowercase(), Some((*value).into()));
+                self.set(name, Some(value), at)?;
             }
             ("setvar", []) => return wrong("Write :setvar name \"value\".".into()),
             ("setvar", _) => return wrong("A value with spaces needs quotes: :setvar name \"the value\".".into()),
@@ -486,7 +521,12 @@ impl Reader<'_> {
         if password.is_some() && user.is_none() {
             return wrong("There is a password but no user. Write -U user before it.".into());
         }
-        // What was written so far belongs to the server before.
+        if lex(&self.text).iter().any(|t| t.kind != Kind::Comment) {
+            return wrong(
+                "There is no GO between this and the SQL above it. Write one, so that it runs before the change. sqlcmd would send it to the new server.".into(),
+            );
+        }
+        // Only comments, if anything.
         self.end(1);
         self.values.insert("sqlcmdserver".into(), Some(server.into()));
         self.values.insert("sqlcmduser".into(), Some(user.clone().unwrap_or_default()));
@@ -588,14 +628,14 @@ mod tests {
 
     #[test]
     fn other_servers_and_errors() {
-        let src = "SELECT 1\n:on error exit\n:connect web\\one -l 5 -U sa -P \"a b\"\nSELECT '$(SQLCMDSERVER)'\nGO\n:connect .\nSELECT 2\n:exit\nSELECT 3";
+        let src = "SELECT 1\n:on error exit\nGO\n:connect web\\one -l 5 -U sa -P \"a b\"\nSELECT '$(SQLCMDSERVER)'\nGO\n:connect .\nSELECT 2\n:exit\nSELECT 3";
         assert_eq!(
             show(src),
             [
                 "exit true",
                 "1|SELECT 1",
                 "connect web\\one Some(\"sa\") Some(\"a b\") Some(5)",
-                "4|SELECT 'web\\one'",
+                "5|SELECT 'web\\one'",
                 "connect . None None None"
             ]
         );
@@ -615,10 +655,27 @@ mod tests {
             (":connect s -x", "1: -x is not known"),
             (":connect s -é", "1: -é is not known"),
             (":exit(SELECT 1)", "1: Only :exit without"),
+            ("exit(SELECT 1)", "1: Only :exit without"),
+            ("SELECT 1\n:connect s", "2: There is no GO between"),
+            (":setvar a 1\nUSE $(a)\n:setvar a 2\nUSE $(a)", "3: $(a) has another value above"),
         ] {
             let e = read_all(src).unwrap_err();
             assert!(e.starts_with(want), "{src}: {e}");
         }
+    }
+
+    #[test]
+    fn a_script_ends_without_a_colon_too() {
+        for end in ["exit", "QUIT", "  Exit -- enough", ":quit"] {
+            assert_eq!(show(&format!("SELECT 1\nGO\nSELECT 2\n{end}\nSELECT 3")), ["1|SELECT 1"], "{end}");
+        }
+        assert_eq!(show("SELECT 1\nexit()\nSELECT 3"), ["1|SELECT 1"]);
+        // It has to be all there is on the line, and no part of a text.
+        assert_eq!(show("SELECT 1 AS exit\nexit_all\nSELECT '\nquit\n'"), ["1|SELECT 1 AS exit 2|exit_all 3|SELECT ' 4|quit 5|'"]);
+        assert!(!has_commands("quit"), "alone it is no reason to offer the mode");
+        // The same value once more changes nothing, and after a GO it may be another one.
+        assert_eq!(show(":setvar a 1\nSELECT $(a)\n:setvar A 1\nGO\n:setvar a 2\nSELECT $(a)"), ["2|SELECT 1", "6|SELECT 2"]);
+        assert_eq!(show("-- first\n:connect s\nSELECT 1"), ["connect s None None None", "3|SELECT 1"]);
     }
 
     #[test]

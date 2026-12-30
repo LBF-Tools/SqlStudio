@@ -355,14 +355,14 @@ fn steps_go_to_other_servers_and_come_back() {
         assert!(s.run(script));
         listen(&mut rx)
     };
-    let text = "PRINT DB_NAME()\n:connect web\nPRINT DB_NAME()\nGO\nSELECT 1/0 AS x\nGO\nBEGIN TRAN\nGO\n:connect two\nPRINT DB_NAME()";
+    let text = "PRINT DB_NAME()\nGO\n:connect web\nPRINT DB_NAME()\nGO\nSELECT 1/0 AS x\nGO\nBEGIN TRAN\nGO\n:connect two\nPRINT DB_NAME()";
     let (got, outcome) = run(steps(text));
     let want = [
         "tempdb",
         "Connecting to web...",
         "master",
         "results x",
-        "Msg 8134, Level 16, State 1, Line 5",
+        "Msg 8134, Level 16, State 1, Line 6",
         "The script left a transaction open on web. The server undoes it.",
         "Connecting to two...",
         "master",
