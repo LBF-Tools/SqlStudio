@@ -467,7 +467,7 @@ Left out: `!!`, because a script from somebody else could then start any program
 
 Not checked yet:
 
-- [ ] Really different servers. The tests use several databases of one LocalDB
+- [x] Really different servers: pairs of 2016, 2019 and 2025 (`TEST_SQL_OTHER`). Views with other columns are shown apart
 - [ ] A comparison with `sqlcmd` itself
 - [x] An installation with the smaller, 32-bit setup: installed twice, started, and uninstalled
 
@@ -557,7 +557,8 @@ Not checked yet:
 
 - [x] SQL sign-in, with a password that has quotes and semicolons in it
 - [x] A database of 592 MB: 18 s into a BACPAC of 115 MB. As a script with its rows 10 s and at most 93 MB of memory (`cargo run --release -p meta --example large`)
-- [ ] A structure of many thousand tables, and a server on another computer. A script of 50,000 objects goes at about 270 a second
+- [x] A structure of 5,000 tables with keys and indexes: 22 s into a DACPAC
+- [ ] A server on another computer. A script of 50,000 objects goes at about 270 a second
 - [ ] The file dialogs. The tests give it the paths
 
 ### After 1.0: users, roles and permissions
@@ -604,6 +605,7 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-30 | Results of several servers are joined by their batch and their place in it. They were counted through, so an error on one server put everything that came later beside something else, and it was shown apart. Found with servers of different versions, where one did not know a function |
 | 2026-12-30 | LocalDB 2016 SP2 and 2019 stand beside 2025 on the development machine (**user approval**), with the instances `SqlStudio2016` and `SqlStudio2019`. All tests run on them. What failed was mostly the tests themselves, which used `STRING_AGG`, graph and ledger tables. They follow the version now |
 | 2026-12-30 | A statement in a plan is known by its number or its cost. While a query runs, SQL Server 2016 leaves out the number, the kind and the text, so no operator of its plan was found |
 | 2026-12-30 | SQL Server 2016 and 2017 show the plan of a running query only if the run asked for its actual plan. The app says that instead of waiting for a picture that never comes. It does not turn it on by itself, because that adds a result to every statement |

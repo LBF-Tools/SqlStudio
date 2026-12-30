@@ -459,6 +459,13 @@ fn many_servers_answer_together() {
     assert!(said.contains(&"Msg 8134, Level 16, State 1, Line 2".into()), "{said:?}");
     assert!(said.iter().any(|l| l.starts_with("d: ") && l.contains("no_such_database")), "{said:?}");
     assert!(said.contains(&"Result 1 has other columns on b, so it is shown apart.".into()), "{said:?}");
+    // An error on one of them does not put what comes later beside something else.
+    let text = "IF DB_NAME() = 'master' THROW 50000, 'no', 1; SELECT 1 AS first\nGO\nSELECT 2 AS second\nGO 2\nSELECT 3 AS third";
+    let (said, results, _) = many(&e, three(), text);
+    let all = |name: &str, v: u32| vec![format!("Server|{name}"), format!("a|{v}"), format!("b|{v}"), format!("c|{v}")];
+    let first = ["Server|first", "a|1", "c|1"].map(String::from).to_vec();
+    assert_eq!(results, [first, all("second", 2), all("second", 2), all("third", 3)], "{said:?}");
+    assert!(!said.iter().any(|l| l.contains("shown apart")), "{said:?}");
     // More than are asked at once.
     let (_, results, _) = many(&e, (0..20).map(|n| on(&format!("s{n:02}"), "tempdb")).collect(), "SELECT 1 AS a");
     assert_eq!((results[0].len(), results[0][1].as_str(), results[0][20].as_str()), (21, "s00|1", "s19|1"));
@@ -522,4 +529,33 @@ fn a_run_is_measured() {
     assert_eq!((w.requests, w.rows, w.changed), (1, 1000, 0));
     assert!((2_000_000..2_100_000).contains(&w.bytes_received), "{w:?}");
     assert!(w.packets_received > 100 && w.bytes_sent > 100 && w.bytes_sent < 1000, "{w:?}");
+}
+
+/// Two versions of SQL Server in one run: `TEST_SQL_OTHER` is the second.
+#[test]
+fn different_servers_answer_together() {
+    let Ok(other) = std::env::var("TEST_SQL_OTHER") else {
+        println!("SKIPPED: TEST_SQL_OTHER names no second server");
+        return;
+    };
+    let e = Engine::new().unwrap();
+    let there = Options { server: other, auth: tds::Auth::Windows, ..options() };
+    let two = || vec![("here".to_string(), options()), ("there".to_string(), there.clone())];
+    let version = "SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int) AS v";
+    let (_, results, outcome) = many(&e, two(), version);
+    assert_eq!((outcome, results.len(), results[0].len()), (Outcome::Completed, 1, 3));
+    let of = |row: &str| row.split_once('|').unwrap().1.parse::<u32>().unwrap();
+    let (here, elsewhere) = (of(&results[0][1]), of(&results[0][2]));
+    assert_ne!(here, elsewhere, "two servers of the same version show nothing");
+    // Newer ones have more columns in their own views. Those are not mixed with others.
+    let (said, results, outcome) = many(&e, two(), "SELECT * FROM sys.databases WHERE name = 'master'");
+    assert_eq!((outcome, results.len()), (Outcome::Completed, 2), "{said:?}");
+    assert!(said.iter().any(|l| l.contains("has other columns on there, so it is shown apart")), "{said:?}");
+    // What only one of them understands is an error of the other, and stops nobody.
+    let (said, results, outcome) = many(&e, two(), "SELECT GREATEST(1, 2) AS g\nGO\nSELECT 1 AS a");
+    let knows = |v: u32| usize::from(v >= 16);
+    let greatest = results.iter().find(|r| r[0] == "Server|g").map_or(0, |r| r.len() - 1);
+    assert_eq!(greatest, knows(here) + knows(elsewhere), "{said:?}");
+    assert_eq!(results.last().unwrap(), &["Server|a", "here|1", "there|1"], "{said:?}");
+    assert_eq!(outcome == Outcome::Errors, greatest < 2);
 }

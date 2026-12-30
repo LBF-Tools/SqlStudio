@@ -2,6 +2,7 @@
 
 use crate::{Engine, Mode, Note, Outcome, Place, Run, Script, Step, Update, listener};
 use results::{ResultSet, Storage, fits, join};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tds::{Cancel, Connection, Message, Options, Work};
@@ -36,12 +37,16 @@ impl Drop for Many {
     }
 }
 
+/// The batch a result came from, and which one of that batch it was. Counted through, an
+/// error on one server would put all that comes later beside something else.
+type At = (usize, usize);
+
 /// How it went on one server.
 struct Answer {
     /// Its place in the list.
     number: usize,
     outcome: Outcome,
-    results: Vec<Arc<ResultSet>>,
+    results: Vec<(At, Arc<ResultSet>)>,
     work: Work,
 }
 
@@ -129,17 +134,18 @@ async fn all(
     let _ = updates.send(Update::Finished { outcome, elapsed: started.elapsed() });
 }
 
-type Named = (String, Vec<Arc<ResultSet>>);
+type Named = (String, Vec<(At, Arc<ResultSet>)>);
 
 /// The first results of all servers together, then the second ones, and so on.
 fn join_all(mut answers: Vec<Named>, storage: &Arc<Storage>) -> std::io::Result<(Vec<Arc<ResultSet>>, Vec<String>)> {
     let (mut out, mut notes) = (vec![], vec![]);
-    let most = answers.iter().map(|a| a.1.len()).max().unwrap_or(0);
-    for n in 0..most {
+    let places: BTreeSet<At> = answers.iter().flat_map(|a| &a.1).map(|r| r.0).collect();
+    for (n, at) in places.into_iter().enumerate() {
         let mut groups: Vec<Vec<(String, Arc<ResultSet>)>> = vec![];
         for (name, sets) in &mut answers {
             // Taken out, so that the memory is free once it is joined.
-            let Some(set) = sets.get_mut(n).map(|s| std::mem::replace(s, ResultSet::new(vec![], storage.clone()).0)) else { continue };
+            let Ok(i) = sets.binary_search_by_key(&at, |s| s.0) else { continue };
+            let set = std::mem::replace(&mut sets[i].1, ResultSet::new(vec![], storage.clone()).0);
             match groups.iter_mut().find(|g| fits(&g[0].1, &set)) {
                 Some(g) => g.push((name.clone(), set)),
                 None => groups.push(vec![(name.clone(), set)]),
@@ -204,9 +210,15 @@ async fn one(
         Outcome::Errors | Outcome::Lost => "failed",
     };
     say(&updates, format!("{name}: {how} after {}", seconds(started.elapsed())), false);
+    let mut at = (0, 0);
     for u in std::mem::take(&mut *kept.lock().unwrap_or_else(PoisonError::into_inner)) {
         match u {
-            Update::Results(s) => answer.results.push(s),
+            Update::Results(s) => {
+                answer.results.push((at, s));
+                at.1 += 1;
+            }
+            // It comes after every batch.
+            Update::State { .. } => at = (at.0 + 1, 0),
             u @ (Update::Message(_) | Update::RowsAffected(_)) => drop(updates.send(u)),
             _ => {}
         }
