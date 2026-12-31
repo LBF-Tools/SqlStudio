@@ -122,7 +122,7 @@ The app keeps its files in `%LocalAppData%\MsSqlDevClient`: settings, saved conn
 | `users` | Users, roles and permissions |  |
 | `diagram` | Diagram of tables and foreign keys |  |
 | `compare-databases` | Compare with another database |  |
-| `top-queries` | Queries that took the most time |  |
+| `top-queries` | Queries that took the most time (Query Store) |  |
 | `import-file` | Import a text file (CSV) |  |
 | `back-up` | Back up a database |  |
 | `restore` | Restore a database |  |

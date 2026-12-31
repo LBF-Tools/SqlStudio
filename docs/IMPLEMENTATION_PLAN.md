@@ -605,6 +605,7 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2026-12-31 | A command of a query goes to the open tab if nothing else takes it | The search and the menus offered such commands while the keyboard was in the tree, and then nothing happened, without a word. What no tab can do is said now. In a window narrower than about 1,150 pixels the search had pushed out the buttons of the window; its width is worked out now. |
 | 2026-12-30 | `cargo xtask check` runs six tests of a program at a time against the server, not one for each core. They crowded LocalDB: it locks the list of databases while one is made or dropped, and even `sp_rename` reads that list on SQL Server 2025. It takes about as long as before |
 | 2026-12-30 | The interface no longer follows SSMS (**user decision**: modern and friendly, without losing speed). Title bar, menus and the search for commands share one line; the main views are icons at the left; what belongs to a query is above it and nowhere else; connecting asks for the server and hides the rest; every kind of object has a picture and a color. Three levels of background and one accent, in `look.rs`. A menu has what is used, and the rest is on a right click, behind the three dots or in the search |
 | 2026-12-30 | What the new interface costs, measured in turns with the old one: 10 ms at the start (about 235 instead of 225 under load, the limit is 250), 5 MB of memory, 0.8 ms per frame while scrolling (p99 3.6, the limit is 7). Everything stays within its budget |

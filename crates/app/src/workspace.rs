@@ -26,6 +26,7 @@ use meta::{Object, Server};
 use plan::Plan;
 use profiles::Profile;
 use session::{Engine, Outcome};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1641,11 +1642,41 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &CopyName, _, cx| w.explorer.update(cx, |e, cx| e.copy_name(cx))))
             .on_action(cx.listener(|w, _: &RefreshExplorer, _, cx| w.explorer.update(cx, |e, cx| e.refresh(cx))))
             .on_action(cx.listener(|w, _: &Disconnect, _, cx| w.explorer.update(cx, |e, cx| e.disconnect(cx))))
+            .map(|d| pass_to_tab(d, cx.entity().downgrade()))
             .on_drop(cx.listener(|w, files: &ExternalPaths, window, cx| files.paths().iter().for_each(|f| w.open_file(f, window, cx))))
             .child(self.title_bar(window, cx))
             .child(div().flex_1().min_h_0().flex().child(self.rail(cx)).child(div().flex_1().min_w_0().h_full().child(work)))
             .child(self.status_bar(cx))
     }
+}
+
+/// The menus and the search offer the commands of a query while the keyboard is in the
+/// tree as well. They belong to the open tab then. This comes after all other actions
+/// of the window, so it only gets what nobody took.
+fn pass_to_tab(mut d: Div, w: WeakEntity<Workspace>) -> Div {
+    let passing = Rc::new(Cell::new(false));
+    for c in COMMANDS.iter().filter(|c| c.needs_tab() && !c.menu.is_empty()) {
+        let (w, passing) = (w.clone(), passing.clone());
+        d = d.on_boxed_action(&*(c.action)(), move |action, window, cx| {
+            let tab = w.read_with(cx, |w, _| w.current().filter(|_| !w.connecting).cloned()).ok().flatten();
+            // The tab did not take it either if it comes back here.
+            if let (Some(t), false) = (tab, passing.get()) {
+                t.update(cx, |t, cx| t.focus_editor(window, cx));
+                if let Some(to) = window.focused(cx) {
+                    passing.set(true);
+                    to.dispatch_action(action, window, cx);
+                    passing.set(false);
+                    return;
+                }
+            }
+            let needs = match c.menu {
+                "Rows" => "rows that can be changed. Right-click a table and choose \"Edit rows\".",
+                _ => "a query. Go to its tab, or open a new one with Ctrl+N.",
+            };
+            notice(format!("\"{}\" needs {needs}", c.label.trim_end_matches("...")), false, window, cx);
+        });
+    }
+    d
 }
 
 /// These run against `TEST_SQL_SERVER`, or the project's LocalDB.
@@ -2818,6 +2849,55 @@ mod tests {
         assert!(tab(&w, cx).read_with(cx, |t, _| t.actual_plan));
         choose(54.0, cx);
         wait(&w, cx, |w, cx| idle(w, cx) && w.tabs[0].read(cx).plan_view().is_some());
+    }
+
+    /// They did nothing while the keyboard was in the tree.
+    #[gpui::test]
+    fn commands_of_a_query_work_from_the_tree(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 1 AS a", false, cx);
+        let notices = |cx: &mut VisualTestContext| cx.update(|window, cx| window.notifications(cx).len());
+        let to_tree = |cx: &mut VisualTestContext| {
+            cx.simulate_click(point(px(200.0), px(116.0)), Modifiers::none());
+            cx.run_until_parked();
+            let in_tab = tab(&w, cx).update_in(cx, |t, window, cx| t.has_keyboard(window, cx));
+            assert!(!in_tab);
+        };
+        to_tree(cx);
+        // From the search.
+        press("ctrl-shift-p", cx);
+        cx.simulate_input("actual plan");
+        cx.run_until_parked();
+        press("enter", cx);
+        assert!(tab(&w, cx).read_with(cx, |t, _| t.actual_plan));
+        // From the menu.
+        to_tree(cx);
+        cx.simulate_click(point(px(140.0), px(20.0)), Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_click(point(px(175.0), px(170.0)), Modifiers::none());
+        cx.run_until_parked();
+        assert!(!tab(&w, cx).read_with(cx, |t, _| t.actual_plan));
+        to_tree(cx);
+        cx.dispatch_action(Execute);
+        wait(&w, cx, idle);
+        assert_eq!(answer(&w, cx), "1");
+        // One for the rows of the result gets there too.
+        to_tree(cx);
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(CopyInList);
+        assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("(1)"));
+        assert_eq!(notices(cx), 0);
+        // What no tab can do is said, and only once.
+        to_tree(cx);
+        cx.dispatch_action(DeleteRows);
+        cx.run_until_parked();
+        assert_eq!(notices(cx), 1);
+        set_text(&w, "", cx);
+        cx.dispatch_action(CloseTab);
+        wait(&w, cx, |w, _| w.tabs.is_empty());
+        cx.run_until_parked();
+        cx.dispatch_action(Execute);
+        cx.run_until_parked();
+        assert_eq!(notices(cx), 2);
     }
 
     fn plan_file(name: &str) -> PathBuf {

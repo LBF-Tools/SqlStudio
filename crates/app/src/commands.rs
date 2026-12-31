@@ -152,6 +152,13 @@ pub struct Command {
     pub action: fn() -> Box<dyn Action>,
 }
 
+impl Command {
+    /// Belongs to a query and its results, or to the rows of a table.
+    pub fn needs_tab(&self) -> bool {
+        matches!(self.scope, Scope::Query | Scope::Grid)
+    }
+}
+
 macro_rules! commands {
     ($($menu:literal $scope:ident { $($id:literal $label:literal $action:ident [$($key:literal)*] $($separate:ident)?;)* })*) => {
         &[$($(Command {
@@ -281,7 +288,7 @@ pub const COMMANDS: &[Command] = commands! {
         "diagram" "Diagram of tables and foreign keys" ShowDiagram [];
         "users" "Users, roles and permissions" ShowUsers [];
         "compare-databases" "Compare with another database..." CompareSchemas [];
-        "top-queries" "Queries that took the most time" TopQueries [];
+        "top-queries" "Queries that took the most time (Query Store)" TopQueries [];
         "import-file" "Import a text file (CSV)..." ImportFile [];
         "back-up" "Back up a database..." BackUp [] separate;
         "restore" "Restore a database..." RestoreBackup [];

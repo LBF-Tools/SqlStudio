@@ -711,6 +711,11 @@ impl QueryTab {
             && self.store.is_none()
     }
 
+    #[cfg(test)]
+    pub fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.editor.read(cx).focus_handle(cx).contains_focused(window, cx)
+    }
+
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
         if let Some(s) = self.store().cloned() {
             s.update(cx, |s, cx| s.focus(window, cx));
