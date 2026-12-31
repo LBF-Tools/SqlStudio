@@ -2,6 +2,8 @@
 
 Measured on 2026-12-24 on one computer (Core Ultra 5 225H, 64 GB, Windows 11), with SSMS 22.13.12514.329 and SqlStudio at `e35e28a`. The server was LocalDB 2025 on the same computer.
 
+SqlStudio got a new interface on 2026-12-31. Measured in turns with the one before, it starts about 15 ms later (204 instead of 189) and needs 5 MB more memory. The table was not measured again.
+
 | | SSMS 22 | SqlStudio |
 |---|---|---|
 | Start until connected, median of 8 | 1.92 s (1.86 to 1.98) | 0.18 s (0.18 to 0.20) |

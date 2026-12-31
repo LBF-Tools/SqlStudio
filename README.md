@@ -4,9 +4,14 @@ A light, fast SQL Server client for Windows. It is made for a developer's normal
 
 > **Status: before the first release.** Everything under [What it does](#what-it-does) is built and tested, but there is no installer to download yet, so you have to [build it](#build-it).
 
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/pictures/light.png">
+  <img alt="A query and its results, with the tree of servers and databases at the left" src="docs/pictures/dark.png">
+</picture>
+
 ## How it compares
 
-Measured on one computer with the same scripts and a local server. How, and what these numbers do not say, is in [docs/COMPARISON.md](docs/COMPARISON.md).
+Measured on one computer with the same scripts and a local server. How, and what these numbers do not say, is in [docs/COMPARISON.md](docs/COMPARISON.md). That was before the new interface, which starts about 0.02 s later and needs 5 MB more.
 
 | | SSMS 22 | SqlStudio |
 |---|---|---|
