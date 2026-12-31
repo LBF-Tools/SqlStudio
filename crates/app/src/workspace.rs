@@ -1082,7 +1082,14 @@ impl Workspace {
 
     // ---- Drawing -------------------------------------------------------------
     /// Menu, search and the buttons of the window in one line.
-    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // In a small window only the picture of the search is left. The buttons of the
+        // window must never be pushed out of it.
+        let width = window.viewport_size().width;
+        let small = width < px(SMALL);
+        // What is left beside the menus and the three buttons. It is worked out, because
+        // the line does not make its content smaller by itself.
+        let room = (width - px(545.0)).min(px(340.0));
         let (muted, line, field, hover) = (cx.theme().muted_foreground, cx.theme().border, cx.theme().background, cx.theme().list_hover);
         let search = div()
             .id("search-everything")
@@ -1092,7 +1099,9 @@ impl Workspace {
             .flex()
             .items_center()
             .gap_2()
-            .w(px(340.0))
+            .when(!small, |d| d.w(room))
+            .flex_none()
+            .overflow_hidden()
             .h(px(26.0))
             .px_2()
             .rounded_md()
@@ -1104,22 +1113,24 @@ impl Workspace {
             .cursor_pointer()
             .hover(|s| s.bg(hover))
             .child(Icon::new(IconName::Search).xsmall())
-            .child(div().flex_1().truncate().child("What do you want to do?"))
-            .child("Ctrl+Shift+P")
+            .when(!small, |d| {
+                d.child(div().flex_1().min_w_0().truncate().child("What do you want to do?")).child(div().flex_none().child("Ctrl+Shift+P"))
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|w, _, window, cx| w.show_palette(window, cx)));
         TitleBar::new().h(px(40.0)).bg(cx.theme().title_bar).child(
             div()
                 .flex()
                 .flex_1()
+                .min_w_0()
                 .items_center()
                 .h_full()
                 .gap_2()
+                .pr_2()
                 .text_size(px(13.0))
                 .child(div().flex_none().text_color(cx.theme().primary).child(Icon::new(IconName::Database)))
-                .child(div().flex_none().w(px(410.0)).child(self.menu.clone()))
-                .child(div().flex_1().flex().justify_center().min_w_0().child(search))
-                .child(div().w(px(120.0)).flex_shrink(1.0)),
+                .child(div().flex_none().w(px(365.0)).child(self.menu.clone()))
+                .child(div().flex_1().flex().justify_center().min_w_0().child(search)),
         )
     }
 
@@ -1201,7 +1212,8 @@ impl Workspace {
         let busy = tab.status == Status::Running || tab.exporting().is_some();
         let line = || div().flex_none().w(px(1.0)).h(px(18.0)).mx_1().bg(cx.theme().border);
         // Words say more than pictures, as long as there is room for them.
-        let roomy = window.viewport_size().width > px(1080.0);
+        let width = window.viewport_size().width;
+        let (roomy, small) = (width > px(1080.0), width < px(SMALL));
         // The keyboard may be in the tree, where the command means nothing.
         let act = |id: &'static str, icon: IconName, label: &'static str, tip: &'static str, action: fn() -> Box<dyn Action>| {
             let b = Button::new(id).icon(Icon::new(icon)).accessibility_label(tip).tooltip(tip).small().ghost();
@@ -1261,6 +1273,44 @@ impl Workspace {
                     .menu("Results to text", Box::new(ResultsToText))
                     .menu("Results to grid", Box::new(ResultsToGrid))
             });
+        let left = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .items_center()
+            .gap_1()
+            .child(run)
+            .child(line())
+            .child(
+                Button::new("server")
+                    .icon(Icon::new(IconName::Server))
+                    .when(!small, |b| b.label(server.clone()))
+                    .accessibility_label(server)
+                    .tooltip("Change the connection of this tab")
+                    .small()
+                    .ghost()
+                    .when(production, |b| b.text_color(danger))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ChangeConnection), cx)),
+            )
+            .children(database.map(|name| {
+                Button::new("database")
+                    .icon(Icon::new(IconName::Database))
+                    .label(name)
+                    .tooltip("Change database (Ctrl+U)")
+                    .small()
+                    .ghost()
+                    .dropdown_caret(true)
+                    .on_click(cx.listener(|w, _, window, cx| w.choose_database(window, cx)))
+            }))
+            .child(line())
+            .child(act("estimate", IconName::Workflow, "Estimate", "Show the estimated plan (Ctrl+L)", || Box::new(EstimatedPlan)))
+            .child(
+                act("actual", IconName::Route, "With plan", "Include the actual plan in each run (Ctrl+M)", || Box::new(ActualPlan))
+                    .toggled(tab.actual_plan)
+                    .selected(tab.actual_plan),
+            )
+            .child(act("format", IconName::WandSparkles, "Format", "Format the SQL (Ctrl+K, Ctrl+D)", || Box::new(FormatSql)));
         Some(
             div()
                 .flex()
@@ -1271,38 +1321,8 @@ impl Workspace {
                 .h(px(42.0))
                 .border_b_1()
                 .border_color(cx.theme().border)
-                .child(run)
-                .child(line())
-                .child(
-                    Button::new("server")
-                        .icon(Icon::new(IconName::Server))
-                        .label(server)
-                        .tooltip("Change the connection of this tab")
-                        .small()
-                        .ghost()
-                        .when(production, |b| b.text_color(danger))
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ChangeConnection), cx)),
-                )
-                .children(database.map(|name| {
-                    Button::new("database")
-                        .icon(Icon::new(IconName::Database))
-                        .label(name)
-                        .tooltip("Change database (Ctrl+U)")
-                        .small()
-                        .ghost()
-                        .dropdown_caret(true)
-                        .on_click(cx.listener(|w, _, window, cx| w.choose_database(window, cx)))
-                }))
-                .child(line())
-                .child(act("estimate", IconName::Workflow, "Estimate", "Show the estimated plan (Ctrl+L)", || Box::new(EstimatedPlan)))
-                .child(
-                    act("actual", IconName::Route, "With plan", "Include the actual plan in each run (Ctrl+M)", || Box::new(ActualPlan))
-                        .toggled(tab.actual_plan)
-                        .selected(tab.actual_plan),
-                )
-                .child(act("format", IconName::WandSparkles, "Format", "Format the SQL (Ctrl+K, Ctrl+D)", || Box::new(FormatSql)))
-                .child(div().flex_1())
-                .child(more),
+                .child(left)
+                .child(div().flex_none().debug_selector(|| "more".into()).child(more)),
         )
     }
 
@@ -1425,6 +1445,9 @@ impl Workspace {
             .children(encrypted)
     }
 }
+
+/// Below this width, pictures have to do without words.
+const SMALL: f32 = 760.0;
 
 /// What a tab about a whole server shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1619,7 +1642,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &RefreshExplorer, _, cx| w.explorer.update(cx, |e, cx| e.refresh(cx))))
             .on_action(cx.listener(|w, _: &Disconnect, _, cx| w.explorer.update(cx, |e, cx| e.disconnect(cx))))
             .on_drop(cx.listener(|w, files: &ExternalPaths, window, cx| files.paths().iter().for_each(|f| w.open_file(f, window, cx))))
-            .child(self.title_bar(cx))
+            .child(self.title_bar(window, cx))
             .child(div().flex_1().min_h_0().flex().child(self.rail(cx)).child(div().flex_1().min_w_0().h_full().child(work)))
             .child(self.status_bar(cx))
     }
@@ -2758,6 +2781,26 @@ mod tests {
         press("ctrl-m f5", cx);
         wait(&w, cx, idle);
         assert!(tab(&w, cx).read_with(cx, |t, _| t.plan_view().is_none()), "it is off again");
+    }
+
+    /// The window has no other buttons to close it than those in our own line.
+    #[gpui::test]
+    fn a_small_window_keeps_its_buttons(cx: &mut TestAppContext) {
+        let (w, cx) = open("SELECT 1 AS a", false, cx);
+        for width in [640.0, 700.0, 759.0, 761.0, 800.0, 1000.0, 1920.0] {
+            cx.simulate_resize(size(px(width), px(400.0)));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let end = |name: &'static str, cx: &mut VisualTestContext| {
+                let b = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}"));
+                f32::from(b.origin.x + b.size.width)
+            };
+            // Three buttons of 34 stand behind the search.
+            let search = end("search-everything", cx);
+            assert!(search <= width - 102.0, "{width}: {search}");
+            assert!(end("more", cx) <= width, "{width}");
+        }
+        assert_eq!(w.read_with(cx, |w, _| w.tabs.len()), 1);
     }
 
     #[gpui::test]
