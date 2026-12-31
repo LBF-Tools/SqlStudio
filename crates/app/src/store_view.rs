@@ -1,9 +1,10 @@
 //! The queries of a database that took the most time, from Query Store.
 
 use crate::grid::{Grid, GridEvent};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use meta::{Server, StoreState, TopQuery, query_rows, quote};
@@ -250,6 +251,7 @@ impl StoreView {
             )
             .child(
                 Button::new("store-open")
+                    .icon(Icon::new(IconName::FileCode))
                     .label("Open as a query")
                     .small()
                     .ghost()
@@ -301,6 +303,7 @@ impl Render for StoreView {
             .child(div().flex_1())
             .child(
                 Button::new("store-read")
+                    .icon(Icon::new(IconName::RefreshCw))
                     .label("Read again")
                     .tooltip("Read again (F5)")
                     .small()
@@ -323,6 +326,7 @@ impl Render for StoreView {
                 .child("It can be switched on with a statement. From then on it takes some space in the database, 1 GB at most by default.")
                 .child(
                     Button::new("store-on")
+                        .icon(Icon::new(IconName::FileCode))
                         .label("Open that as a query")
                         .small()
                         .outline()

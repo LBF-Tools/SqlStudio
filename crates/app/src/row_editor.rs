@@ -4,9 +4,10 @@
 use crate::ask::ask;
 use crate::grid::{Grid, GridEvent, grouped};
 use edit::{Change, Changes, Failure, Rows, Script, Table};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use meta::Server;
@@ -316,10 +317,12 @@ impl RowEditor {
                     window.close_dialog(cx);
                     let _ = apply_me.update(cx, |r, cx| r.apply(script.clone(), window, cx));
                 });
-            let open = Button::new("open-script").label("Open as a query").ghost().on_click(move |_, window, cx| {
-                window.close_dialog(cx);
-                let _ = open_me.update(cx, |_, cx| cx.emit(RowsEvent::Open(text.clone())));
-            });
+            let open = Button::new("open-script").icon(Icon::new(IconName::FileCode)).label("Open as a query").ghost().on_click(
+                move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let _ = open_me.update(cx, |_, cx| cx.emit(RowsEvent::Open(text.clone())));
+                },
+            );
             let cancel = Button::new("apply-cancel").label("Cancel").outline().on_click(|_, window, cx| window.close_dialog(cx));
             let place = div().when(production, |p| p.text_color(danger).font_weight(FontWeight::BOLD)).child(if production {
                 format!("PRODUCTION: {place}")
@@ -441,12 +444,15 @@ impl RowEditor {
         window.open_dialog(cx, move |d, _, _| {
             let me = me.clone();
             let close = Button::new("failed-close").label("Close").outline().on_click(|_, window, cx| window.close_dialog(cx));
-            let read = Button::new("failed-read").debug_selector(|| "failed-read".into()).label("Read the rows again").primary().on_click(
-                move |_, window, cx| {
+            let read = Button::new("failed-read")
+                .debug_selector(|| "failed-read".into())
+                .icon(Icon::new(IconName::RefreshCw))
+                .label("Read the rows again")
+                .primary()
+                .on_click(move |_, window, cx| {
                     window.close_dialog(cx);
                     let _ = me.update(cx, |r, cx| r.read(window, cx));
-                },
-            );
+                });
             d.title(title)
                 .w(px(600.0))
                 .child(div().flex().flex_col().gap_2().children(lines.clone()))
@@ -521,6 +527,7 @@ impl Render for RowEditor {
             .child(div().w(px(90.0)).child(Input::new(&self.most).small()))
             .child(
                 Button::new("read")
+                    .icon(Icon::new(IconName::RefreshCw))
                     .label("Read again")
                     .small()
                     .ghost()
@@ -529,6 +536,7 @@ impl Render for RowEditor {
             )
             .child(
                 Button::new("discard")
+                    .icon(Icon::new(IconName::Undo2))
                     .label("Discard")
                     .small()
                     .ghost()
@@ -537,6 +545,7 @@ impl Render for RowEditor {
             )
             .child(
                 Button::new("preview")
+                    .icon(Icon::new(IconName::Check))
                     .label("Preview and apply...")
                     .small()
                     .primary()

@@ -4,10 +4,11 @@
 
 use crate::ask::{ask, notice};
 use crate::grid::grouped;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use meta::{Backup, BackupFacts, BackupFile, BackupKind, BackupSet, Restore, Server, Work, chain};
@@ -154,7 +155,8 @@ pub fn progress(work: Option<&Arc<Work>>, cx: &App) -> Option<AnyElement> {
     } else {
         format!("{}% done. You can close this, it goes on.", work.percent.load(Relaxed))
     };
-    let stop = Button::new("work-stop").label("Stop").ghost().on_click(move |_, _, _| work.cancel.cancel());
+    let stop =
+        Button::new("work-stop").icon(Icon::new(IconName::Square)).label("Stop").ghost().on_click(move |_, _, _| work.cancel.cancel());
     let line = div().flex_1().flex().items_center().gap_2().child(div().flex_1().text_color(cx.theme().muted_foreground).child(text));
     Some(line.child(stop).into_any_element())
 }
@@ -356,6 +358,7 @@ impl Render for BackupForm {
                 |d| {
                     d.child(
                         Button::new("backup-browse")
+                            .icon(Icon::new(IconName::Folder))
                             .label("Browse...")
                             .small()
                             .outline()
@@ -396,16 +399,22 @@ impl Render for BackupForm {
                     .justify_end()
                     .gap_2()
                     .children(progress(self.work.as_ref(), cx))
-                    .child(Button::new("backup-script").label("Open as a query").ghost().disabled(!ready).on_click(cx.listener(
-                        |f, _, window, cx| {
-                            let (text, to_tab) = (f.wanted(cx).script(), f.place.to_tab.clone());
-                            window.close_dialog(cx);
-                            cx.defer(move |cx| to_tab(text, cx));
-                        },
-                    )))
+                    .child(
+                        Button::new("backup-script")
+                            .icon(Icon::new(IconName::FileCode))
+                            .label("Open as a query")
+                            .ghost()
+                            .disabled(!ready)
+                            .on_click(cx.listener(|f, _, window, cx| {
+                                let (text, to_tab) = (f.wanted(cx).script(), f.place.to_tab.clone());
+                                window.close_dialog(cx);
+                                cx.defer(move |cx| to_tab(text, cx));
+                            })),
+                    )
                     .child(
                         Button::new("backup-go")
                             .debug_selector(|| "backup-go".into())
+                            .icon(Icon::new(IconName::Archive))
                             .label("Back up")
                             .primary()
                             .disabled(!ready)
@@ -726,6 +735,7 @@ impl Render for RestoreForm {
                     .when(is_local(&server), |d| {
                         d.child(
                             Button::new("restore-browse")
+                                .icon(Icon::new(IconName::Folder))
                                 .label("Browse...")
                                 .small()
                                 .outline()
@@ -735,6 +745,7 @@ impl Render for RestoreForm {
                     })
                     .child(
                         Button::new("restore-look")
+                            .icon(Icon::new(IconName::Eye))
                             .label("Look into it")
                             .small()
                             .outline()
@@ -784,16 +795,25 @@ impl Render for RestoreForm {
                     .justify_end()
                     .gap_2()
                     .children(progress(self.work.as_ref(), cx))
-                    .child(Button::new("restore-script").label("Open as a query").ghost().disabled(!ready).on_click(cx.listener(
-                        |f, _, window, cx| {
-                            let Ok(r) = f.wanted(cx) else { return };
-                            let to_tab = f.place.to_tab.clone();
-                            window.close_dialog(cx);
-                            cx.defer(move |cx| to_tab(r.script(), cx));
-                        },
-                    )))
+                    .child(
+                        Button::new("restore-script")
+                            .icon(Icon::new(IconName::FileCode))
+                            .label("Open as a query")
+                            .ghost()
+                            .disabled(!ready)
+                            .on_click(cx.listener(|f, _, window, cx| {
+                                let Ok(r) = f.wanted(cx) else { return };
+                                let to_tab = f.place.to_tab.clone();
+                                window.close_dialog(cx);
+                                cx.defer(move |cx| to_tab(r.script(), cx));
+                            })),
+                    )
                     .child({
-                        let b = Button::new("restore-go").debug_selector(|| "restore-go".into()).label("Restore").disabled(!ready);
+                        let b = Button::new("restore-go")
+                            .debug_selector(|| "restore-go".into())
+                            .icon(Icon::new(IconName::ArchiveRestore))
+                            .label("Restore")
+                            .disabled(!ready);
                         let b = if self.replace { b.danger() } else { b.primary() };
                         b.on_click(cx.listener(|f, _, window, cx| f.go(window, cx)))
                     }),

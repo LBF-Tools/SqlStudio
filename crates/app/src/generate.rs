@@ -2,10 +2,11 @@
 
 use crate::ask::notice;
 use crate::grid::grouped;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::*;
 use meta::{Catalog, Generate, Kind, Object, Progress, Server};
 use session::Engine;
@@ -208,7 +209,10 @@ impl Render for Form {
         let busy = self.running.is_some();
         let kinds = GROUPS.iter().enumerate().map(|(i, (name, kinds))| {
             let count: usize = kinds.iter().map(|k| self.catalog.of_kind(*k).len()).sum();
-            let box_ = Checkbox::new(*name).label(format!("{name} ({})", grouped(count as u64))).checked(self.kinds[i]);
+            let box_ = Checkbox::new(*name)
+                .label(format!("{name} ({})", grouped(count as u64)))
+                .checked(self.kinds[i] && count > 0)
+                .disabled(count == 0);
             div().w(px(250.0)).child(box_.on_click(cx.listener(move |f, on: &bool, _, cx| {
                 f.kinds[i] = *on;
                 f.count(cx);
@@ -241,7 +245,7 @@ impl Render for Form {
                     .gap_2()
                     .child(div().flex_1().text_color(cx.theme().muted_foreground).child(state))
                     .children(busy.then(|| {
-                        Button::new("stop").label("Stop").ghost().on_click(cx.listener(|f, _, _, _| {
+                        Button::new("stop").icon(Icon::new(IconName::Square)).label("Stop").ghost().on_click(cx.listener(|f, _, _, _| {
                             if let Some(p) = &f.running {
                                 p.stop.store(true, Relaxed);
                             }
@@ -249,6 +253,7 @@ impl Render for Form {
                     }))
                     .child(
                         Button::new("to-file")
+                            .icon(Icon::new(IconName::Download))
                             .label("Save to file...")
                             .outline()
                             .disabled(nothing)
@@ -257,6 +262,7 @@ impl Render for Form {
                     .child(
                         div().debug_selector(|| "to-tab".into()).child(
                             Button::new("to-tab")
+                                .icon(Icon::new(IconName::FileCode))
                                 .label("Open in a tab")
                                 .primary()
                                 .disabled(nothing)

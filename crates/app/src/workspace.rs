@@ -12,11 +12,13 @@ use crate::picker::{self, Item};
 use crate::query::{QueryTab, Status, TabEvent};
 use crate::shared::{Shared, kept};
 use crate::{Start, viewer};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::component::menu::{AppMenuBar, DropdownMenu as _};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Placement, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use local::{Draft, Drafts, Entry, Script as File};
@@ -1079,55 +1081,229 @@ impl Workspace {
     }
 
     // ---- Drawing -------------------------------------------------------------
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = self.current().map(|t| t.read(cx));
-        let status = tab.map(|t| t.status);
-        let busy = status == Some(Status::Running) || tab.is_some_and(|t| t.exporting().is_some());
-        let database = tab
-            .filter(|t| t.login.is_some() && t.has_text())
-            .map(|t| if t.database.is_empty() { "Default database".into() } else { t.database.clone() });
-        let act = |id: &'static str, tip: &'static str| Button::new(id).label(id).tooltip(tip).small().ghost();
-        div()
+    /// Menu, search and the buttons of the window in one line.
+    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (muted, line, field, hover) = (cx.theme().muted_foreground, cx.theme().border, cx.theme().background, cx.theme().list_hover);
+        let search = div()
+            .id("search-everything")
+            .role(Role::Button)
+            .aria_label("Find a command")
+            .debug_selector(|| "search-everything".into())
             .flex()
+            .items_center()
+            .gap_2()
+            .w(px(340.0))
+            .h(px(26.0))
+            .px_2()
+            .rounded_md()
+            .border_1()
+            .border_color(line)
+            .bg(field)
+            .text_xs()
+            .text_color(muted)
+            .cursor_pointer()
+            .hover(|s| s.bg(hover))
+            .child(Icon::new(IconName::Search).xsmall())
+            .child(div().flex_1().truncate().child("What do you want to do?"))
+            .child("Ctrl+Shift+P")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|w, _, window, cx| w.show_palette(window, cx)));
+        TitleBar::new().h(px(40.0)).bg(cx.theme().title_bar).child(
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .h_full()
+                .gap_2()
+                .text_size(px(13.0))
+                .child(div().flex_none().text_color(cx.theme().primary).child(Icon::new(IconName::Database)))
+                .child(div().flex_none().w(px(410.0)).child(self.menu.clone()))
+                .child(div().flex_1().flex().justify_center().min_w_0().child(search))
+                .child(div().w(px(120.0)).flex_shrink(1.0)),
+        )
+    }
+
+    /// The main views, always in the same place.
+    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let connected = self.current().is_some_and(|t| t.read(cx).login.is_some()) || self.explorer.read(cx).has_servers();
+        let tree = Shared::settings(cx).object_explorer;
+        // Which of them is in front.
+        let front = self.current().filter(|_| !self.connecting).map(|t| {
+            let t = t.read(cx);
+            (t.activity().is_some(), t.trace().is_some(), t.jobs().is_some(), t.access().is_some_and(|a| a.read(cx).is_server()))
+        });
+        let (activity, trace, jobs, logins) = front.unwrap_or_default();
+        let dark = cx.theme().is_dark();
+        let item = |id: &'static str, icon: IconName, tip: &'static str, action: fn() -> Box<dyn Action>| {
+            Button::new(id)
+                .icon(Icon::new(icon))
+                .accessibility_label(tip)
+                .tooltip(tip)
+                .tooltip_placement(Placement::Right)
+                .ghost()
+                .on_click(move |_, window, cx| window.dispatch_action(action(), cx))
+        };
+        div()
             .flex_none()
+            .w(px(48.0))
+            .h_full()
+            .flex()
+            .flex_col()
             .items_center()
             .gap_1()
-            .px_2()
-            .py_1()
-            .border_b_1()
+            .py_2()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
             .border_color(cx.theme().border)
-            .child(div().flex_none().w(px(435.0)).child(self.menu.clone()))
-            .child(div().w(px(1.0)).h(px(16.0)).bg(cx.theme().border))
-            .child(act("New query", "New query on this connection (Ctrl+N)").on_click(|_, w, cx| w.dispatch_action(Box::new(NewQuery), cx)))
             .child(
-                Button::new("execute")
-                    .label("Execute")
-                    .tooltip("Run the selection, or everything (F5)")
-                    .small()
-                    .primary()
-                    .disabled(!matches!(status, Some(Status::Ready | Status::Offline)) || tab.is_some_and(|t| t.design().is_some()))
-                    .on_click(cx.listener(|w, _, window, cx| {
-                        if let Some(t) = w.current().cloned() {
-                            t.update(cx, |t, cx| t.execute(window, cx));
-                        }
-                    })),
+                item("rail-tree", IconName::Database, "Servers and databases (F8)", || Box::new(ToggleExplorer))
+                    .toggled(tree)
+                    .selected(tree),
             )
-            .child(act("Stop", "Cancel the query (Alt+Break or Shift+Esc)").disabled(!busy).on_click(cx.listener(|w, _, _, cx| {
-                if let Some(t) = w.current().cloned() {
-                    t.update(cx, |t, _| t.stop());
-                }
-            })))
-            .children(database.map(|name| {
-                Button::new("database")
-                    .label(name)
-                    .tooltip("Change database (Ctrl+U)")
-                    .small()
-                    .outline()
-                    .dropdown_caret(true)
-                    .on_click(cx.listener(|w, _, window, cx| w.choose_database(window, cx)))
-            }))
+            .child(item("rail-history", IconName::Clock, "Queries you ran before (Ctrl+Shift+H)", || Box::new(ShowHistory)))
+            .child(div().w(px(20.0)).h(px(1.0)).my_1().bg(cx.theme().border))
+            .child(
+                item("rail-activity", IconName::Activity, "What the server is doing now (Ctrl+Alt+A)", || Box::new(ShowActivity))
+                    .disabled(!connected)
+                    .selected(activity),
+            )
+            .child(
+                item("rail-trace", IconName::Radio, "Watch the queries of the server", || Box::new(ShowTrace))
+                    .disabled(!connected)
+                    .selected(trace),
+            )
+            .child(
+                item("rail-jobs", IconName::CalendarClock, "Jobs of SQL Server Agent", || Box::new(ShowJobs))
+                    .disabled(!connected)
+                    .selected(jobs),
+            )
+            .child(
+                item("rail-logins", IconName::Users, "Logins and server roles", || Box::new(ShowLogins))
+                    .disabled(!connected)
+                    .selected(logins),
+            )
             .child(div().flex_1())
-            .child(act("Commands", "Find any command (Ctrl+Shift+P)").on_click(cx.listener(|w, _, window, cx| w.show_palette(window, cx))))
+            .child(item(
+                "rail-theme",
+                if dark { IconName::Sun } else { IconName::Moon },
+                if dark { "Light colors" } else { "Dark colors" },
+                || Box::new(ToggleTheme),
+            ))
+            .child(item("rail-settings", IconName::Settings, "Settings", || Box::new(OpenSettings)))
+    }
+
+    /// What one does with a query. Other tabs have buttons of their own.
+    fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let tab = self.current()?.read(cx);
+        if !tab.has_text() || tab.design().is_some() {
+            return None;
+        }
+        let busy = tab.status == Status::Running || tab.exporting().is_some();
+        let line = || div().flex_none().w(px(1.0)).h(px(18.0)).mx_1().bg(cx.theme().border);
+        // Words say more than pictures, as long as there is room for them.
+        let roomy = window.viewport_size().width > px(1080.0);
+        // The keyboard may be in the tree, where the command means nothing.
+        let act = |id: &'static str, icon: IconName, label: &'static str, tip: &'static str, action: fn() -> Box<dyn Action>| {
+            let b = Button::new(id).icon(Icon::new(icon)).accessibility_label(tip).tooltip(tip).small().ghost();
+            let b = if roomy { b.label(label) } else { b };
+            b.on_click(cx.listener(move |w, _, window, cx| {
+                if let Some(t) = w.current().cloned() {
+                    t.update(cx, |t, cx| t.focus_editor(window, cx));
+                }
+                window.dispatch_action(action(), cx);
+            }))
+        };
+        let run = if busy {
+            Button::new("stop")
+                .icon(Icon::new(IconName::Square))
+                .label("Stop")
+                .tooltip("Cancel the query (Alt+Break or Shift+Esc)")
+                .small()
+                .danger()
+                .on_click(cx.listener(|w, _, _, cx| {
+                    if let Some(t) = w.current().cloned() {
+                        t.update(cx, |t, _| t.stop());
+                    }
+                }))
+        } else {
+            Button::new("execute")
+                .icon(Icon::new(IconName::Play))
+                .label("Run")
+                .tooltip("Run the selection, or everything (F5)")
+                .small()
+                .primary()
+                .disabled(!matches!(tab.status, Status::Ready | Status::Offline))
+                .on_click(cx.listener(|w, _, window, cx| {
+                    if let Some(t) = w.current().cloned() {
+                        t.update(cx, |t, cx| t.execute(window, cx));
+                    }
+                }))
+        };
+        let server = tab.login.as_ref().map_or("Not connected".to_string(), |l| l.profile.title().to_string());
+        let database = tab.login.is_some().then(|| if tab.database.is_empty() { "Default database".into() } else { tab.database.clone() });
+        let (production, danger) = (tab.is_production(), cx.theme().danger);
+        let more = Button::new("more")
+            .icon(Icon::new(IconName::Ellipsis))
+            .accessibility_label("More about running")
+            .tooltip("More")
+            .small()
+            .ghost()
+            .dropdown_menu(|menu, _, _| {
+                menu.menu("Run the statement at the caret", Box::new(ExecuteStatement))
+                    .menu("Check syntax without running", Box::new(Parse))
+                    .menu("Run on several servers...", Box::new(RunOnServers))
+                    .separator()
+                    .menu("Show the plan while it runs", Box::new(LivePlan))
+                    .menu("Include statistics of the run", Box::new(ClientStatistics))
+                    .separator()
+                    .menu("SQLCMD mode", Box::new(SqlcmdMode))
+                    .menu("Run like my application (ARITHABORT OFF)", Box::new(LikeApplication))
+                    .menu("Results to text", Box::new(ResultsToText))
+                    .menu("Results to grid", Box::new(ResultsToGrid))
+            });
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .h(px(42.0))
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(run)
+                .child(line())
+                .child(
+                    Button::new("server")
+                        .icon(Icon::new(IconName::Server))
+                        .label(server)
+                        .tooltip("Change the connection of this tab")
+                        .small()
+                        .ghost()
+                        .when(production, |b| b.text_color(danger))
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ChangeConnection), cx)),
+                )
+                .children(database.map(|name| {
+                    Button::new("database")
+                        .icon(Icon::new(IconName::Database))
+                        .label(name)
+                        .tooltip("Change database (Ctrl+U)")
+                        .small()
+                        .ghost()
+                        .dropdown_caret(true)
+                        .on_click(cx.listener(|w, _, window, cx| w.choose_database(window, cx)))
+                }))
+                .child(line())
+                .child(act("estimate", IconName::Workflow, "Estimate", "Show the estimated plan (Ctrl+L)", || Box::new(EstimatedPlan)))
+                .child(
+                    act("actual", IconName::Route, "With plan", "Include the actual plan in each run (Ctrl+M)", || Box::new(ActualPlan))
+                        .toggled(tab.actual_plan)
+                        .selected(tab.actual_plan),
+                )
+                .child(act("format", IconName::WandSparkles, "Format", "Format the SQL (Ctrl+K, Ctrl+D)", || Box::new(FormatSql)))
+                .child(div().flex_1())
+                .child(more),
+        )
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1137,27 +1313,46 @@ impl Workspace {
             let mark = if t.in_transaction {
                 " (open transaction)"
             } else if t.edited {
-                " *"
+                " \u{2022}"
             } else {
                 ""
             };
-            let close = Button::new(("close", i)).label("x").accessibility_label(format!("Close {}", t.title)).xsmall().ghost().on_click(
-                cx.listener(move |w, _, window, cx| {
+            let close = Button::new(("close", i))
+                .icon(Icon::new(IconName::Close))
+                .accessibility_label(format!("Close {}", t.title))
+                .xsmall()
+                .ghost()
+                .on_click(cx.listener(move |w, _, window, cx| {
                     cx.stop_propagation();
                     w.close(i, window, cx);
-                }),
-            );
+                }));
             // Red is for production, whatever color was chosen.
             let color = if t.is_production() { Some(danger) } else { t.login.as_ref().and_then(|l| l.profile.color).map(|c| shade(c, cx)) };
             Tab::new()
                 .when_some(color, |b, color| b.prefix(div().pl_2().child(div().size(px(8.0)).rounded_full().bg(color))))
                 .label(format!("{}{mark}", t.title))
-                .aria_label(format!("{}{mark}{}", t.title, if t.is_production() { ", production" } else { "" }))
+                .aria_label(format!(
+                    "{}{}{}",
+                    t.title,
+                    if t.edited && !t.in_transaction { ", not saved" } else { mark },
+                    if t.is_production() { ", production" } else { "" }
+                ))
                 .suffix(close)
         });
         TabBar::new("tabs")
             .children(tabs)
             .selected_index(if self.connecting { usize::MAX } else { self.active })
+            .suffix(
+                div().px_1().child(
+                    Button::new("new-tab")
+                        .icon(Icon::new(IconName::Plus))
+                        .accessibility_label("New query")
+                        .tooltip("New query on this connection (Ctrl+N)")
+                        .small()
+                        .ghost()
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(NewQuery), cx)),
+                ),
+            )
             .on_click(cx.listener(|w, i: &usize, window, cx| w.activate(*i, window, cx)))
     }
 
@@ -1170,8 +1365,9 @@ impl Workspace {
             .items_center()
             .gap_4()
             .px_3()
-            .h(px(26.0))
+            .h(px(28.0))
             .text_xs()
+            .bg(cx.theme().status_bar)
             .border_t_1()
             .border_color(cx.theme().border)
             .text_color(if production { on_danger } else { muted })
@@ -1188,6 +1384,15 @@ impl Workspace {
         let exporting = exporting.or_else(|| t.comparison().map(|c| c.read(cx).status()));
         let exporting = exporting.or_else(|| t.schemas().map(|s| s.read(cx).status()));
         let exporting = exporting.or_else(|| t.access().map(|a| a.read(cx).status()));
+        let (good, bad, waiting, quiet) = (cx.theme().success, cx.theme().danger, cx.theme().primary, cx.theme().muted_foreground);
+        let light = match (t.status, t.outcome()) {
+            (Status::Connecting | Status::Running, _) => waiting,
+            (Status::Offline, _) => quiet,
+            (_, Some(Outcome::Errors)) => bad,
+            (_, Some(Outcome::Cancelled)) => cx.theme().warning,
+            _ => good,
+        };
+        let light = div().flex_none().size(px(7.0)).rounded_full().bg(if production { on_danger } else { light });
         let state = match (t.status, t.outcome()) {
             (Status::Connecting, _) => "Connecting...",
             (Status::Running, _) => t.progress(),
@@ -1202,7 +1407,7 @@ impl Workspace {
         let user = t.login.as_ref().map(|l| l.profile.user.clone().unwrap_or("Windows sign-in".into()));
         let encrypted = t.info.as_ref().map(|i| if i.encrypted { "Encrypted" } else { "Not encrypted" });
         let warning = if production { on_danger } else { cx.theme().warning };
-        bar.child(exporting.unwrap_or_else(|| state.into()))
+        bar.child(div().flex().items_center().gap_2().child(light).child(exporting.unwrap_or_else(|| state.into())))
             .when(t.in_transaction, |b| b.child(div().text_color(warning).child("Open transaction")))
             .when(t.like_application, |b| b.child(div().text_color(warning).child("Settings of an application")))
             .when(t.actual_plan, |b| b.child("With actual plan"))
@@ -1280,13 +1485,21 @@ impl Render for Workspace {
             Some(t) => t.clone().into_any_element(),
             None => self.form.clone().into_any_element(),
         };
-        let content = if Shared::settings(cx).object_explorer {
+        let work = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
+            .children(self.toolbar(window, cx))
+            .child(div().flex_1().min_h_0().child(content));
+        // An empty tree beside the first connection would only be in the way.
+        let work = if Shared::settings(cx).object_explorer && (!self.connecting || self.explorer.read(cx).has_servers()) {
             h_resizable("main")
                 .child(resizable_panel().size(px(280.0)).size_range(px(160.0)..px(900.0)).child(kept(&self.explorer, window)))
-                .child(resizable_panel().child(content))
+                .child(resizable_panel().child(work))
                 .into_any_element()
         } else {
-            content
+            work.into_any_element()
         };
         div()
             .size_full()
@@ -1406,9 +1619,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &RefreshExplorer, _, cx| w.explorer.update(cx, |e, cx| e.refresh(cx))))
             .on_action(cx.listener(|w, _: &Disconnect, _, cx| w.explorer.update(cx, |e, cx| e.disconnect(cx))))
             .on_drop(cx.listener(|w, files: &ExternalPaths, window, cx| files.paths().iter().for_each(|f| w.open_file(f, window, cx))))
-            .child(self.toolbar(cx))
-            .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
-            .child(div().flex_1().min_h_0().child(content))
+            .child(self.title_bar(cx))
+            .child(div().flex_1().min_h_0().flex().child(self.rail(cx)).child(div().flex_1().min_w_0().h_full().child(work)))
             .child(self.status_bar(cx))
     }
 }
@@ -2552,16 +2764,16 @@ mod tests {
     fn commands_work_from_the_menu(cx: &mut TestAppContext) {
         let (w, cx) = open("SELECT COUNT(*) AS n FROM sys.schemas", false, cx);
         let choose = |y: f32, cx: &mut VisualTestContext| {
-            cx.simulate_click(point(px(108.0), px(17.0)), Modifiers::none());
+            cx.simulate_click(point(px(140.0), px(20.0)), Modifiers::none());
             cx.run_until_parked();
             cx.simulate_click(point(px(175.0), px(y)), Modifiers::none());
             cx.run_until_parked();
         };
-        choose(166.0, cx);
+        choose(143.0, cx);
         wait(&w, cx, |w, cx| w.tabs[0].read(cx).shows_plan());
-        choose(193.0, cx);
+        choose(170.0, cx);
         assert!(tab(&w, cx).read_with(cx, |t, _| t.actual_plan));
-        choose(50.0, cx);
+        choose(54.0, cx);
         wait(&w, cx, |w, cx| idle(w, cx) && w.tabs[0].read(cx).plan_view().is_some());
     }
 
@@ -4270,7 +4482,7 @@ mod tests {
         let rows = tree(&w, cx);
         let at = rows.iter().position(|r| *r == format!("  {name}")).unwrap_or_else(|| panic!("no {name} in {rows:#?}"));
         let list = cx.debug_bounds("explorer-list").unwrap();
-        let from = point(list.origin.x + px(80.0), list.origin.y + px((at as f32 + 0.5) * 22.0));
+        let from = point(list.origin.x + px(80.0), list.origin.y + px((at as f32 + 0.5) * crate::explorer::ROW));
         let to = cx.debug_bounds("editor").unwrap().center();
         cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(from + point(px(30.0), px(0.0)), MouseButton::Left, Modifiers::none());

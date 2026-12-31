@@ -7,10 +7,11 @@ use crate::ask::notice;
 use crate::backup::{Place, Running, progress};
 use crate::grid::grouped;
 use flat::{DateOrder, Encoding, Format, Reading, Scan, Stop};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use meta::{Import, ImportColumn, ImportError, TableColumn, Work};
@@ -619,6 +620,7 @@ impl Render for ImportForm {
                     .child(
                         Button::new("import-go")
                             .debug_selector(|| "import-go".into())
+                            .icon(Icon::new(IconName::Upload))
                             .label("Import")
                             .primary()
                             .disabled(busy || wanted.is_err())

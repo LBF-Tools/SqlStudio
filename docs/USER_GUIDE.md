@@ -2,11 +2,20 @@
 
 ## Connect
 
-Type a server name and press Enter. `localhost`, `.\SQLEXPRESS`, `(localdb)\MSSQLLocalDB` and `server,1433` all work. You can also paste a connection string into the server box; it fills in the rest.
+Click one of your connections, or type a server name and press Enter. `localhost`, `.\SQLEXPRESS`, `(localdb)\MSSQLLocalDB` and `server,1433` all work. You can also paste a connection string into the server box; it fills in the rest.
 
-- **Import connections...** below the list takes them from SQL Server Management Studio (`.regsrvr`), Azure Data Studio and Visual Studio Code. Passwords are not taken over.
+- **More options** has the database, a name and a color, encryption, and what a production server is. The wheel beside a saved connection opens them for it.
+- **Import** below takes connections from SQL Server Management Studio (`.regsrvr`), Azure Data Studio and Visual Studio Code. Passwords are not taken over.
 - A **production server** is shown in red, and statements that change every row ask first.
 - Passwords are kept in Windows Credential Manager, not in a file.
+
+## The window
+
+The pictures at the left are the main views: your servers, the queries you ran before, what the server is doing, its queries as they come in, its jobs and its logins. Rest the mouse on one to see its name.
+
+Above a query is what belongs to it: run it, choose server and database, see its plan, format it. The three dots have the rest. **What do you want to do?** at the top finds every command by name, also those that are in no menu.
+
+On a right click, everything in the tree and in the results says what can be done with it.
 
 ## Write and run
 
@@ -33,7 +42,7 @@ If a server restarts or the computer slept, the tab says that its connection was
 
 ## Scripts for sqlcmd
 
-Turn on **Query > SQLCMD mode** for a tab whose script has lines such as `:setvar`. The status bar says that it is on.
+Turn on **SQLCMD mode** behind the three dots above the query, for a tab whose script has lines such as `:setvar`. The status bar says that it is on.
 
 | In the script | What it does |
 |---|---|
@@ -57,7 +66,7 @@ Results with the same columns are put together, with the server in the first col
 
 Drag over cells to select them; totals appear at the bottom. Ctrl+C copies, and the right-click menu copies as CSV, JSON, INSERT and more. Double-click a column's name to sort, and use the menu to filter. Ctrl+F searches in the results.
 
-Exports to CSV, JSON and Excel are in the Results menu.
+**Export** above the results writes Excel, CSV and JSON.
 
 ### Rows that belong to a row
 
@@ -157,13 +166,13 @@ The role `SQLAgentReaderRole` in `msdb` is enough to see all jobs. Starting one 
 
 ## Find out why a query is slow
 
-**Show the plan while it runs**, in the Query menu or in the list of Ctrl+Shift+P, shows the plan of a long query and counts its rows every second. Each operator says how much of the expected rows have come. More than expected still says 100%, because the expectation was wrong. Looking needs the permission VIEW SERVER STATE. SQL Server 2016 and 2017 only count if the actual plan is turned on as well (Ctrl+M), and older ones cannot do it. Ctrl+M shows the times afterwards.
+**Show the plan while it runs**, behind the three dots above the query, shows the plan of a long query and counts its rows every second. Each operator says how much of the expected rows have come. More than expected still says 100%, because the expectation was wrong. Looking needs the permission VIEW SERVER STATE. SQL Server 2016 and 2017 only count if the actual plan is turned on as well (Ctrl+M), and older ones cannot do it. Ctrl+M shows the times afterwards.
 
 **Queries that took the most time**, on a right click on a database, lists them from Query Store, with runs, times and reads. It covers the last hour, day or week. Query Store has to be on; if it is off, the view has the statement to switch it on. SqlStudio's own small queries are in the list too, because the server counts them like all others. If a query has several plans, **Its plans** opens them together and says which operators only one of them has.
 
 **Compare the plan with a file...** puts a saved `.sqlplan` file beside the plan you see, for example from before you made an index.
 
-To see what a query costs, turn on **Query > Include statistics of the run** (Alt+Shift+S). After each run there is a tab **Statistics** with the last ten runs beside each other: the time in total, how much of it was spent waiting for the server and the network, rows, bytes and packets. Turning it off and on again starts from nothing.
+To see what a query costs, turn on **Include statistics of the run** behind the three dots (Alt+Shift+S). After each run there is a tab **Statistics** with the last ten runs beside each other: the time in total, how much of it was spent waiting for the server and the network, rows, bytes and packets. Turning it off and on again starts from nothing.
 
 ## Back up and restore
 

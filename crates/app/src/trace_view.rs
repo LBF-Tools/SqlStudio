@@ -2,9 +2,10 @@
 
 use crate::grid::{Grid, GridEvent, grouped};
 use crate::shared::kept;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use meta::{Server, TRACE_SQL, TraceEvent, TraceFilter, trace_rows, write_events};
@@ -335,12 +336,22 @@ impl TraceView {
             .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().debug_selector(|| "trace-start".into()).child(match self.state {
-                State::Off => {
-                    Button::new("start").label("Start").small().primary().on_click(cx.listener(|v, _, window, cx| v.start(window, cx)))
-                }
-                _ => Button::new("stop").label("Stop").small().outline().on_click(cx.listener(|v, _, _, cx| v.stop(cx))),
-            }))
+            .child(
+                div().debug_selector(|| "trace-start".into()).child(match self.state {
+                    State::Off => Button::new("start")
+                        .icon(Icon::new(IconName::Play))
+                        .label("Start")
+                        .small()
+                        .primary()
+                        .on_click(cx.listener(|v, _, window, cx| v.start(window, cx))),
+                    _ => Button::new("stop")
+                        .icon(Icon::new(IconName::Square))
+                        .label("Stop")
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(|v, _, _, cx| v.stop(cx))),
+                }),
+            )
             .child(field("Database", &self.database, 130.0))
             .child(field("Program", &self.application, 130.0))
             .child(field("Login", &self.login, 130.0))
@@ -409,7 +420,7 @@ impl Render for TraceView {
                     .child(div().flex_1().px_1().text_sm().text_color(muted).child("The whole SQL of the chosen event"))
                     .child(
                         Button::new("trace-open")
-                            .label("Open as a query")
+                            .icon(Icon::new(IconName::FileCode)).label("Open as a query")
                             .small()
                             .ghost()
                             .on_click(cx.listener(|v, _, _, cx| cx.emit(TraceViewEvent::Open(v.text.read(cx).text().to_string())))),

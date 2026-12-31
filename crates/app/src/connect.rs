@@ -2,10 +2,11 @@
 
 use crate::picker::{self, Item};
 use crate::shared::Shared;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use profiles::{Color, Encrypt, Profile, Profiles};
@@ -64,6 +65,8 @@ pub struct ConnectForm {
     /// known about the server, so that typing a server's name by hand cannot
     /// remove its production mark.
     marked: bool,
+    /// What is hardly ever needed is shown.
+    more: bool,
     /// There are tabs to go back to.
     pub can_cancel: bool,
     /// The tab that gets the connection, or `None` for a new one.
@@ -119,6 +122,7 @@ impl ConnectForm {
             production: false,
             keep_history: true,
             marked: false,
+            more: false,
             can_cancel: false,
             target: None,
             busy: false,
@@ -333,36 +337,43 @@ impl ConnectForm {
     }
 
     fn saved(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (hover, muted, danger) = (cx.theme().list_hover, cx.theme().muted_foreground, cx.theme().danger);
+        let t = cx.theme();
+        let (hover, muted, danger, border, card, accent) = (t.list_hover, t.muted_foreground, t.danger, t.border, t.popover, t.primary);
         // Last used first, and the groups below in the order of the alphabet.
         let mut list: Vec<Profile> = self.profiles.as_ref().map(|p| p.list().to_vec()).unwrap_or_default();
         list.sort_by_cached_key(|p| p.group.to_lowercase());
         let mut last = String::new();
-        let empty = list.is_empty();
         let rows = list.into_iter().enumerate().map(|(i, p)| {
             let detail = format!(
                 "{}{}{}",
                 // Under a name, the server is what people want to be sure of.
-                if p.name.is_empty() { String::new() } else { format!("{} - ", p.server) },
+                if p.name.is_empty() { String::new() } else { format!("{}  \u{b7}  ", p.server) },
                 p.user.as_deref().unwrap_or("Windows sign-in"),
-                if p.database.is_empty() { String::new() } else { format!(" - {}", p.database) }
+                if p.database.is_empty() { String::new() } else { format!("  \u{b7}  {}", p.database) }
             );
             let (title, id, one, production) = (p.title().to_string(), p.id.clone(), p.clone(), p.production);
             let heading = (p.group != last)
                 .then(|| div().px_3().pt_3().pb_1().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child(p.group.clone()));
             last.clone_from(&p.group);
-            let mark = p.color.filter(|_| !production).map(|c| div().flex_none().mr_2().size(px(8.0)).rounded_full().bg(shade(c, cx)));
+            let tint = p.color.map_or(accent, |c| shade(c, cx));
+            let (change, id2) = (one.clone(), id.clone());
             let row = div()
                 .id(("saved", i))
+                .role(Role::Button)
+                .aria_label(format!("Connect to {title}"))
                 .group("saved")
                 .flex()
                 .items_center()
+                .gap_3()
                 .px_3()
-                .py_2()
-                .rounded_md()
+                .h(px(52.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(border)
+                .bg(card)
                 .cursor_pointer()
                 .hover(|s| s.bg(hover))
-                .children(mark)
+                .child(div().flex_none().text_color(if production { danger } else { tint }).child(Icon::new(IconName::Server)))
                 .child(
                     div()
                         .flex_1()
@@ -370,17 +381,49 @@ impl ConnectForm {
                         .child(div().truncate().when(production, |d| d.text_color(danger)).child(title))
                         .child(div().text_xs().text_color(muted).truncate().child(detail)),
                 )
-                .child(Button::new(("remove", i)).label("Remove").xsmall().ghost().on_click(cx.listener(move |f, _, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(Err(e)) = f.profiles.as_mut().map(|p| p.remove(&id)) {
-                        f.error = Some(format!("Could not remove the connection: {e}").into());
-                    }
-                    cx.notify();
-                })))
-                .on_click(cx.listener(move |f, e: &ClickEvent, window, cx| {
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .child(
+                            Button::new(("change", i))
+                                .icon(Icon::new(IconName::Settings))
+                                .accessibility_label("Change this connection")
+                                .tooltip("Look at it or change it before connecting")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(move |f, _, window, cx| {
+                                    cx.stop_propagation();
+                                    f.fill(&change, window, cx);
+                                    (f.error, f.more) = (None, true);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new(("remove", i))
+                                .icon(Icon::new(IconName::Close))
+                                .accessibility_label("Remove this connection from the list")
+                                .tooltip("Remove from the list")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(move |f, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(Err(e)) = f.profiles.as_mut().map(|p| p.remove(&id2)) {
+                                        f.error = Some(format!("Could not remove the connection: {e}").into());
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .on_click(cx.listener(move |f, _, window, cx| {
                     f.fill(&one, window, cx);
                     f.error = None;
-                    if e.click_count() == 2 {
+                    // Without its password there is nothing to try yet.
+                    if f.login(cx).lacks_password() {
+                        f.note = Some("Its password is not saved. Type it to connect.".into());
+                        f.password.update(cx, |p, cx| p.focus(window, cx));
+                        cx.notify();
+                    } else {
                         f.submit(cx);
                     }
                 }));
@@ -388,27 +431,24 @@ impl ConnectForm {
         });
         div()
             .id("saved-list")
-            .w(px(280.0))
-            .h_full()
-            .p_2()
-            .overflow_y_scroll()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .child(div().px_3().py_2().text_sm().text_color(muted).child(if empty {
-                "Saved connections will appear here"
-            } else {
-                "Double-click to connect"
-            }))
+            .w(px(380.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Your connections"))
+            .child(div().pb_1().text_color(muted).child("Click one to connect."))
             .children(rows)
-            .child(
-                div().p_2().flex().child(
-                    Button::new("import")
-                        .label("Import connections...")
-                        .small()
-                        .ghost()
-                        .on_click(cx.listener(|f, _, window, cx| f.choose_import(window, cx))),
-                ),
-            )
+            .child(div().flex().child(self.import_button(cx)))
+    }
+
+    fn import_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("import")
+            .icon(Icon::new(IconName::Download))
+            .label("Import from SSMS, Azure Data Studio or VS Code...")
+            .small()
+            .ghost()
+            .on_click(cx.listener(|f, _, window, cx| f.choose_import(window, cx)))
     }
 }
 
@@ -438,7 +478,7 @@ impl Render for ConnectForm {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().flex_none().w(px(110.0)).text_color(muted).child(label))
+                .child(div().flex_none().w(px(92.0)).text_color(muted).child(label))
                 .child(div().flex_1().min_w_0().child(field))
         };
         let auth = [("Windows", true), ("SQL Server", false)].map(|(label, on)| {
@@ -464,70 +504,68 @@ impl Render for ConnectForm {
             }))
         });
         let colors = div().flex().gap_1().children(colors.collect::<Vec<_>>());
+        let check = |id: &'static str, label: &'static str, on: bool, set: fn(&mut Self, bool)| {
+            row(
+                "",
+                Checkbox::new(id)
+                    .label(label)
+                    .checked(on)
+                    .on_click(cx.listener(move |f, on: &bool, _, cx| {
+                        set(f, *on);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            )
+        };
+        let save = check("save", "Remember password (Windows Credential Manager)", self.save_password, |f, on| f.save_password = on);
+        let trust = check("trust", "Trust the server's certificate without checking it", self.trust, |f, on| f.trust = on);
+        let production = check("production", "Production: shown in red, risky statements ask first", self.production, |f, on| {
+            (f.production, f.marked) = (on, true)
+        });
+        let history = check("history", "Keep the queries run here in the history", self.keep_history, |f, on| {
+            (f.keep_history, f.marked) = (on, true)
+        });
+        let more = Button::new("more-options")
+            .icon(Icon::new(if self.more { IconName::ChevronDown } else { IconName::ChevronRight }))
+            .label("More options")
+            .small()
+            .ghost()
+            .aria_expanded(self.more)
+            .on_click(cx.listener(|f, _, _, cx| {
+                f.more = !f.more;
+                cx.notify();
+            }));
+        let nothing_saved = self.profiles.as_ref().is_none_or(|p| p.list().is_empty());
         let form = div()
-            .w(px(560.0))
+            .w(px(460.0))
+            .flex_none()
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_xl().child(match &self.target {
-                Some(tab) => format!("Connect {tab} to SQL Server"),
-                None => "Connect to SQL Server".into(),
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(match &self.target {
+                Some(tab) => format!("Connect {tab} to a server"),
+                None if nothing_saved => "Connect to a server".into(),
+                None => "Another server".into(),
             }))
+            .child(div().pb_1().text_color(muted).child("The name of the server is all it needs."))
             .child(row("Server", Input::new(&self.server).into_any_element()))
             .child(row("Sign in with", div().flex().gap_1().children(auth).into_any_element()))
             .when(!self.windows_auth, |d| {
                 d.child(row("User", Input::new(&self.user).into_any_element()))
                     .child(row("Password", Input::new(&self.password).mask_toggle().into_any_element()))
-                    .child(row(
-                        "",
-                        Checkbox::new("save")
-                            .label("Remember password (Windows Credential Manager)")
-                            .checked(self.save_password)
-                            .on_click(cx.listener(|f, on: &bool, _, cx| {
-                                f.save_password = *on;
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    ))
+                    .child(save)
             })
-            .child(row("Database", Input::new(&self.database).into_any_element()))
-            .child(row("Name", Input::new(&self.name).into_any_element()))
-            .child(row("Group", Input::new(&self.group).into_any_element()))
-            .child(row("Color of its tabs", colors.into_any_element()))
-            .child(row("Encryption", div().flex().gap_1().children(encrypt).into_any_element()))
-            .child(row(
-                "",
-                Checkbox::new("trust")
-                    .label("Trust the server's certificate without checking it")
-                    .checked(self.trust)
-                    .on_click(cx.listener(|f, on: &bool, _, cx| {
-                        f.trust = *on;
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            ))
-            .child(row(
-                "",
-                Checkbox::new("production")
-                    .label("Production server: shown in red, risky statements ask first")
-                    .checked(self.production)
-                    .on_click(cx.listener(|f, on: &bool, _, cx| {
-                        (f.production, f.marked) = (*on, true);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            ))
-            .child(row(
-                "",
-                Checkbox::new("history")
-                    .label("Keep the queries run here in the history")
-                    .checked(self.keep_history)
-                    .on_click(cx.listener(|f, on: &bool, _, cx| {
-                        (f.keep_history, f.marked) = (*on, true);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            ))
+            .child(div().flex().child(more))
+            .when(self.more, |d| {
+                d.child(row("Database", Input::new(&self.database).into_any_element()))
+                    .child(row("Name", Input::new(&self.name).into_any_element()))
+                    .child(row("Group", Input::new(&self.group).into_any_element()))
+                    .child(row("Color", colors.into_any_element()))
+                    .child(row("Encryption", div().flex().gap_1().children(encrypt).into_any_element()))
+                    .child(trust)
+                    .child(production)
+                    .child(history)
+            })
             .child(row(
                 "",
                 div()
@@ -535,6 +573,7 @@ impl Render for ConnectForm {
                     .gap_2()
                     .child(
                         Button::new("connect")
+                            .icon(Icon::new(IconName::Plug))
                             .label(if self.busy { "Connecting..." } else { "Connect" })
                             .primary()
                             .disabled(self.busy)
@@ -571,7 +610,24 @@ impl Render for ConnectForm {
                         .into_any_element(),
                 ))
             });
-        div().size_full().flex().child(self.saved(cx)).child(div().id("form").flex_1().h_full().overflow_y_scroll().p_8().child(form))
+        let form = form.when(nothing_saved, |d| d.child(row("", div().flex().child(self.import_button(cx)).into_any_element())));
+        let list = (!nothing_saved).then(|| self.saved(cx));
+        div().id("form").size_full().overflow_y_scroll().child(
+            // In the middle, a little above it, as long as there is room.
+            div()
+                .min_h_full()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .items_start()
+                .gap(px(56.0))
+                .px_8()
+                .pt(px(88.0))
+                .pb_8()
+                .children(list)
+                .child(form),
+        )
     }
 }
 

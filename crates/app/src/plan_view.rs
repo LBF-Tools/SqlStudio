@@ -3,8 +3,9 @@
 
 use crate::grid::{clip, rect};
 use crate::picture::{Camera, Picture, READABLE};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use plan::{Difference, Finding, Layout, Node, Plan, Property, Severity, Statement, count};
@@ -354,6 +355,7 @@ impl PlanView {
                     .child(div().text_xs().font_family("Consolas").child(script))
                     .child(
                         Button::new(("index", i))
+                            .icon(Icon::new(IconName::FileCode))
                             .label("Open as a query")
                             .small()
                             .ghost()
@@ -422,6 +424,7 @@ impl PlanView {
         let mut parts = match self.selected {
             Some(i) => {
                 let back = Button::new("back")
+                    .icon(Icon::new(IconName::ChevronLeft))
                     .label("Back to the statement")
                     .small()
                     .ghost()

@@ -3,8 +3,9 @@
 use crate::ask::notice;
 use crate::grid::{Grid, GridEvent, grouped};
 use crate::shared::kept;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
 use gpui_kit::*;
 use meta::Progress;
 use meta::schemas::{Beside, Differs, Place, Schemas, beside, compare_schemas};
@@ -346,7 +347,7 @@ impl Render for SchemasView {
             .child(div().flex_1().min_w_0().px_1().truncate().text_sm().child(format!("{}  →  {}", name(&self.first), name(&self.second))))
             .child(
                 Button::new("schemas-swap")
-                    .label("Swap")
+                    .icon(Icon::new(IconName::ArrowLeftRight)).label("Swap")
                     .small()
                     .ghost()
                     .disabled(busy)
@@ -354,7 +355,7 @@ impl Render for SchemasView {
             )
             .child(
                 Button::new("schemas-script")
-                    .label("Script for the second one...")
+                    .icon(Icon::new(IconName::FileCode)).label("Script for the second one...")
                     .tooltip("Makes what is missing there, changes tables in place, and replaces views, procedures and the like. It is only opened, not run.")
                     .small()
                     .ghost()
@@ -362,10 +363,10 @@ impl Render for SchemasView {
                     .on_click(cx.listener(|v, _, window, cx| v.script(window, cx))),
             )
             .child(if busy {
-                Button::new("schemas-stop").label("Stop").small().outline().on_click(cx.listener(|v, _, _, cx| v.stop(cx)))
+                Button::new("schemas-stop").icon(Icon::new(IconName::Square)).label("Stop").small().outline().on_click(cx.listener(|v, _, _, cx| v.stop(cx)))
             } else {
                 Button::new("schemas-read")
-                    .label("Compare again")
+                    .icon(Icon::new(IconName::RefreshCw)).label("Compare again")
                     .small()
                     .ghost()
                     .on_click(cx.listener(|v, _, window, cx| v.read(window, cx)))

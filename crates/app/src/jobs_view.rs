@@ -3,8 +3,9 @@
 use crate::ask::ask;
 use crate::grid::{Grid, GridEvent, grouped};
 use crate::shared::kept;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use meta::{Agent, Job, JobDetails, JobOutcome, Server, history_rows, job_rows, step_rows};
@@ -336,6 +337,7 @@ impl JobsView {
             .child(
                 div().debug_selector(|| "job-start".into()).child(
                     Button::new("job-start")
+                        .icon(Icon::new(if runs { IconName::Square } else { IconName::Play }))
                         .label(if runs { "Stop job..." } else { "Start job..." })
                         .small()
                         .ghost()
@@ -408,6 +410,7 @@ impl Render for JobsView {
             .child(div().flex_1().px_1().text_sm().child("Jobs of SQL Server Agent"))
             .child(
                 Button::new("jobs-read")
+                    .icon(Icon::new(IconName::RefreshCw))
                     .label("Read again")
                     .tooltip("Read again (F5)")
                     .small()

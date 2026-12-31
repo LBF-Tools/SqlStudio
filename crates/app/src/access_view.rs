@@ -6,8 +6,9 @@ use crate::grid::{Grid, GridEvent, grouped};
 use crate::picker::{self, Item};
 use crate::prompt::{self, Field};
 use crate::shared::kept;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
 use gpui_kit::*;
 use meta::access::{AccessChange, Give, Permission, Principal, Securable, permission_rows, principal_rows};
 use meta::{Kind, Server};
@@ -539,7 +540,22 @@ impl AccessView {
             return line("Choose somebody to see their roles and permissions.".into()).into_any_element();
         };
         let busy = self.changing || self.reading;
-        let button = |id: &'static str, label: &'static str| Button::new(id).label(label).small().ghost().disabled(busy);
+        let button = |id: &'static str, label: &'static str| {
+            Button::new(id)
+                .icon(Icon::new(match id {
+                    "access-password" => IconName::KeyRound,
+                    "access-reconnect" => IconName::Link,
+                    "access-remove" | "access-back" => IconName::Close,
+                    "access-give" => IconName::ShieldCheck,
+                    "access-read" => IconName::RefreshCw,
+                    "access-enable" => IconName::CircleCheck,
+                    _ => IconName::Plus,
+                }))
+                .label(label)
+                .small()
+                .ghost()
+                .disabled(busy)
+        };
         let mut actions: Vec<Button> = vec![];
         if self.is_server() && !p.is_role && !p.fixed {
             if p.kind == "SQL login" {
@@ -671,7 +687,22 @@ impl Render for AccessView {
         } else {
             format!("Users and roles of {}", self.database.as_deref().unwrap_or(""))
         };
-        let button = |id: &'static str, label: &'static str| Button::new(id).label(label).small().ghost().disabled(busy);
+        let button = |id: &'static str, label: &'static str| {
+            Button::new(id)
+                .icon(Icon::new(match id {
+                    "access-password" => IconName::KeyRound,
+                    "access-reconnect" => IconName::Link,
+                    "access-remove" | "access-back" => IconName::Close,
+                    "access-give" => IconName::ShieldCheck,
+                    "access-read" => IconName::RefreshCw,
+                    "access-enable" => IconName::CircleCheck,
+                    _ => IconName::Plus,
+                }))
+                .label(label)
+                .small()
+                .ghost()
+                .disabled(busy)
+        };
         let bar = div()
             .flex()
             .flex_none()

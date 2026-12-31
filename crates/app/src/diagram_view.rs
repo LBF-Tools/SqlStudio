@@ -3,9 +3,10 @@
 
 use crate::grid::{clip, grouped, rect};
 use crate::picture::{Camera, Picture, READABLE};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::*;
 use meta::diagram::{Card, Diagram, HEAD, Line, ROW, Shown, Tables, WIDTH};
 use meta::{Catalog, Kind, Object, Server};
@@ -355,7 +356,14 @@ impl DiagramView {
             .children(columns.map(|(name, s)| choice(name, self.shown == s).on_click(cx.listener(move |v, _, _, cx| v.set_shown(s, cx)))))
             .child(div().flex_1())
             .child(div().w(px(170.0)).child(Input::new(&self.find).small()))
-            .child(Button::new("diagram-save").label("Save as SVG...").small().ghost().on_click(cx.listener(|v, _, _, cx| v.save(cx))))
+            .child(
+                Button::new("diagram-save")
+                    .icon(Icon::new(IconName::Download))
+                    .label("Save as SVG...")
+                    .small()
+                    .ghost()
+                    .on_click(cx.listener(|v, _, _, cx| v.save(cx))),
+            )
     }
 
     fn about(&self, i: usize, cx: &mut Context<Self>) -> Div {
@@ -374,6 +382,7 @@ impl DiagramView {
             .child(div().flex_1().min_w_0().max_h(px(60.0)).overflow_hidden().text_color(cx.theme().muted_foreground).child(self.words(i)))
             .child(
                 Button::new("diagram-around")
+                    .icon(Icon::new(IconName::Search))
                     .label("Only around it")
                     .small()
                     .ghost()
@@ -382,6 +391,7 @@ impl DiagramView {
             )
             .children(object.map(|o| {
                 Button::new("diagram-script")
+                    .icon(Icon::new(IconName::FileCode))
                     .label("Script")
                     .small()
                     .ghost()

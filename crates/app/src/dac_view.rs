@@ -4,10 +4,11 @@
 use crate::ask::notice;
 use crate::backup::{Place, Running};
 use crate::shared::Shared;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::radio::Radio;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::*;
 use meta::dac::{self, Dac, DacProgress, find_tool};
 use std::io::Write;
@@ -331,16 +332,24 @@ impl Render for DacForm {
             }),
             _ => None,
         };
-        let stop = busy.then(|| Button::new("dac-stop").label("Stop").outline().on_click(cx.listener(|f, _, _, cx| f.stop(cx))));
+        let stop = busy.then(|| {
+            Button::new("dac-stop")
+                .icon(Icon::new(IconName::Square))
+                .label("Stop")
+                .outline()
+                .on_click(cx.listener(|f, _, _, cx| f.stop(cx)))
+        });
         let missing = self.tool.is_none();
         let go = if missing {
             Button::new("dac-get")
+                .icon(Icon::new(IconName::Download))
                 .label("Download SqlPackage")
                 .primary()
                 .disabled(busy)
                 .on_click(cx.listener(|f, _, window, cx| f.get_tool(window, cx)))
         } else {
             Button::new("dac-go")
+                .icon(Icon::new(IconName::Folder))
                 .label("Choose a file...")
                 .primary()
                 .disabled(busy)
@@ -363,7 +372,7 @@ impl Render for DacForm {
                          By downloading it you accept Microsoft's licence terms. It goes into the folder of this app and nowhere else."
                             .into(),
                     ))
-                    .child(div().flex().child(Button::new("dac-licence").label("Read the terms").small().link().on_click(|_, _, cx| cx.open_url(LICENCE))))
+                    .child(div().flex().child(Button::new("dac-licence").icon(Icon::new(IconName::ScrollText)).label("Read the terms").small().link().on_click(|_, _, cx| cx.open_url(LICENCE))))
             }))
             .children(self.error.clone().map(|e| div().text_sm().text_color(danger).child(e)))
             .child(

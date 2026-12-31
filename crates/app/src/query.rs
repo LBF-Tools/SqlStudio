@@ -24,10 +24,12 @@ use crate::sqlcmd::{self, Other};
 use crate::statistics::{Cost, Costs};
 use crate::store_view::{StoreEvent, StoreView};
 use crate::trace_view::{TraceView, TraceViewEvent};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{Editor, EditorState, Enter, InputEvent, Position, Rope, RopeExt as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
 use gpui_kit::*;
 use local::{Entry, Script as File};
 use meta::{Definition, Mistake, Object, Server, Signature, World, definition, expand_star, signature};
@@ -2172,13 +2174,13 @@ impl QueryTab {
     }
 
     fn pane_button(&self, pane: Pane, label: String, cx: &mut Context<Self>) -> Button {
-        let id = match pane {
-            Pane::Results => "results",
-            Pane::Messages => "messages",
-            Pane::Plan => "plan",
-            Pane::Statistics => "statistics",
+        let (id, icon) = match pane {
+            Pane::Results => ("results", IconName::Rows3),
+            Pane::Messages => ("messages", if self.errors > 0 { IconName::CircleAlert } else { IconName::MessageSquareText }),
+            Pane::Plan => ("plan", IconName::Workflow),
+            Pane::Statistics => ("statistics", IconName::Timer),
         };
-        let b = Button::new(id).label(label).small().on_click(cx.listener(move |t, _, _, cx| {
+        let b = Button::new(id).icon(Icon::new(icon)).label(label).small().on_click(cx.listener(move |t, _, _, cx| {
             t.show(pane);
             cx.notify();
         }));
@@ -2419,7 +2421,23 @@ impl Render for QueryTab {
                     let n = v.read(cx).len();
                     self.pane_button(Pane::Plan, if n > 1 { format!("Plan ({n})") } else { "Plan".into() }, cx)
                 }))
-                .children(self.cost_grid.is_some().then(|| self.pane_button(Pane::Statistics, "Statistics".into(), cx)));
+                .children(self.cost_grid.is_some().then(|| self.pane_button(Pane::Statistics, "Statistics".into(), cx)))
+                .child(div().flex_1())
+                .children((self.pane == Pane::Results && !self.grids.is_empty()).then(|| {
+                    let find = Button::new("find-results").icon(Icon::new(IconName::Search)).accessibility_label("Find in the results");
+                    let find = find.tooltip("Find in the results (Ctrl+F)").small().ghost().on_click(cx.listener(|t, _, window, cx| {
+                        t.pass_to_grid(&FindInResults, window, cx);
+                    }));
+                    let export =
+                        Button::new("export").icon(Icon::new(IconName::Download)).label("Export").small().ghost().dropdown_caret(true);
+                    div().flex().gap_1().child(find).child(export.dropdown_menu(|menu, _, _| {
+                        menu.menu("Excel...", Box::new(ExportExcel))
+                            .menu("CSV...", Box::new(ExportCsv))
+                            .menu("JSON...", Box::new(ExportJson))
+                            .separator()
+                            .menu("Compare with another result...", Box::new(CompareResults))
+                    }))
+                }));
             let content = match (self.pane, &self.plan_view) {
                 (Pane::Statistics, _) => self.cost_grid.as_ref().map_or_else(|| self.messages(cx), |g| kept(g, window)),
                 (Pane::Results, _) => self.results(window, cx),

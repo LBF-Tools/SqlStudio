@@ -30,6 +30,7 @@ pub fn apply(cx: &mut App) {
     let (blue, yellow, green, red, purple) = (color(0x5C_C8FF), color(0xFF_FF00), color(0x3F_F23F), color(0xFF_7B7B), color(0xE0_A0FF));
     Theme::update(cx, |t| {
         t.mode = ThemeMode::Dark;
+        std::sync::Arc::make_mut(&mut t.highlight_theme).style.editor_background = Some(black);
         let c = &mut t.colors;
         for back in [
             &mut c.background,

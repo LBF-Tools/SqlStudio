@@ -22,6 +22,7 @@ mod grid;
 mod highlight;
 mod import;
 mod jobs_view;
+mod look;
 mod picker;
 mod picture;
 mod plan_view;
@@ -40,7 +41,7 @@ mod update;
 mod viewer;
 mod workspace;
 
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 use session::Engine;
 use shared::Shared;
@@ -102,33 +103,81 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     let theme = Shared::settings(cx).theme;
     let mode = if theme == local::Theme::Light { ThemeMode::Light } else { ThemeMode::Dark };
     Theme::change(mode, window, cx);
+    look::apply(mode, cx);
     if theme == local::Theme::Contrast || contrast::windows_wants_it() {
         contrast::apply(cx);
     }
 }
 
-// Pictures the UI kit draws in its own buttons and menus.
+// Pictures in our own buttons and in those of the UI kit. Only these are in the program.
 gpui_kit::assets::icon_assets!(
     Icons,
     [
+        Activity,
+        Archive,
+        ArchiveRestore,
+        ArrowLeftRight,
+        Binary,
+        CalendarClock,
         CaseSensitive,
         Check,
         ChevronDown,
         ChevronLeft,
         ChevronRight,
         ChevronUp,
+        CircleAlert,
         CircleCheck,
         CircleX,
+        Clock,
         Close,
+        Columns3,
+        Database,
+        Download,
+        Ellipsis,
         Eye,
         EyeOff,
+        FileCode,
+        Folder,
         Info,
+        KeyRound,
+        Link,
+        ListOrdered,
         Loader,
         LoaderCircle,
+        Lock,
+        MessageSquareText,
+        Moon,
+        Plug,
+        Plus,
+        Radio,
+        RefreshCw,
         Replace,
+        Route,
+        Rows3,
+        ScrollText,
         Search,
+        Server,
+        Settings,
+        Shapes,
+        ShieldCheck,
+        Square,
+        SquareFunction,
+        Play,
+        Sun,
+        Table2,
+        Timer,
         TriangleAlert,
-        WholeWord
+        Undo2,
+        Upload,
+        Users,
+        WandSparkles,
+        WholeWord,
+        WindowClose,
+        WindowMaximize,
+        WindowMinimize,
+        WindowRestore,
+        Workflow,
+        Zap
     ]
 );
 
@@ -168,7 +217,8 @@ fn main() {
         .detach();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.0), px(820.0)), cx))),
-            titlebar: Some(TitlebarOptions { title: Some(APP_NAME.into()), ..Default::default() }),
+            // The app draws it, with the menu and the search in it.
+            titlebar: Some(TitlebarOptions { title: Some(APP_NAME.into()), ..TitleBar::title_bar_options() }),
             window_min_size: Some(size(px(640.0), px(400.0))),
             ..Default::default()
         };

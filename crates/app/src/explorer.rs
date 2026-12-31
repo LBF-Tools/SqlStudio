@@ -11,10 +11,11 @@ use crate::generate;
 use crate::grid::grouped;
 use crate::picker::{self, Item};
 use crate::shared::{Shared, with_field};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use meta::{Catalog, Database, Details, Hit, How, IndexKind, Kind, Object, Server, World, quote};
@@ -24,7 +25,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-const ROW: f32 = 22.0;
+pub const ROW: f32 = 26.0;
 /// More results than anyone reads.
 const MOST_HITS: usize = 500;
 const TOP: u32 = 1000;
@@ -778,6 +779,10 @@ impl Explorer {
 
     // ---- What rows show ---------------------------------------------------------------
 
+    pub fn has_servers(&self) -> bool {
+        !self.servers.is_empty()
+    }
+
     /// A short sign for the kind, the text, and more in grey.
     fn shown(&self, node: &Node) -> (&'static str, SharedString, SharedString) {
         let count = |n: usize| SharedString::from(format!("({})", grouped(n as u64)));
@@ -845,66 +850,6 @@ impl Explorer {
             Node::Group(p, id, _) | Node::Part(p, id, _, _) => (p.clone(), self.catalog(p)?.object(*id).cloned()),
             _ => return None,
         })
-    }
-
-    fn menu(&self, menu: PopupMenu) -> PopupMenu {
-        let menu = menu.action_context(self.focus.clone());
-        let Some(node) = &self.selected else { return menu };
-        if let Node::Server(_) = node {
-            return menu
-                .menu("Activity", Box::new(ShowActivity))
-                .menu("Jobs of SQL Server Agent", Box::new(ShowJobs))
-                .menu("Watch its queries", Box::new(ShowTrace))
-                .menu("Logins and server roles", Box::new(ShowLogins))
-                .menu("Restore a database...", Box::new(RestoreBackup))
-                .menu("Database files (DACPAC, BACPAC)...", Box::new(DatabaseFiles))
-                .separator()
-                .menu("Refresh", Box::new(RefreshExplorer))
-                .menu("Remove from the list", Box::new(Disconnect));
-        }
-        let Some((_, object)) = self.target() else { return menu.menu("Refresh", Box::new(RefreshExplorer)) };
-        let mut menu = menu;
-        if let Some(o) = object {
-            let rows = matches!(o.kind, Kind::Table | Kind::View);
-            if rows {
-                menu = menu.menu("Select top 1000 rows", Box::new(SelectTop));
-                if o.kind == Kind::Table {
-                    menu = menu.menu("Edit rows...", Box::new(EditRows)).menu("Design...", Box::new(DesignTable));
-                    menu = menu.menu("Diagram", Box::new(ShowDiagram));
-                    menu = menu.menu("Import a text file (CSV)...", Box::new(ImportFile));
-                }
-                menu = menu.separator();
-            }
-            if o.kind.is_module() {
-                menu = menu.menu("Modify (script as ALTER)", Box::new(ScriptAlter));
-            }
-            menu = menu.menu("Script as CREATE", Box::new(ScriptCreate)).menu("Script as DROP", Box::new(ScriptDrop));
-            if rows {
-                menu = menu
-                    .menu("Script as SELECT", Box::new(ScriptSelect))
-                    .menu("Script as INSERT", Box::new(ScriptInsert))
-                    .menu("Script as UPDATE", Box::new(ScriptUpdate))
-                    .menu("Script as DELETE", Box::new(ScriptDelete));
-            }
-            if matches!(o.kind, Kind::Procedure | Kind::ScalarFunction | Kind::TableFunction) {
-                menu = menu.menu("Script as EXEC", Box::new(ScriptExecute));
-            }
-            menu = menu.separator().menu("Copy name", Box::new(CopyName));
-        } else {
-            menu = menu.menu("New query", Box::new(QueryHere)).menu("Script many objects...", Box::new(GenerateScripts)).separator();
-            if let Some(Node::Database(_) | Node::Folder(_, Folder::Tables)) = &self.selected {
-                menu = menu.menu("Diagram", Box::new(ShowDiagram));
-                menu = menu.menu("New table...", Box::new(NewTable)).menu("Import a text file (CSV)...", Box::new(ImportFile));
-            }
-            if let Some(Node::Database(_)) = &self.selected {
-                menu = menu.menu("Queries that took the most time", Box::new(TopQueries));
-                menu = menu.menu("Compare with another database...", Box::new(CompareSchemas));
-                menu = menu.menu("Users, roles and permissions", Box::new(ShowUsers)).separator();
-                menu = menu.menu("Back up...", Box::new(BackUp)).menu("Restore...", Box::new(RestoreBackup));
-                menu = menu.menu("Database files (DACPAC, BACPAC)...", Box::new(DatabaseFiles)).separator();
-            }
-        }
-        menu.menu("Refresh", Box::new(RefreshExplorer))
     }
 
     // ---- Commands ----------------------------------------------------------------------
@@ -1256,7 +1201,7 @@ impl Explorer {
             Some(_) => (self.node_at(i)?, 0),
             None => self.rows.get(i).map(|r| (r.node.clone(), r.depth))?,
         };
-        let (sign, mut name, mut more) = self.shown(&node);
+        let (_, mut name, mut more) = self.shown(&node);
         if let Some((p, h)) = self.hits.as_ref().and_then(|h| h.get(i)) {
             more = p.1.to_string().into();
             if let (Some(c), Some(o)) = (h.column, self.catalog(p).and_then(|c| c.objects().get(h.object as usize)))
@@ -1272,10 +1217,11 @@ impl Explorer {
         let closed = matches!(&node, Node::Database(p) if self.database(p).is_some_and(|d| d.closed.is_some()));
         let selected = if self.hits.is_some() { self.selected_hit == i } else { self.selected.as_ref() == Some(&node) };
         let arrow = match (self.hits.is_none() && self.can_open(&node), self.expanded.contains(&node)) {
-            (false, _) => "",
-            (_, true) => "\u{25BE}",
-            (_, false) => "\u{25B8}",
+            (false, _) => None,
+            (_, true) => Some(IconName::ChevronDown),
+            (_, false) => Some(IconName::ChevronRight),
         };
+        let picture = self.picture(&node, cx);
         let color = match &node {
             Node::Note(_, true) => danger,
             Node::Note(..) => muted,
@@ -1310,8 +1256,11 @@ impl Explorer {
             .text_color(color)
             .hover(|s| s.bg(hover))
             .when(selected, |d| d.bg(pick))
-            .child(div().flex_none().w(px(12.0)).text_xs().text_color(muted).child(arrow))
-            .when(!sign.is_empty(), |d| d.child(div().flex_none().w(px(18.0)).text_size(px(10.0)).text_color(muted).child(sign)))
+            .child(div().flex_none().w(px(14.0)).text_color(muted).children(arrow.map(|a| Icon::new(a).xsmall())))
+            .children(picture.map(|(icon, color)| {
+                let color = if closed { muted } else { color };
+                div().flex_none().w(px(18.0)).text_color(color).child(Icon::new(icon).xsmall())
+            }))
             .child(div().flex_initial().min_w_0().truncate().child(name))
             .child(div().flex_1().min_w(px(20.0)).truncate().text_xs().text_color(muted).child(more))
             .on_mouse_down(
@@ -1326,7 +1275,7 @@ impl Explorer {
                 window.focus(&e.focus, cx);
                 (e.selected, e.selected_hit) = (Some(a.clone()), i);
                 // The arrow opens at once, the name with a double click.
-                let on_arrow = c.position().x - e.scroll_left() < px(6.0 + f32::from(depth) * 14.0 + 14.0);
+                let on_arrow = c.position().x - e.scroll_left() < px(6.0 + f32::from(depth) * 14.0 + 16.0);
                 if c.click_count() == 2 || on_arrow && c.click_count() == 1 {
                     e.open_selected(window, cx);
                 }
@@ -1338,10 +1287,132 @@ impl Explorer {
         })
     }
 
+    /// What stands before a name. Each kind has a color of its own, so that one finds
+    /// it without reading.
+    fn picture(&self, node: &Node, cx: &App) -> Option<(IconName, Hsla)> {
+        let t = cx.theme();
+        let of_folder = |f: Folder| match f {
+            Folder::Tables => (IconName::Table2, t.blue),
+            Folder::Views => (IconName::Eye, t.cyan),
+            Folder::Procedures => (IconName::ScrollText, t.magenta),
+            Folder::Functions => (IconName::SquareFunction, t.yellow),
+            Folder::Types => (IconName::Shapes, t.green),
+            Folder::Sequences => (IconName::ListOrdered, t.green),
+            Folder::Synonyms => (IconName::Link, t.muted_foreground),
+            Folder::Triggers => (IconName::Zap, t.warning),
+            Folder::Clr => (IconName::Binary, t.muted_foreground),
+        };
+        Some(match node {
+            Node::Server(id) => {
+                let p = &self.known(*id)?.login.profile;
+                (IconName::Server, if p.production { t.danger } else { p.color.map_or(t.primary, |c| crate::connect::shade(c, cx)) })
+            }
+            Node::SystemDatabases(_) => (IconName::Folder, t.muted_foreground),
+            Node::Database(_) => (IconName::Database, t.yellow),
+            Node::Folder(_, f) => (of_folder(*f).0, t.muted_foreground),
+            Node::Object(_, _, Kind::Trigger) => of_folder(Folder::Triggers),
+            Node::Object(_, _, k) => of_folder(Folder::ALL.iter().find(|f| f.2.contains(k))?.0),
+            Node::Group(_, _, g) => {
+                let icon = match g {
+                    Group::Columns => IconName::Columns3,
+                    Group::Keys => IconName::KeyRound,
+                    Group::Constraints => IconName::ShieldCheck,
+                    Group::Indexes => IconName::ListOrdered,
+                    Group::Triggers => IconName::Zap,
+                };
+                (icon, t.muted_foreground)
+            }
+            Node::Part(..) | Node::Note(..) => return None,
+        })
+    }
+
     /// Where the list starts in the window.
     fn scroll_left(&self) -> Pixels {
         self.scroll.0.borrow().base_handle.bounds().origin.x
     }
+}
+
+/// What one can do with a row of the tree. What is used most comes first and has a
+/// picture; the scripts are behind one line.
+fn menu_of(
+    node: Option<Node>,
+    target: Option<Option<Object>>,
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(node) = node else { return menu };
+    if let Node::Server(_) = node {
+        return menu
+            .menu_with_icon("Activity", IconName::Activity, Box::new(ShowActivity))
+            .menu_with_icon("Watch its queries", IconName::Radio, Box::new(ShowTrace))
+            .menu_with_icon("Jobs of SQL Server Agent", IconName::CalendarClock, Box::new(ShowJobs))
+            .menu_with_icon("Logins and server roles", IconName::Users, Box::new(ShowLogins))
+            .separator()
+            .menu("Restore a database...", Box::new(RestoreBackup))
+            .menu("Database files (DACPAC, BACPAC)...", Box::new(DatabaseFiles))
+            .separator()
+            .menu_with_icon("Refresh", IconName::RefreshCw, Box::new(RefreshExplorer))
+            .menu_with_icon("Remove from the list", IconName::Close, Box::new(Disconnect));
+    }
+    let Some(object) = target else { return menu.menu_with_icon("Refresh", IconName::RefreshCw, Box::new(RefreshExplorer)) };
+    let mut menu = menu;
+    if let Some(o) = object {
+        let kind = o.kind;
+        let rows = matches!(kind, Kind::Table | Kind::View);
+        if rows {
+            menu = menu.menu_with_icon("Select top 1000 rows", IconName::Play, Box::new(SelectTop));
+        }
+        if kind == Kind::Table {
+            menu = menu
+                .menu_with_icon("Edit rows...", IconName::Rows3, Box::new(EditRows))
+                .menu_with_icon("Design...", IconName::Columns3, Box::new(DesignTable))
+                .menu_with_icon("Diagram", IconName::Workflow, Box::new(ShowDiagram))
+                .menu_with_icon("Import a text file (CSV)...", IconName::Upload, Box::new(ImportFile));
+        }
+        if kind.is_module() {
+            menu = menu.menu_with_icon("Change (script as ALTER)", IconName::FileCode, Box::new(ScriptAlter));
+        }
+        let runs = matches!(kind, Kind::Procedure | Kind::ScalarFunction | Kind::TableFunction);
+        if runs {
+            menu = menu.menu_with_icon("Run (script as EXEC)", IconName::Play, Box::new(ScriptExecute));
+        }
+        menu = menu.separator().submenu_with_icon(Some(Icon::new(IconName::FileCode)), "Script as", window, cx, move |menu, _, _| {
+            let menu = menu.menu("CREATE", Box::new(ScriptCreate)).menu("DROP", Box::new(ScriptDrop));
+            if !rows {
+                return menu;
+            }
+            menu.separator()
+                .menu("SELECT", Box::new(ScriptSelect))
+                .menu("INSERT", Box::new(ScriptInsert))
+                .menu("UPDATE", Box::new(ScriptUpdate))
+                .menu("DELETE", Box::new(ScriptDelete))
+        });
+        menu = menu.menu("Copy name", Box::new(CopyName));
+    } else {
+        menu = menu.menu_with_icon("New query", IconName::Plus, Box::new(QueryHere));
+        if let Node::Database(_) | Node::Folder(_, Folder::Tables) = &node {
+            menu = menu
+                .menu_with_icon("New table...", IconName::Table2, Box::new(NewTable))
+                .menu_with_icon("Diagram", IconName::Workflow, Box::new(ShowDiagram))
+                .menu_with_icon("Import a text file (CSV)...", IconName::Upload, Box::new(ImportFile));
+        }
+        menu = menu.menu_with_icon("Script many objects...", IconName::FileCode, Box::new(GenerateScripts)).separator();
+        if let Node::Database(_) = &node {
+            menu = menu
+                .menu_with_icon("Queries that took the most time", IconName::Timer, Box::new(TopQueries))
+                .menu_with_icon("Users, roles and permissions", IconName::Users, Box::new(ShowUsers))
+                .menu_with_icon("Compare with another database...", IconName::ArrowLeftRight, Box::new(CompareSchemas))
+                .separator()
+                .submenu_with_icon(Some(Icon::new(IconName::Archive)), "Back up and restore", window, cx, |menu, _, _| {
+                    menu.menu("Back up...", Box::new(BackUp))
+                        .menu("Restore...", Box::new(RestoreBackup))
+                        .menu("Database files (DACPAC, BACPAC)...", Box::new(DatabaseFiles))
+                })
+                .separator();
+        }
+    }
+    menu.menu_with_icon("Refresh", IconName::RefreshCw, Box::new(RefreshExplorer))
 }
 
 /// What to write about an object.
@@ -1485,6 +1556,22 @@ impl Render for Explorer {
                 .child(choice("Functions", Only::Folder(Folder::Functions), cx))
                 .child(choice("Columns", Only::Columns, cx))
         });
+        let act = |id: &'static str, icon: IconName, tip: &'static str, action: fn() -> Box<dyn Action>| {
+            Button::new(id).icon(Icon::new(icon)).accessibility_label(tip).tooltip(tip).xsmall().ghost().on_click(cx.listener(
+                move |e, _, window, cx| {
+                    window.focus(&e.focus, cx);
+                    window.dispatch_action(action(), cx);
+                },
+            ))
+        };
+        let head = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pb_2()
+            .child(div().flex_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("SERVERS"))
+            .child(act("tree-refresh", IconName::RefreshCw, "Read everything again (F5)", || Box::new(RefreshExplorer)))
+            .child(act("tree-connect", IconName::Plus, "Connect to a server (Ctrl+Shift+N)", || Box::new(NewConnection)));
         let empty = if self.servers.is_empty() {
             Some("Servers appear here when a tab connects.")
         } else if self.hits.is_some() && count == 0 {
@@ -1498,7 +1585,15 @@ impl Render for Explorer {
             .flex_col()
             .border_r_1()
             .border_color(border)
-            .child(div().flex_none().p_2().border_b_1().border_color(border).child(Input::new(&self.search).small()).children(choices))
+            .bg(cx.theme().sidebar)
+            .child(
+                div()
+                    .flex_none()
+                    .p_2()
+                    .child(head)
+                    .child(Input::new(&self.search).small().prefix(Icon::new(IconName::Search).xsmall().text_color(muted)))
+                    .children(choices),
+            )
             .children(empty.map(|t| div().p_3().text_color(muted).child(t)))
             .child(
                 div()
@@ -1512,9 +1607,11 @@ impl Render for Explorer {
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(|e, k: &KeyDownEvent, window, cx| e.key(k, window, cx)))
                     .child(list)
-                    .context_menu(move |menu, _, cx| match me.upgrade() {
-                        Some(e) => e.read(cx).menu(menu),
-                        None => menu,
+                    .context_menu(move |menu, window, cx| {
+                        let Some(e) = me.upgrade() else { return menu };
+                        let e = e.read(cx);
+                        let (focus, node, target) = (e.focus.clone(), e.selected.clone(), e.target().map(|t| t.1));
+                        menu_of(node, target, menu.action_context(focus), window, cx)
                     }),
             )
     }

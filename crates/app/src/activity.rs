@@ -3,9 +3,10 @@
 
 use crate::ask::ask;
 use crate::grid::{Grid, GridEvent};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use meta::{Activity, Server, Session, SessionText, Show, session_rows};
@@ -381,23 +382,31 @@ impl ActivityView {
             .child(
                 Button::new("open-plan")
                     .debug_selector(|| "open-plan".into())
+                    .icon(Icon::new(IconName::Workflow))
                     .label("Its plan so far")
                     .small()
                     .ghost()
                     .disabled(s.elapsed_ms.is_none())
                     .on_click(cx.listener(|a, _, window, cx| a.open_plan(window, cx))),
             )
-            .child(Button::new("open-sql").label("Open as a query").small().ghost().disabled(!has_text).on_click(cx.listener(
-                |a, _, _, cx| {
-                    // What was sent has the values in it.
-                    if let Some(d) = &a.detail {
-                        cx.emit(ActivityEvent::Open(d.sent.clone().unwrap_or_else(|| d.text.clone())));
-                    }
-                },
-            )))
+            .child(
+                Button::new("open-sql")
+                    .icon(Icon::new(IconName::FileCode))
+                    .label("Open as a query")
+                    .small()
+                    .ghost()
+                    .disabled(!has_text)
+                    .on_click(cx.listener(|a, _, _, cx| {
+                        // What was sent has the values in it.
+                        if let Some(d) = &a.detail {
+                            cx.emit(ActivityEvent::Open(d.sent.clone().unwrap_or_else(|| d.text.clone())));
+                        }
+                    })),
+            )
             .child(
                 Button::new("end-session")
                     .debug_selector(|| "end-session".into())
+                    .icon(Icon::new(IconName::Close))
                     .label("End session...")
                     .small()
                     .danger()
@@ -467,12 +476,13 @@ impl Render for ActivityView {
             .child(choice("All sessions", Show::All, cx))
             .child(div().flex_1())
             .child({
-                let b = Button::new("automatic").label("Every 5 seconds").small().aria_selected(automatic);
+                let b = Button::new("automatic").icon(Icon::new(IconName::Timer)).label("Every 5 seconds").small().aria_selected(automatic);
                 let b = if automatic { b.secondary() } else { b.ghost() };
                 b.on_click(cx.listener(move |a, _, window, cx| a.set_automatic(!automatic, window, cx)))
             })
             .child(
                 Button::new("read-again")
+                    .icon(Icon::new(IconName::RefreshCw))
                     .label("Read again")
                     .tooltip("Read again (F5)")
                     .small()

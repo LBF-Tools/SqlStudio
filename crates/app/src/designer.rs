@@ -2,10 +2,11 @@
 //! shown, and the table is always changed in place. See `meta::Design`.
 
 use crate::ask::ask;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use meta::{CheckPart, Design, Details, Field, ForeignPart, IndexPart, Server, Steps, quote};
@@ -63,6 +64,10 @@ pub enum Section {
 
 /// What stands above a field, its width (0 for the rest of the line), and a hint.
 type Head = (&'static str, f32, &'static str);
+
+/// Widths of the first columns, for the headings and for what is below them.
+const NAME: f32 = 200.0;
+const TYPE: f32 = 150.0;
 
 impl Section {
     const ALL: [Self; 4] = [Self::Columns, Self::Indexes, Self::ForeignKeys, Self::Checks];
@@ -505,10 +510,12 @@ impl Designer {
                     window.close_dialog(cx);
                     let _ = apply_me.update(cx, |d, cx| d.apply(all.clone(), window, cx));
                 });
-            let open = Button::new("design-open").label("Open as a query").ghost().on_click(move |_, window, cx| {
-                window.close_dialog(cx);
-                let _ = open_me.update(cx, |_, cx| cx.emit(DesignEvent::Open(script.clone())));
-            });
+            let open = Button::new("design-open").icon(Icon::new(IconName::FileCode)).label("Open as a query").ghost().on_click(
+                move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let _ = open_me.update(cx, |_, cx| cx.emit(DesignEvent::Open(script.clone())));
+                },
+            );
             let cancel = Button::new("design-cancel").label("Cancel").outline().on_click(|_, window, cx| window.close_dialog(cx));
             let place = div().when(production, |p| p.text_color(danger).font_weight(FontWeight::BOLD)).child(if production {
                 format!("PRODUCTION: {place}")
@@ -620,8 +627,8 @@ impl Designer {
                     },
                     cx,
                 ))
-                .child(div().w(px(220.0)).child(field(&l.name, true)))
-                .child(div().w(px(180.0)).child(field(&l.type_name, !l.computed)))
+                .child(div().flex_none().w(px(NAME)).child(field(&l.name, true)))
+                .child(div().flex_none().w(px(TYPE)).child(field(&l.type_name, !l.computed)))
                 .child(tick("null", l.nullable, !l.key && !l.identity && !l.computed, |l, on| l.nullable = on, cx))
                 .child(tick(
                     "numbered",
@@ -645,15 +652,22 @@ impl Designer {
                     },
                     cx,
                 ))
-                .child(div().flex_1().min_w(px(120.0)).child(field(&l.text, !l.identity).font_family("Consolas")))
-                .child(Button::new(("delete-column", i)).label("Delete").xsmall().ghost().disabled(busy).on_click(cx.listener(
-                    move |d, _, _, cx| {
-                        if i < d.lines.len() {
-                            d.lines.remove(i);
-                            d.touched(cx);
-                        }
-                    },
-                )))
+                .child(div().flex_1().min_w(px(60.0)).child(field(&l.text, !l.identity).font_family("Consolas")))
+                .child(
+                    Button::new(("delete-column", i))
+                        .icon(Icon::new(IconName::Close))
+                        .accessibility_label("Delete this column")
+                        .tooltip("Delete this column")
+                        .xsmall()
+                        .ghost()
+                        .disabled(busy)
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            if i < d.lines.len() {
+                                d.lines.remove(i);
+                                d.touched(cx);
+                            }
+                        })),
+                )
                 .into_any_element(),
         )
     }
@@ -678,8 +692,14 @@ impl Designer {
                 d.touched(cx);
             })))
         });
-        let delete =
-            Button::new(("delete-part", i)).label("Delete").xsmall().ghost().disabled(busy).on_click(cx.listener(move |d, _, _, cx| {
+        let delete = Button::new(("delete-part", i))
+            .icon(Icon::new(IconName::Close))
+            .accessibility_label("Delete this one")
+            .tooltip("Delete this one")
+            .xsmall()
+            .ghost()
+            .disabled(busy)
+            .on_click(cx.listener(move |d, _, _, cx| {
                 if i < d.parts_of(section).len() {
                     d.parts_mut(section).remove(i);
                     d.touched(cx);
@@ -754,6 +774,7 @@ impl Render for Designer {
             .child(div().flex_1())
             .child(
                 Button::new("design-discard")
+                    .icon(Icon::new(IconName::Undo2))
                     .label("Discard")
                     .small()
                     .ghost()
@@ -762,6 +783,7 @@ impl Render for Designer {
             )
             .child(
                 Button::new("design-preview")
+                    .icon(Icon::new(IconName::Check))
                     .label("Preview and apply...")
                     .small()
                     .primary()
@@ -783,12 +805,13 @@ impl Render for Designer {
                 .children(section.heads().iter().map(|(t, w, _)| if *w > 0.0 { title(t, *w) } else { div().flex_1().child(*t) }))
         } else {
             head.child(tick("Key"))
-                .child(title("Name", 220.0))
-                .child(title("Type", 180.0))
+                .child(title("Name", NAME))
+                .child(title("Type", TYPE))
                 .child(tick("NULL"))
                 .child(tick("Numbered"))
                 .child(tick("Computed"))
-                .child(div().flex_1().child("Default, or the formula"))
+                .child(div().flex_1().min_w(px(60.0)).truncate().child("Default, or the formula"))
+                .child(title("", 24.0))
         };
         let count = if section == Section::Columns { self.lines.len() } else { self.parts_of(section).len() };
         let list = uniform_list(
@@ -822,6 +845,7 @@ impl Render for Designer {
                         .border_color(border)
                         .child(
                             Button::new("add-column")
+                                .icon(Icon::new(IconName::Plus))
                                 .label(section.add())
                                 .small()
                                 .outline()

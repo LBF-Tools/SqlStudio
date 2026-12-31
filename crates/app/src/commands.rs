@@ -309,7 +309,46 @@ pub const COMMANDS: &[Command] = commands! {
     }
 };
 
-const MENUS: [&str; 8] = ["File", "Edit", "Query", "Results", "Rows", "Objects", "View", "Help"];
+/// The rows have a menu of their own on a right click.
+const MENUS: [&str; 7] = ["File", "Edit", "Query", "Results", "Objects", "View", "Help"];
+
+/// Not in the menus at the top, because they are right where one needs them: on a
+/// right click, or behind the three dots above the query. A menu with thirty lines
+/// hides everything that is in it. The search for commands finds them all.
+const ELSEWHERE: &[&str] = &[
+    "upper-case",
+    "lower-case",
+    "fold-all",
+    "unfold-all",
+    "parameter-info",
+    "quick-info",
+    "parse",
+    "live-plan",
+    "client-statistics",
+    "sqlcmd-mode",
+    "like-application",
+    "sort-ascending",
+    "sort-descending",
+    "keep-value",
+    "drop-value",
+    "copy-csv",
+    "copy-json",
+    "copy-markdown",
+    "copy-insert",
+    "copy-in-list",
+    "select-all",
+    "script-create",
+    "script-alter",
+    "script-drop",
+    "script-select",
+    "script-insert",
+    "script-update",
+    "script-delete",
+    "script-execute",
+    "copy-name",
+    "refresh",
+    "disconnect",
+];
 
 fn contexts(s: Scope) -> &'static [Option<&'static str>] {
     match s {
@@ -373,8 +412,8 @@ pub fn shown_key(key: &str) -> String {
 pub fn install_menus(cx: &mut App) {
     let menus = MENUS.map(|name| {
         let mut items = vec![];
-        for c in COMMANDS.iter().filter(|c| c.menu == name) {
-            if c.separate {
+        for c in COMMANDS.iter().filter(|c| c.menu == name && !ELSEWHERE.contains(&c.id)) {
+            if c.separate && !items.is_empty() {
                 items.push(MenuItem::separator());
             }
             items.push(MenuItem::Action { name: c.label.into(), action: (c.action)(), os_action: None, checked: false, disabled: false });
