@@ -2877,10 +2877,11 @@ async fn memory_optimized_tables_stay_what_they_are() {
     assert!(!script.contains("_LOCKS = OFF"), "these indexes have no locks");
     b.run(&script.replace(&a.name, &b.name)).await;
     assert_eq!(generate(&s, &b.name, with_data).await.replace(&b.name, &a.name), script);
-    let facts = "SELECT CONCAT(t.name, ' ', t.is_memory_optimized, ' ', t.durability_desc, ' ', t.temporal_type) AS t FROM sys.tables t \
-        UNION ALL SELECT CONCAT(name, ' ', is_memory_optimized) FROM sys.table_types \
-        UNION ALL SELECT CONCAT(OBJECT_NAME(object_id), ' ', name, ' ', bucket_count) FROM sys.hash_indexes WHERE is_primary_key = 0 \
-        UNION ALL SELECT CONCAT(Id, Code, Amount) FROM dbo.Fast ORDER BY t";
+    // Names of the server and of types have different collations.
+    let facts = "SELECT CONCAT(t.name, ' ', t.is_memory_optimized, ' ', t.durability_desc, ' ', t.temporal_type) COLLATE Latin1_General_BIN2 AS t FROM sys.tables t \
+        UNION ALL SELECT CONCAT(name, ' ', is_memory_optimized) COLLATE Latin1_General_BIN2 FROM sys.table_types \
+        UNION ALL SELECT CONCAT(OBJECT_NAME(object_id), ' ', name, ' ', bucket_count) COLLATE Latin1_General_BIN2 FROM sys.hash_indexes WHERE is_primary_key = 0 \
+        UNION ALL SELECT CONCAT(Id, Code, Amount) COLLATE Latin1_General_BIN2 FROM dbo.Fast ORDER BY t";
     let (was, is) = (values(a.rows(facts).await), values(b.rows(facts).await));
     assert_eq!(was, is);
 
