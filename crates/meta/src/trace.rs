@@ -409,13 +409,16 @@ pub fn write_events(w: &mut Writer, events: &[TraceEvent]) -> std::io::Result<()
 
 /// Removes what others left behind, and gives this one its name. Whoever cannot
 /// see all sessions must not decide which ones are gone.
+///
+/// This connection has no trace yet. One with its name is left from a connection that had
+/// the same number within the same tick of the clock.
 const BEFORE: &str = "\
 IF ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'), 0) = 0 AND ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'), 0) = 0
     THROW 50000, 'A trace needs the permissions ALTER ANY EVENT SESSION and VIEW SERVER STATE.', 1;
 DECLARE @p nvarchar(50) = N'$prefix', @s nvarchar(max) = N'';
 SELECT @s += N'DROP EVENT SESSION ' + QUOTENAME(e.name) + N' ON SERVER;' FROM sys.server_event_sessions e
 WHERE LEFT(e.name, LEN(@p + N'x') - 1) = @p AND NOT EXISTS (SELECT 1 FROM sys.dm_exec_sessions s
-    WHERE e.name = @p + CONVERT(nvarchar(10), s.session_id) + N' ' + CONVERT(nvarchar(23), s.login_time, 126));
+    WHERE s.session_id <> @@SPID AND e.name = @p + CONVERT(nvarchar(10), s.session_id) + N' ' + CONVERT(nvarchar(23), s.login_time, 126));
 EXEC (@s);
 SELECT @p + CONVERT(nvarchar(10), session_id) + N' ' + CONVERT(nvarchar(23), login_time, 126) AS name,
     DATEDIFF(minute, GETUTCDATE(), GETDATE()) AS minutes FROM sys.dm_exec_sessions WHERE session_id = @@SPID;";

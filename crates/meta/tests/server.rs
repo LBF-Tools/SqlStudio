@@ -2874,7 +2874,8 @@ async fn memory_optimized_tables_stay_what_they_are() {
     let with_data = Generate { data: true, ..Default::default() };
     let script = generate(&s, &a.name, with_data).await;
     println!("{script}");
-    b.run(&script).await;
+    assert!(!script.contains("_LOCKS = OFF"), "these indexes have no locks");
+    b.run(&script.replace(&a.name, &b.name)).await;
     assert_eq!(generate(&s, &b.name, with_data).await.replace(&b.name, &a.name), script);
     let facts = "SELECT CONCAT(t.name, ' ', t.is_memory_optimized, ' ', t.durability_desc, ' ', t.temporal_type) AS t FROM sys.tables t \
         UNION ALL SELECT CONCAT(name, ' ', is_memory_optimized) FROM sys.table_types \

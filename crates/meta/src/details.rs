@@ -350,7 +350,8 @@ fn read(t: &[Rows]) -> Option<Details> {
                 options.push(text.to_string());
             }
         };
-        if !columnstore {
+        // An index in memory has neither pages nor locks, and the server refuses to hear of them.
+        if !columnstore && !o.flag("in_memory") {
             option(r.flag("is_padded"), "PAD_INDEX = ON");
             option(r.flag("ignore_dup_key"), "IGNORE_DUP_KEY = ON");
             option(r.flag("no_recompute"), "STATISTICS_NORECOMPUTE = ON");
