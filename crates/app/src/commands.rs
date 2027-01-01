@@ -298,7 +298,7 @@ pub const COMMANDS: &[Command] = commands! {
         "disconnect" "Remove server from the list" Disconnect [];
     }
     "View" Anywhere {
-        "object-explorer" "Object Explorer" ToggleExplorer ["f8"];
+        "object-explorer" "Servers and databases" ToggleExplorer ["f8"];
         "activity" "Activity of the server" ShowActivity ["ctrl-alt-a"];
         "jobs" "Jobs of SQL Server Agent" ShowJobs [];
         "trace" "Watch the queries of the server" ShowTrace [];

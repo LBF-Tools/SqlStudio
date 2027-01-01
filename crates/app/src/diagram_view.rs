@@ -8,7 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::*;
-use meta::diagram::{Card, Diagram, HEAD, Line, ROW, Shown, Tables, WIDTH};
+use meta::diagram::{Card, Diagram, HEAD, LETTER, Line, NAME, PAD, ROW, Shown, TITLE, TYPE, Tables};
 use meta::{Catalog, Kind, Object, Server};
 use session::Engine;
 use std::collections::HashSet;
@@ -188,7 +188,7 @@ impl DiagramView {
     fn reveal(&mut self, i: usize, cx: &mut Context<Self>) {
         self.select(Some(i), cx);
         let c = &self.diagram.cards[i];
-        self.bring((c.x, c.y, WIDTH, c.h), 24.0, cx);
+        self.bring((c.x, c.y, c.w, c.h), 24.0, cx);
     }
 
     /// Goes to the table whose name fits best, or with `next` to the one after it.
@@ -239,7 +239,7 @@ impl DiagramView {
             }
         };
         cx.stop_propagation();
-        let middle = |c: &Card| (c.x + WIDTH / 2.0, c.y + c.h / 2.0);
+        let middle = |c: &Card| (c.x + c.w / 2.0, c.y + c.h / 2.0);
         let Some(now) = self.selected.map(|i| middle(&self.diagram.cards[i])) else {
             if !self.diagram.cards.is_empty() {
                 self.reveal(0, cx);
@@ -415,7 +415,7 @@ impl DiagramView {
     #[cfg(test)]
     pub fn middle(&self, i: usize) -> Point<Pixels> {
         let c = &self.diagram.cards[i];
-        self.camera.in_window((c.x + WIDTH / 2.0, c.y + c.h / 2.0))
+        self.camera.in_window((c.x + c.w / 2.0, c.y + c.h / 2.0))
     }
     #[cfg(test)]
     pub fn chosen_words(&self) -> String {
@@ -478,12 +478,7 @@ impl Render for DiagramView {
         let spoken = self.selected.map(|i| {
             let (c, z) = (&self.diagram.cards[i], self.camera.zoom);
             let (x, y) = self.camera.seen((c.x, c.y));
-            crate::shared::spoken(
-                "current-table",
-                Role::TreeItem,
-                format!("{}. {}", c.title, self.words(i)),
-                rect(x, y, WIDTH * z, c.h * z),
-            )
+            crate::shared::spoken("current-table", Role::TreeItem, format!("{}. {}", c.title, self.words(i)), rect(x, y, c.w * z, c.h * z))
         });
         let picture = self.surface("diagram-picture", move |b, window, cx| painter.paint(b, window, cx), cx).children(spoken);
         let about = self.selected.map(|i| self.about(i, cx));
@@ -558,7 +553,7 @@ impl Painter {
             }
             for (i, c) in d.cards.iter().enumerate() {
                 let (x, y) = seen(c.x, c.y);
-                if x <= right && x + WIDTH * z >= left && y <= bottom && y + c.h * z >= top {
+                if x <= right && x + c.w * z >= left && y <= bottom && y + c.h * z >= top {
                     let faded = self.selected.is_some_and(|s| s != i) && !near.contains(&i);
                     self.card(c, (x, y), self.selected == Some(i), faded, window, cx);
                 }
@@ -572,7 +567,7 @@ impl Painter {
         let (back, head, border) = (t.popover, t.secondary, t.border);
         let (text, quiet, ring, key) =
             (t.popover_foreground.opacity(light), t.muted_foreground.opacity(light), t.blue, t.warning.opacity(light));
-        let (w, h) = (WIDTH * z, c.h * z);
+        let (w, h) = (c.w * z, c.h * z);
         let (b, round) = (rect(x, y, w, h), px(5.0 * z));
         if z < NAMED && !chosen {
             // From far away one shape is enough, also for thousands of them.
@@ -597,7 +592,7 @@ impl Painter {
                 f.weight = FontWeight::SEMIBOLD;
             }
             // Roughly what fits. The rest is cut off with dots.
-            let most = (room / (size * 0.52)) as usize;
+            let most = (room / (size * LETTER) + 0.01) as usize;
             let t: SharedString = if t.chars().count() > most {
                 format!("{}...", t.chars().take(most.saturating_sub(2)).collect::<String>())
             } else {
@@ -612,13 +607,14 @@ impl Painter {
         if z < READABLE {
             return put(&c.title, x + 4.0, w - 8.0, y + 2.0, 10.0, true, false, text);
         }
-        put(&c.title, x + 9.0 * z, w - 18.0 * z, y + 6.0 * z, 12.5 * z, true, false, text);
+        put(&c.title, x + PAD * z, w - PAD * 2.0 * z, y + 6.0 * z, TITLE * z, true, false, text);
         for (i, r) in c.rows.iter().enumerate() {
             let top = y + (HEAD + i as f32 * ROW + 2.0) * z;
             // The key of the table is bold, one to another table has its own colour.
-            put(&r.name, x + 9.0 * z, w * 0.62 - 9.0 * z, top, 11.0 * z, r.primary, false, if r.foreign { key } else { text });
-            let ty = if r.nullable { format!("{} null", r.type_name) } else { r.type_name.clone() };
-            put(&ty, x + w * 0.62, w * 0.38 - 9.0 * z, top, 10.0 * z, false, true, quiet);
+            let room = c.type_room(r) * z;
+            let color = if r.foreign { key } else { text };
+            put(&r.name, x + PAD * z, w - PAD * 3.0 * z - room, top, NAME * z, r.primary, false, color);
+            put(&r.type_words(), x + w - PAD * z - room, room, top, TYPE * z, false, true, quiet);
         }
     }
 }

@@ -174,6 +174,8 @@ pub struct Explorer {
     expanded: HashSet<Node>,
     rows: Rc<Vec<Row>>,
     selected: Option<Node>,
+    /// Where the open tab is. Commands about a database mean that one if none is selected.
+    beside: Option<(Login, String)>,
     /// The selected search result. Several may be about the same object.
     selected_hit: usize,
     search: Entity<InputState>,
@@ -228,6 +230,7 @@ impl Explorer {
             expanded: HashSet::new(),
             rows: Rc::default(),
             selected: None,
+            beside: None,
             selected_hit: 0,
             search,
             only: Only::All,
@@ -843,6 +846,23 @@ impl Explorer {
     }
 
     /// The database and object that a command is about.
+    /// The open tab may have changed.
+    pub fn stand_beside(&mut self, tab: Option<(Login, String)>) {
+        self.beside = tab;
+    }
+
+    /// The database that a command is about: the selected one, or that of the open tab.
+    /// Not if another server is selected, because then it is not clear which is meant.
+    fn place(&self) -> Option<Place> {
+        if let Some((p, _)) = self.target() {
+            return Some(p);
+        }
+        let (login, database) = self.beside.as_ref()?;
+        let id = self.server_of(login)?;
+        let other = matches!(self.selected, Some(Node::Server(s) | Node::SystemDatabases(s)) if s != id);
+        (!other && !database.is_empty()).then(|| (id, database.as_str().into()))
+    }
+
     fn target(&self) -> Option<(Place, Option<Object>)> {
         Some(match self.selected.as_ref()? {
             Node::Database(p) | Node::Folder(p, _) => (p.clone(), None),
@@ -902,9 +922,9 @@ impl Explorer {
     }
 
     pub fn query_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.target() {
-            Some((p, _)) => self.open_text(&p, String::new(), false, cx),
-            None => nothing(window, cx),
+        match self.place() {
+            Some(p) => self.open_text(&p, String::new(), false, cx),
+            None => no_database(window, cx),
         }
     }
 
@@ -978,7 +998,7 @@ impl Explorer {
     }
 
     pub fn top_queries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((p, _)) = self.target() else { return nothing(window, cx) };
+        let Some(p) = self.place() else { return no_database(window, cx) };
         if let Some(k) = self.known(p.0) {
             cx.emit(ExplorerEvent::TopQueries { login: Box::new(k.login.clone()), server: k.server.clone(), database: p.1.to_string() });
         }
@@ -986,8 +1006,8 @@ impl Explorer {
 
     /// Shows the tables around the chosen one, or all of the database.
     pub fn diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((p, object)) = self.target() else { return nothing(window, cx) };
-        let table = object.filter(|o| o.kind == Kind::Table);
+        let Some(p) = self.place() else { return no_database(window, cx) };
+        let table = self.target().and_then(|t| t.1).filter(|o| o.kind == Kind::Table);
         if let Some(k) = self.known(p.0) {
             cx.emit(ExplorerEvent::Diagram {
                 login: Box::new(k.login.clone()),
@@ -999,7 +1019,7 @@ impl Explorer {
     }
 
     pub fn users(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((p, _)) = self.target() else { return nothing(window, cx) };
+        let Some(p) = self.place() else { return no_database(window, cx) };
         if let Some(k) = self.known(p.0) {
             cx.emit(ExplorerEvent::Users { login: Box::new(k.login.clone()), server: k.server.clone(), database: p.1.to_string() });
         }
@@ -1008,7 +1028,7 @@ impl Explorer {
     /// Lets somebody choose what to compare the chosen database with: any other one of
     /// the servers in the tree.
     pub fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((p, _)) = self.target() else { return nothing(window, cx) };
+        let Some(p) = self.place() else { return no_database(window, cx) };
         let Some(k) = self.known(p.0) else { return };
         let first = meta::schemas::Place { server: k.server.clone(), database: p.1.to_string() };
         let mut items = vec![];
@@ -1044,8 +1064,8 @@ impl Explorer {
 
     /// Opens the designer for the chosen table, or for a new one.
     pub fn design(&mut self, new: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((p, object)) = self.target() else { return nothing(window, cx) };
-        let object = if new { None } else { object };
+        let Some(p) = self.place() else { return no_database(window, cx) };
+        let object = if new { None } else { self.target().and_then(|t| t.1) };
         if !new && object.as_ref().is_none_or(|o| o.kind != Kind::Table) {
             notice("Choose a table first. Other objects are changed with a script.".into(), false, window, cx);
             return;
@@ -1061,10 +1081,7 @@ impl Explorer {
     }
 
     pub fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((p, _)) = self.target() else {
-            nothing(window, cx);
-            return;
-        };
+        let Some(p) = self.place() else { return no_database(window, cx) };
         let (Some(k), Some(c)) = (self.known(p.0), self.catalog(&p)) else {
             notice("The names of this database are not there yet. Open it first.".into(), false, window, cx);
             return;
@@ -1102,7 +1119,7 @@ impl Explorer {
     }
 
     pub fn back_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((p, _)) = self.target() else { return nothing(window, cx) };
+        let Some(p) = self.place() else { return no_database(window, cx) };
         if let Some(place) = self.backup_place(p.0, cx) {
             backup::back_up(place, p.1.to_string(), window, cx);
         }
@@ -1112,12 +1129,12 @@ impl Explorer {
     pub fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.import_place(cx) {
             Some((place, database, table)) => crate::import::open(place, database, table, window, cx),
-            None => nothing(window, cx),
+            None => no_database(window, cx),
         }
     }
 
     fn import_place(&self, cx: &mut Context<Self>) -> Option<(backup::Place, String, Option<String>)> {
-        let (p, object) = self.target()?;
+        let (p, object) = (self.place()?, self.target().and_then(|t| t.1));
         let place = self.backup_place(p.0, cx)?;
         let (me, at) = (cx.entity().downgrade(), p.clone());
         let done = Rc::new(move |cx: &mut App| {
@@ -1136,10 +1153,10 @@ impl Explorer {
 
     /// Databases as files: of the chosen database, or a new one on the chosen server.
     pub fn files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (id, database) = match (&self.selected, self.target()) {
+        let (id, database) = match (&self.selected, self.place()) {
             (Some(Node::Server(id) | Node::SystemDatabases(id)), _) => (*id, None),
-            (_, Some((p, _))) => (p.0, Some(p.1.to_string())),
-            _ => return nothing(window, cx),
+            (_, Some(p)) => (p.0, Some(p.1.to_string())),
+            _ => return no_database(window, cx),
         };
         if let Some(place) = self.backup_place(id, cx) {
             crate::dac_view::open(place, database, window, cx);
@@ -1149,11 +1166,11 @@ impl Explorer {
     pub fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = match &self.selected {
             Some(Node::Server(id) | Node::SystemDatabases(id)) => Some(*id),
-            _ => self.target().map(|t| t.0.0),
+            _ => self.place().map(|p| p.0),
         };
         match id.and_then(|id| self.backup_place(id, cx)) {
             Some(place) => backup::restore(place, window, cx),
-            None => nothing(window, cx),
+            None => no_database(window, cx),
         }
     }
 
@@ -1430,7 +1447,11 @@ pub enum What {
 }
 
 fn nothing(window: &mut Window, cx: &mut App) {
-    notice("Select an object in Object Explorer first.".into(), false, window, cx);
+    notice("Choose a table, view or another object in the list of servers first.".into(), false, window, cx);
+}
+
+fn no_database(window: &mut Window, cx: &mut App) {
+    notice("Choose a database in the list of servers first.".into(), false, window, cx);
 }
 
 fn note(depth: u8, text: &str, error: bool) -> Row {

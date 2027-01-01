@@ -8,8 +8,17 @@ use crate::catalog::{Catalog, Kind};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
-/// The size of a table's card, and of the room around it.
-pub const WIDTH: f32 = 230.0;
+/// The size of a table's card, and of the room around it. It is as wide as the names
+/// in its column of tables need, within these two.
+const NARROWEST: f32 = 230.0;
+const WIDEST: f32 = 380.0;
+/// On both sides of the text in a card, and between a column and its type.
+pub const PAD: f32 = 9.0;
+pub const TITLE: f32 = 12.5;
+pub const NAME: f32 = 11.0;
+pub const TYPE: f32 = 10.0;
+/// How wide a letter is, for a font of size 1.
+pub const LETTER: f32 = 0.54;
 pub const HEAD: f32 = 28.0;
 pub const ROW: f32 = 18.0;
 const FOOT: f32 = 6.0;
@@ -40,6 +49,12 @@ pub struct CardRow {
     pub nullable: bool,
 }
 
+impl CardRow {
+    pub fn type_words(&self) -> String {
+        if self.nullable { format!("{} null", self.type_name) } else { self.type_name.clone() }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Card {
     pub id: i32,
@@ -49,7 +64,20 @@ pub struct Card {
     pub hidden: usize,
     pub x: f32,
     pub y: f32,
+    pub w: f32,
     pub h: f32,
+}
+
+impl Card {
+    /// The room that the type of a column gets. Its name has the rest.
+    pub fn type_room(&self, r: &CardRow) -> f32 {
+        long(&r.type_words(), TYPE).min(self.w * 0.38)
+    }
+}
+
+/// About how wide a text is.
+fn long(t: &str, size: f32) -> f32 {
+    (t.chars().count() as f32 * size * LETTER).ceil()
 }
 
 /// A foreign key.
@@ -126,12 +154,15 @@ impl Diagram {
                 .filter(|r| shown == Shown::All || shown == Shown::Keys && (r.primary || r.foreign))
                 .collect();
             let foot = if rows.is_empty() { 0.0 } else { FOOT };
+            let title = o.title();
+            let w = rows.iter().map(|r| long(&r.name, NAME) + PAD + long(&r.type_words(), TYPE)).fold(long(&title, TITLE), f32::max);
             Card {
                 id: o.id,
-                title: o.title(),
+                title,
                 hidden: all.len() - rows.len(),
                 x: 0.0,
                 y: 0.0,
+                w: (w + PAD * 2.0).clamp(NARROWEST, WIDEST),
                 h: HEAD + rows.len() as f32 * ROW + foot,
                 rows,
             }
@@ -186,6 +217,8 @@ impl Diagram {
         }
         let mut columns: Vec<Vec<usize>> = columns;
         for c in &columns {
+            let w = c.iter().map(|i| self.cards[*i].w).fold(0.0, f32::max);
+            c.iter().for_each(|i| self.cards[*i].w = w);
             stack(&mut self.cards, c, |_| None);
         }
         // Each table goes to the middle of those it belongs to, again and again,
@@ -211,7 +244,7 @@ impl Diagram {
         let right = |d: &Self| {
             cards
                 .iter()
-                .map(|i| d.cards[*i].x + WIDTH)
+                .map(|i| d.cards[*i].x + d.cards[*i].w)
                 .chain(lines.iter().flat_map(|i| d.lines[*i].points.iter().map(|p| p.0)))
                 .fold(0.0, f32::max)
         };
@@ -225,11 +258,16 @@ impl Diagram {
         let column: HashMap<usize, usize> = columns.iter().enumerate().flat_map(|(n, c)| c.iter().map(move |i| (*i, n))).collect();
         // A line runs up or down in the room on one side of the table it starts at:
         // on the left if it goes to the left, otherwise on the right.
-        let mut lanes: Vec<Vec<usize>> = vec![vec![]; columns.len() + 1];
+        // Those that end at the same place share a lane: three hundred tables that refer
+        // to one would need three hundred otherwise.
+        let mut shared: Vec<HashMap<(usize, u32), Vec<usize>>> = vec![HashMap::new(); columns.len() + 1];
         for i in lines {
-            let (f, t) = (column[&self.lines[*i].from], column[&self.lines[*i].to]);
-            lanes[if t < f { f } else { f.max(t) + 1 }].push(*i);
+            let l = &self.lines[*i];
+            let (f, t) = (column[&l.from], column[&l.to]);
+            let end = (l.to, self.anchor(l, false).to_bits());
+            shared[if t < f { f } else { f.max(t) + 1 }].entry(end).or_default().push(*i);
         }
+        let mut lanes: Vec<Vec<Vec<usize>>> = shared.into_iter().map(|s| s.into_values().collect()).collect();
         let mut x = 0.0;
         let mut starts = vec![0.0; columns.len() + 1];
         for (n, c) in columns.iter().enumerate() {
@@ -238,25 +276,23 @@ impl Diagram {
             }
             starts[n] = x;
             c.iter().for_each(|i| self.cards[*i].x = x);
-            x += WIDTH;
+            x += c.iter().map(|i| self.cards[*i].w).fold(0.0, f32::max);
         }
         starts[columns.len()] = x + AISLE + lanes[columns.len()].len() as f32 * LANE;
         for (n, lane) in lanes.iter_mut().enumerate() {
             // Those that go far up take the lanes on the outside, which crosses less.
-            lane.sort_by(|a, b| {
-                let rise = |i: &usize| self.anchor(&self.lines[*i], false) - self.anchor(&self.lines[*i], true);
-                rise(a).total_cmp(&rise(b))
-            });
+            let rise = |i: &usize| self.anchor(&self.lines[*i], false) - self.anchor(&self.lines[*i], true);
+            lane.sort_by_cached_key(|all| ((all.iter().map(rise).sum::<f32>() / all.len() as f32 * 16.0) as i64, all[0]));
             let right = starts[n] - AISLE / 2.0;
-            for (k, i) in lane.iter().enumerate() {
+            for (k, i) in lane.iter().enumerate().flat_map(|(k, all)| all.iter().map(move |i| (k, i))) {
                 let l = &self.lines[*i];
                 let (f, t) = (&self.cards[l.from], &self.cards[l.to]);
                 let (y1, y2) = (self.anchor(l, true), self.anchor(l, false));
                 let middle = right - k as f32 * LANE;
                 let points = if column[&l.to] < column[&l.from] {
-                    vec![(f.x, y1), (middle, y1), (middle, y2), (t.x + WIDTH, y2)]
+                    vec![(f.x, y1), (middle, y1), (middle, y2), (t.x + t.w, y2)]
                 } else {
-                    vec![(f.x + WIDTH, y1), (middle, y1), (middle, y2), (t.x + WIDTH, y2)]
+                    vec![(f.x + f.w, y1), (middle, y1), (middle, y2), (t.x + t.w, y2)]
                 };
                 self.lines[*i].points = points;
             }
@@ -276,14 +312,16 @@ impl Diagram {
 
     /// The card under a point.
     pub fn card_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.cards.iter().position(|c| x >= c.x && x < c.x + WIDTH && y >= c.y && y < c.y + c.h)
+        self.cards.iter().position(|c| x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h)
     }
 
     /// The picture for a browser or a document.
     pub fn to_svg(&self) -> String {
         let clean = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-        let cut =
-            |t: &str, most: usize| if t.chars().count() > most { t.chars().take(most - 1).collect::<String>() + "…" } else { t.into() };
+        let cut = |t: &str, room: f32, size: f32| {
+            let most = (room / (size * LETTER) + 0.01) as usize;
+            if t.chars().count() > most { t.chars().take(most.saturating_sub(1)).collect::<String>() + "…" } else { t.into() }
+        };
         let mut s = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{0}\" height=\"{1}\" viewBox=\"0 0 {0} {1}\" font-family=\"Segoe UI, sans-serif\" font-size=\"11\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n",
             self.width, self.height
@@ -299,21 +337,22 @@ impl Diagram {
         for c in &self.cards {
             let _ = writeln!(
                 s,
-                "<g transform=\"translate({} {})\"><rect width=\"{WIDTH}\" height=\"{}\" rx=\"5\" fill=\"#f8fafc\" stroke=\"#64748b\"/><text x=\"9\" y=\"18\" font-size=\"12.5\" font-weight=\"600\">{}</text>",
+                "<g transform=\"translate({} {})\"><rect width=\"{}\" height=\"{}\" rx=\"5\" fill=\"#f8fafc\" stroke=\"#64748b\"/><text x=\"{PAD}\" y=\"18\" font-size=\"{TITLE}\" font-weight=\"600\">{}</text>",
                 c.x,
                 c.y,
+                c.w,
                 c.h,
-                clean(&cut(&c.title, 32))
+                clean(&cut(&c.title, c.w - PAD * 2.0, TITLE))
             );
             for (i, r) in c.rows.iter().enumerate() {
                 let y = HEAD + i as f32 * ROW + 12.5;
                 let weight = if r.primary { " font-weight=\"600\"" } else { "" };
                 let _ = writeln!(
                     s,
-                    "<text x=\"9\" y=\"{y}\"{weight}>{}</text><text x=\"{}\" y=\"{y}\" text-anchor=\"end\" fill=\"#64748b\">{}</text>",
-                    clean(&cut(&r.name, 22)),
-                    WIDTH - 9.0,
-                    clean(&cut(&r.type_name, 16))
+                    "<text x=\"{PAD}\" y=\"{y}\"{weight}>{}</text><text x=\"{}\" y=\"{y}\" text-anchor=\"end\" font-size=\"{TYPE}\" fill=\"#64748b\">{}</text>",
+                    clean(&cut(&r.name, c.w - PAD * 3.0 - c.type_room(r), NAME)),
+                    c.w - PAD,
+                    clean(&cut(&r.type_words(), c.type_room(r), TYPE))
                 );
             }
             s.push_str("</g>\n");
@@ -485,9 +524,9 @@ mod tests {
     /// Nothing lies on anything else, and everything is inside of the picture.
     fn check(d: &Diagram) {
         for (i, a) in d.cards.iter().enumerate() {
-            assert!(a.x >= 0.0 && a.y >= 0.0 && a.x + WIDTH <= d.width && a.y + a.h <= d.height, "{a:?} in {} x {}", d.width, d.height);
+            assert!(a.x >= 0.0 && a.y >= 0.0 && a.x + a.w <= d.width && a.y + a.h <= d.height, "{a:?} in {} x {}", d.width, d.height);
             for b in &d.cards[i + 1..] {
-                let apart = a.x + WIDTH <= b.x || b.x + WIDTH <= a.x || a.y + a.h <= b.y + 0.01 || b.y + b.h <= a.y + 0.01;
+                let apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y + 0.01 || b.y + b.h <= a.y + 0.01;
                 assert!(apart, "{} lies on {}", a.title, b.title);
             }
         }
@@ -512,7 +551,7 @@ mod tests {
         // It ends at the column that is meant.
         let l = d.lines.iter().find(|l| l.from == 3 && l.to == 2).unwrap();
         assert_eq!(l.points[0], (d.cards[3].x, d.cards[3].y + HEAD + 1.5 * ROW));
-        assert_eq!(l.points[3], (d.cards[2].x + WIDTH, d.cards[2].y + HEAD + 0.5 * ROW));
+        assert_eq!(l.points[3], (d.cards[2].x + d.cards[2].w, d.cards[2].y + HEAD + 0.5 * ROW));
         assert!(!l.optional && d.lines.iter().any(|l| l.to == 1 && l.optional));
         // With all of them there is one more, and all columns.
         let d = Diagram::of(&c, Tables::All, Shown::All);
@@ -520,6 +559,33 @@ mod tests {
         assert_eq!((d.cards.len(), d.cards[3].rows.len()), (6, 4));
         assert_eq!(d.card_at(d.cards[5].x + 5.0, d.cards[5].y + 5.0), Some(5));
         assert_eq!(d.card_at(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn many_keys_to_one_table_share_a_line() {
+        let keys: Vec<(i32, i32)> = (2..=301).map(|i| (i, 1)).collect();
+        let d = Diagram::of(&catalog(301, &keys), Tables::Related, Shown::Keys);
+        check(&d);
+        assert!(d.lines.iter().all(|l| l.points[1].0 == d.lines[0].points[1].0));
+        assert!(d.width < 700.0, "{}", d.width);
+        // Two keys to different tables keep their own.
+        let d = Diagram::of(&catalog(3, &[(3, 1), (3, 2)]), Tables::Related, Shown::Keys);
+        assert_ne!(d.lines[0].points[1].0, d.lines[1].points[1].0);
+    }
+
+    #[test]
+    fn a_card_is_as_wide_as_its_names() {
+        let mut c = catalog(3, &[(2, 1), (3, 1)]);
+        c.objects[1].name = "StudentAssessmentRegistrationBatteryPart".into();
+        let d = Diagram::of(&c, Tables::Related, Shown::Keys);
+        check(&d);
+        assert_eq!(d.cards[0].w, NARROWEST);
+        assert!(d.cards[1].w > NARROWEST && d.cards[1].w <= WIDEST && d.cards[1].w == d.cards[2].w, "the same in a column");
+        assert!(d.to_svg().contains("dbo.StudentAssessmentRegistrationBatteryPart<"), "not cut off");
+        c.objects[1].name = "A".repeat(128).into();
+        let d = Diagram::of(&c, Tables::Related, Shown::Keys);
+        assert_eq!(d.cards[1].w, WIDEST);
+        assert!(d.to_svg().contains("AAA…<"));
     }
 
     #[test]
@@ -553,6 +619,50 @@ mod tests {
         let took = begun.elapsed();
         assert_eq!(d.cards.len(), 5000);
         assert!(took.as_secs() < 10, "{took:?}");
+    }
+
+    /// A design of somebody else, one line for each `table`, `column` and `key`, with tabs.
+    #[test]
+    #[ignore = "needs TEST_DESIGN, a file"]
+    fn a_real_design() {
+        let text = std::fs::read_to_string(std::env::var("TEST_DESIGN").unwrap()).unwrap();
+        let (mut c, mut tables) = (Catalog::default(), Vec::<Vec<Column>>::new());
+        for l in text.lines().map(|l| l.split('\t').collect::<Vec<_>>()) {
+            match l[..] {
+                ["table", schema, name] => {
+                    tables.push(vec![]);
+                    let (id, schema, name) = (tables.len() as i32, schema.into(), name.into());
+                    c.objects.push(Object { id, schema, name, kind: Kind::Table, parent: 0, modified: 0 });
+                }
+                ["column", name, type_name, flags] => {
+                    let flags = [("p", PRIMARY), ("n", NULLABLE)].iter().find(|f| f.0 == flags).map_or(0, |f| f.1);
+                    let (name, type_name) = (c.texts.add(name), c.texts.add(type_name));
+                    tables.last_mut().unwrap().push(Column { name, type_name, flags });
+                }
+                ["key", from, to, pairs] => {
+                    let pairs = pairs.split(',').map(|p| p.split_once('=').unwrap());
+                    let pairs = pairs.map(|(a, b)| (c.texts.add(a), c.texts.add(b))).collect();
+                    c.links.push(Link { from: from.parse().unwrap(), to: to.parse().unwrap(), pairs });
+                }
+                _ => panic!("{l:?}"),
+            }
+        }
+        tables.iter().enumerate().for_each(|(i, t)| c.columns.add(i as i32 + 1, t));
+        c.index();
+        let busiest = (1..=tables.len() as i32).max_by_key(|i| c.links.iter().filter(|l| l.from == *i).count()).unwrap();
+        for tables in [Tables::Related, Tables::Around(busiest, 1), Tables::Around(busiest, 2)] {
+            for shown in [Shown::None, Shown::Keys, Shown::All] {
+                let begun = std::time::Instant::now();
+                let d = Diagram::of(&c, tables, shown);
+                let took = begun.elapsed();
+                check(&d);
+                let (n, keys) = (d.cards.len(), d.lines.len());
+                println!("{tables:?} {shown:?}: {n} tables, {keys} keys, {:.0} x {:.0}, {took:.1?}", d.width, d.height);
+                if let Ok(to) = std::env::var("TEST_DESIGN_TO") {
+                    std::fs::write(format!("{to}/{tables:?}-{shown:?}.svg"), d.to_svg()).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

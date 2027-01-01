@@ -170,7 +170,7 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 - [x] Read one 500 MB value. Works, but needs chunked reads to avoid holding it twice
 - [x] Read every type in the type table correctly (one row, checked by eye; full round-trip tests come with `results` in M1)
 - [x] Repeat these checks on older versions: LocalDB 2016, 2017, 2019 and 2022, also over TCP
-- [ ] Encryption with a server older than 2025. LocalDB offers none
+- [x] Encryption with a server older than 2025: 2019 and 2022, each with a certificate that it made up and with a trusted one (`servers.yml`). Strict works from 2022 on
 
 **Spike B: grid**
 - [x] 1M x 200 generated cells painted as one element, with range selection
@@ -422,7 +422,7 @@ Not checked yet:
 
 - [x] A table with 5 million rows: 3 to 5 s to count what would be lost, 5 s for fewer decimals, 33 s for a key that becomes `bigint`
 - [x] Temporal tables. Their history follows and is still kept
-- [ ] Memory-optimized tables. No LocalDB here can make one: 2025 (17.0.5075) falls over with an assertion of its own in `hkhost.cpp`, 2019 has no compiler for them, and 2016, 2017 and 2022 break the connection, all without this program
+- [x] Memory-optimized tables, on 2019 and 2022 (`servers.yml`): script, rows, import, designer and comparison. No LocalDB can make one
 
 ### After 1.0: live plans, plan comparison and Query Store
 
@@ -454,7 +454,7 @@ Not checked yet:
 - [x] A server on another computer: SQL Server 2025 Developer, over the network and with a SQL login
 - [x] Temporal tables
 - [x] Always Encrypted: such a column is marked and left out, and the dialog says why
-- [ ] Memory-optimized tables
+- [x] Memory-optimized tables (`servers.yml`)
 - [x] Always Encrypted with a real key: values survive editing the row beside them, the designer and new indexes, and a program with the key still reads them
 - [x] The file dialog
 
@@ -488,7 +488,7 @@ Not checked yet, because LocalDB has no Agent:
 
 - [x] A job that really runs: its state and step in the list, starting and stopping it, one that fails, and the history of all
 - [x] A history of 40,000 lines: the last 5,000 are shown after half a second
-- [ ] Jobs that a master server sends out
+- [x] Jobs that a master server sends out, with one target (`servers.yml`)
 
 ### After 1.0: live trace
 
@@ -516,7 +516,7 @@ Left out: moving tables by hand and saving that. Nothing is written into the dat
 
 Not checked yet:
 
-- [ ] Real databases with hundreds of related tables. The large one in the tests is made up
+- [x] A real design with hundreds of related tables: the public one of Ed-Fi for schools, 846 tables and 1,696 keys, in 16 ms. Read from its scripts, not from a server
 - [x] The file dialog of the picture
 
 ### After 1.0: from row to row, and comparing results
@@ -609,7 +609,11 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
-| 2027-01-01 | What LocalDB cannot do is tested on a whole SQL Server 2019 and 2022, which GitHub installs on a computer of its own (`.github/workflows/servers.yml`): encryption, memory-optimized tables, compression, the Agent, and jobs sent to a second server. Its items are ticked when it has passed |
+| 2027-01-01 | The servers on GitHub passed in the fifth run: 171 tests on each of 2019 and 2022. They found two faults in the program. A script of a memory-optimized table with its rows failed, because everything in `meta` reads uncommitted, which such tables refuse; they are read `WITH (SNAPSHOT)`. And their indexes got lock options that they do not have. An import in one transaction works there without more. The other failures were the setup and the tests |
+| 2027-01-01 | A trace removes a leftover that has its own name. A connection that gets the number of a dead one within the same tick of the clock had its name as well, and the trace could not start |
+| 2027-01-01 | A command about a database, such as the diagram or a backup, means the database of the open tab if none is selected in the tree. Before, it refused, although it was plain which one was meant. It still asks if another server is selected. The panel at the left is called "Servers and databases" everywhere |
+| 2027-01-01 | Keys that end at the same column share one line in the diagram, and a card is as wide as its names need. A real design showed what the made-up one could not: 300 tables that refer to one made a fan of 300 lines, and long names lost the end that tells them apart. The picture of 846 tables is a third narrower now. `TEST_DESIGN` gives the test a design as a file |
+| 2027-01-01 | What LocalDB cannot do is tested on a whole SQL Server 2019 and 2022, which GitHub installs on a computer of its own (`.github/workflows/servers.yml`): encryption, memory-optimized tables, compression, the Agent, and jobs sent to a second server. Its items are ticked, because it has passed |
 | 2027-01-01 | Memory-optimized tables have no locks and cannot be changed in a transaction. So their rows are edited `WITH (SNAPSHOT)`, where the server refuses whoever comes second, and the designer and the comparison say why they change nothing, instead of leaving half a change behind. Scripts make them, and table types of this kind, as what they are; a type became an ordinary one before, without a word |
 | 2027-01-01 | `tools/hand` goes through the checklist on a Windows desktop that nobody sees, with real file dialogs. It found what tests with simulated windows cannot: a percentage that was cut off, and "1 numbers were kept" |
 | 2027-01-01 | The share of a query in Query Store is that of all queries in the period, worked out by the server. It was that of the 500 in the list, and so far too high on a busy server. The status line says how many there are |

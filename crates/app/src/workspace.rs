@@ -156,6 +156,16 @@ impl Workspace {
         w
     }
 
+    /// The tree, once it knows which database the open tab is in.
+    fn beside(&self, cx: &mut Context<Self>) -> Entity<Explorer> {
+        let at = self.current().and_then(|t| {
+            let t = t.read(cx);
+            Some((t.login.clone()?, t.database.clone()))
+        });
+        self.explorer.update(cx, |e, _| e.stand_beside(at));
+        self.explorer.clone()
+    }
+
     fn current(&self) -> Option<&Entity<QueryTab>> {
         if self.connecting { None } else { self.tabs.get(self.active) }
     }
@@ -1611,7 +1621,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ShowJobs, window, cx| w.show_server(OfServer::Jobs, window, cx)))
             .on_action(cx.listener(|w, _: &ShowTrace, window, cx| w.show_server(OfServer::Queries, window, cx)))
             .on_action(cx.listener(|w, _: &ShowLogins, window, cx| w.show_server(OfServer::Logins, window, cx)))
-            .on_action(cx.listener(|w, _: &ShowUsers, window, cx| w.explorer.update(cx, |e, cx| e.users(window, cx))))
+            .on_action(cx.listener(|w, _: &ShowUsers, window, cx| w.beside(cx).update(cx, |e, cx| e.users(window, cx))))
             .on_action(cx.listener(|w, _: &FindObject, window, cx| {
                 if !Shared::settings(cx).object_explorer {
                     w.show_explorer(true, window, cx);
@@ -1628,17 +1638,17 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ScriptDelete, window, cx| w.script(What::Delete, window, cx)))
             .on_action(cx.listener(|w, _: &ScriptExecute, window, cx| w.script(What::Execute, window, cx)))
             .on_action(cx.listener(|w, _: &EditRows, window, cx| w.explorer.update(cx, |e, cx| e.edit_rows(window, cx))))
-            .on_action(cx.listener(|w, _: &GenerateScripts, window, cx| w.explorer.update(cx, |e, cx| e.generate(window, cx))))
-            .on_action(cx.listener(|w, _: &DesignTable, window, cx| w.explorer.update(cx, |e, cx| e.design(false, window, cx))))
-            .on_action(cx.listener(|w, _: &NewTable, window, cx| w.explorer.update(cx, |e, cx| e.design(true, window, cx))))
-            .on_action(cx.listener(|w, _: &ShowDiagram, window, cx| w.explorer.update(cx, |e, cx| e.diagram(window, cx))))
-            .on_action(cx.listener(|w, _: &CompareSchemas, window, cx| w.explorer.update(cx, |e, cx| e.compare(window, cx))))
-            .on_action(cx.listener(|w, _: &TopQueries, window, cx| w.explorer.update(cx, |e, cx| e.top_queries(window, cx))))
-            .on_action(cx.listener(|w, _: &ImportFile, window, cx| w.explorer.update(cx, |e, cx| e.import(window, cx))))
-            .on_action(cx.listener(|w, _: &BackUp, window, cx| w.explorer.update(cx, |e, cx| e.back_up(window, cx))))
-            .on_action(cx.listener(|w, _: &RestoreBackup, window, cx| w.explorer.update(cx, |e, cx| e.restore(window, cx))))
-            .on_action(cx.listener(|w, _: &DatabaseFiles, window, cx| w.explorer.update(cx, |e, cx| e.files(window, cx))))
-            .on_action(cx.listener(|w, _: &QueryHere, window, cx| w.explorer.update(cx, |e, cx| e.query_here(window, cx))))
+            .on_action(cx.listener(|w, _: &GenerateScripts, window, cx| w.beside(cx).update(cx, |e, cx| e.generate(window, cx))))
+            .on_action(cx.listener(|w, _: &DesignTable, window, cx| w.beside(cx).update(cx, |e, cx| e.design(false, window, cx))))
+            .on_action(cx.listener(|w, _: &NewTable, window, cx| w.beside(cx).update(cx, |e, cx| e.design(true, window, cx))))
+            .on_action(cx.listener(|w, _: &ShowDiagram, window, cx| w.beside(cx).update(cx, |e, cx| e.diagram(window, cx))))
+            .on_action(cx.listener(|w, _: &CompareSchemas, window, cx| w.beside(cx).update(cx, |e, cx| e.compare(window, cx))))
+            .on_action(cx.listener(|w, _: &TopQueries, window, cx| w.beside(cx).update(cx, |e, cx| e.top_queries(window, cx))))
+            .on_action(cx.listener(|w, _: &ImportFile, window, cx| w.beside(cx).update(cx, |e, cx| e.import(window, cx))))
+            .on_action(cx.listener(|w, _: &BackUp, window, cx| w.beside(cx).update(cx, |e, cx| e.back_up(window, cx))))
+            .on_action(cx.listener(|w, _: &RestoreBackup, window, cx| w.beside(cx).update(cx, |e, cx| e.restore(window, cx))))
+            .on_action(cx.listener(|w, _: &DatabaseFiles, window, cx| w.beside(cx).update(cx, |e, cx| e.files(window, cx))))
+            .on_action(cx.listener(|w, _: &QueryHere, window, cx| w.beside(cx).update(cx, |e, cx| e.query_here(window, cx))))
             .on_action(cx.listener(|w, _: &CopyName, _, cx| w.explorer.update(cx, |e, cx| e.copy_name(cx))))
             .on_action(cx.listener(|w, _: &RefreshExplorer, _, cx| w.explorer.update(cx, |e, cx| e.refresh(cx))))
             .on_action(cx.listener(|w, _: &Disconnect, _, cx| w.explorer.update(cx, |e, cx| e.disconnect(cx))))
@@ -3941,6 +3951,31 @@ mod tests {
         w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
         run(&w, "SELECT COUNT(*) FROM sys.server_event_sessions WHERE name LIKE 'MsSqlDevClient trace %'", cx);
         assert_eq!(answer(&w, cx), "0");
+    }
+
+    /// Whoever has a query open there should not have to look for the database in the tree.
+    #[gpui::test]
+    fn commands_about_a_database_mean_that_of_the_open_tab(cx: &mut TestAppContext) {
+        let (name, w, cx) = shop(cx);
+        let notices = |cx: &mut VisualTestContext| cx.update(|window, cx| window.notifications(cx).len());
+        let tabs = |cx: &mut VisualTestContext| w.read_with(cx, |w, _| w.tabs.len());
+        let begun = tabs(cx);
+        cx.dispatch_action(ShowDiagram);
+        cx.run_until_parked();
+        assert_eq!((tabs(cx), notices(cx)), (begun + 1, 0));
+        tab(&w, cx).read_with(cx, |t, _| assert!(t.diagram().is_some() && t.database == name, "{}", t.database));
+        // One that needs a table says so.
+        cx.dispatch_action(EditRows);
+        cx.run_until_parked();
+        assert_eq!((tabs(cx), notices(cx)), (begun + 1, 1));
+        // What is selected comes first.
+        click(&w, "System databases", true, cx);
+        click(&w, "tempdb", false, cx);
+        cx.dispatch_action(ShowDiagram);
+        cx.run_until_parked();
+        tab(&w, cx).read_with(cx, |t, _| assert_eq!(t.database, "tempdb"));
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        drop_shop(&name, &w, cx);
     }
 
     #[gpui::test]

@@ -267,7 +267,8 @@ mod tests {
         assert!(!s.changed_outside());
         s.save("one").unwrap();
         assert!(!s.changed_outside());
-        std::fs::write(&path, "longer").unwrap();
+        // Longer than the first one with its mark, as both may be written in the same tick of the clock.
+        std::fs::write(&path, "much longer").unwrap();
         assert!(s.changed_outside());
         assert!(Script::new(path.clone()).changed_outside(), "would replace an existing file");
         std::fs::remove_file(&path).unwrap();
