@@ -547,6 +547,26 @@ async fn syntax_errors_are_found_and_nothing_runs() {
     assert_eq!(check("SELECT 1\nSELECT * FORM x").await, ["18 FORM | Incorrect syntax near 'FORM'."]);
     assert_eq!(check("SELECT 1\nGO\n\nSELECT 2,\nFROM x\nGO\nSELECT 3").await, ["23 FROM | Incorrect syntax near the keyword 'FROM'."]);
     assert_eq!(check("SELECT * FROM").await, ["9 FROM | Incorrect syntax near 'FROM'."]);
+    // A database that the script makes itself is no mistake, one that is missing is.
+    assert_eq!(
+        check(
+            "CREATE DATABASE NotYetThere
+GO
+USE NotYetThere"
+        )
+        .await,
+        Vec::<String>::new()
+    );
+    assert!(
+        check(
+            "USE NotYetThere
+GO
+CREATE DATABASE NotYetThere"
+        )
+        .await
+        .iter()
+        .any(|m| m.contains("NotYetThere"))
+    );
     let open = check("SELECT 'abc").await;
     assert!(open[0].starts_with("7 'abc") || open[0].starts_with("0 SELECT 'abc"), "{open:?}");
     // It would run everything after it, so it is not even sent.
@@ -1115,6 +1135,8 @@ async fn query_store_says_what_took_long() {
     let (state, top) = s.top_queries(&db.name, 1).await.unwrap();
     assert_eq!(state, StoreState::On);
     assert!(top.windows(2).all(|w| w[0].total >= w[1].total), "the longest first");
+    let shares = |top: &[meta::TopQuery]| top.iter().map(|q| q.share).sum::<f64>();
+    assert!((shares(&top) - 100.0).abs() < 0.01 && top.iter().all(|q| q.of == top.len() as i64), "{top:#?}");
     let slow = top.iter().find(|q| q.module == "dbo.Slow").unwrap_or_else(|| panic!("{top:#?}"));
     assert!(
         slow.runs == 3 && slow.average > 0.0 && slow.longest >= slow.average && (slow.total - slow.average * 3.0).abs() < 0.01,
@@ -1130,6 +1152,11 @@ async fn query_store_says_what_took_long() {
     let plans = s.stored_plans(&db.name, found.id, 1).await.unwrap();
     assert_eq!((plans.len(), plans.iter().map(|p| p.runs).sum::<i64>()), (2, 4));
     assert!(plans.iter().all(|p| p.text.starts_with("<ShowPlanXML") && !p.forced) && plans[0].average >= plans[1].average);
+    // More than the list holds. The shares are still those of all of them.
+    db.run("DECLARE @i int = 0, @s nvarchar(200); WHILE @i < 600 BEGIN SET @s = CONCAT(N'SELECT COUNT(*) AS n', @i, N' FROM dbo.T'); EXEC (@s); SET @i += 1 END").await;
+    db.run("EXEC sys.sp_query_store_flush_db").await;
+    let (_, top) = s.top_queries(&db.name, 1).await.unwrap();
+    assert!(top.len() == 500 && top[0].of >= 600 && shares(&top) < 99.999, "{} {} {}", top.len(), top[0].of, shares(&top));
     // A server from before it.
     let old = Server::new(options("master"), None);
     old.pretend(12).await.unwrap();

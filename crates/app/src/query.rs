@@ -11,7 +11,7 @@ use crate::designer::{DesignEvent, Designer};
 use crate::diagram_view::{DiagramEvent, DiagramView};
 use crate::edit::{self, Edit, Stops};
 use crate::explorer::Dragged;
-use crate::grid::{Grid, GridEvent, grouped};
+use crate::grid::{Grid, GridEvent, counted, grouped};
 use crate::highlight;
 use crate::jobs_view::{JobsEvent, JobsView};
 use crate::picker::{self, Item};
@@ -2255,13 +2255,13 @@ fn export_to(view: &View, area: &Area, path: &Path, job: &Job) -> std::io::Resul
                 if n.sheets > 1 {
                     notes += &format!(" It took {} sheets.", n.sheets);
                 }
-                for (count, text) in [
-                    (n.numbers_as_text, "numbers were kept as text, because Excel holds only 15 digits"),
-                    (n.cut, "texts were cut at 32,767 characters, the most Excel can hold"),
-                    (n.shortened_times, "times were shortened to milliseconds"),
+                for (count, one, many, text) in [
+                    (n.numbers_as_text, "number was", "numbers were", "kept as text, because Excel holds only 15 digits"),
+                    (n.cut, "text was", "texts were", "cut at 32,767 characters, the most Excel can hold"),
+                    (n.shortened_times, "time was", "times were", "shortened to milliseconds"),
                 ] {
                     if count > 0 {
-                        notes += &format!(" {} {text}.", grouped(count));
+                        notes += &format!(" {} {text}.", counted(count, one, many));
                     }
                 }
                 None

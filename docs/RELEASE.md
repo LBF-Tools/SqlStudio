@@ -22,7 +22,7 @@
 
 First the [checklist](CHECKLIST.md) for dialogs, keyboard, mouse and Excel, about 15 minutes. Then:
 
-- Installs without administrator rights, starts, connects, and is gone after uninstalling. Saved connections and the history are still there after installing, installing again and uninstalling: they are in `%LocalAppData%\MsSqlDevClient`, the program in `%LocalAppData%\MsSqlDevClientApp`.
+- Installs without administrator rights, starts, connects, and is gone after uninstalling. (GitHub installs, starts and uninstalls each build, but as an administrator and without a server.) Saved connections and the history are still there after installing, installing again and uninstalling: they are in `%LocalAppData%\MsSqlDevClient`, the program in `%LocalAppData%\MsSqlDevClientApp`.
 - Narrator: read the connection screen, the tree, a result grid and a plan.
 - Everything can be done without a mouse.
 - A contrast theme of Windows is followed.

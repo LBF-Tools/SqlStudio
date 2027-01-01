@@ -324,9 +324,15 @@ impl ConnectForm {
         (self.note, self.error) = match result {
             Err(e) => (None, Some(e.into())),
             Ok((found, new, skipped)) => {
-                let mut text = format!(
-                    "{new} of {found} connections were new and are in the list now. Passwords were not taken over; type them once."
-                );
+                let mut text = match (new, found) {
+                    (0, 0) => "There are no connections in it that can be used.".to_string(),
+                    (0, _) => "All of them were in the list before.".to_string(),
+                    (1, 1) => "The connection is in the list now.".to_string(),
+                    _ => format!("New in the list: {new} of {found} connections."),
+                };
+                if new > 0 {
+                    text += " Passwords were not taken over; type them once.";
+                }
                 if !skipped.is_empty() {
                     text += &format!(" Left out: {}.", skipped.join("; "));
                 }
@@ -685,8 +691,8 @@ mod tests {
                 f.read_with(cx, |f, _| f.note.clone().unwrap().to_string())
             })
             .collect();
-        assert!(notes[0].starts_with("2 of 2") && notes[0].contains("AzureMFA"), "{notes:?}");
-        assert!(notes[1].starts_with("0 of 2"), "a second time adds nothing");
+        assert!(notes[0].starts_with("New in the list: 2 of 2 connections. Passwords") && notes[0].contains("AzureMFA"), "{notes:?}");
+        assert!(notes[1].starts_with("All of them were in the list before."), "a second time adds nothing");
         let saved = std::fs::read_to_string(folder.join("connections.json")).unwrap();
         assert!(!saved.contains("geheim") && saved.contains("\"group\": \"Work\"") && saved.contains("\"green\""), "{saved}");
         f.update(cx, |f, cx| f.import(&folder.join("missing"), cx));

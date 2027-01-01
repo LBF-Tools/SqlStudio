@@ -13,7 +13,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 plan = { path = "../plan" }
-tokio = { version = "1", features = ["macros", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "time"] }
 
 [lints]
 workspace = true

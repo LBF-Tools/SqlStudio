@@ -2,6 +2,8 @@
 
 The tests press simulated keys, and give the app its files without Windows dialogs. This list covers the rest: real dialogs, a real keyboard and mouse, and Excel. Parts 1 to 4 take about 15 minutes.
 
+On 2027-01-01, `tools/hand` went through numbers 2 to 18, 20 and 22 to 26 with real windows and real file dialogs, and all of them were right. What only a person can do is number 19 (the Break key), 21, 27 and 28, and parts 4 and 5. The rest is worth repeating before a release.
+
 Write down the numbers that go wrong and what you saw instead. If something is missing on your computer, such as a Break key, skip it.
 
 ## Before you start

@@ -28,6 +28,8 @@ pub struct TopQuery {
     pub module: String,
     pub runs: i64,
     pub total: f64,
+    /// Percent of the time of all queries in the period, also of those not in the list.
+    pub share: f64,
     pub average: f64,
     pub longest: f64,
     pub cpu: f64,
@@ -36,6 +38,8 @@ pub struct TopQuery {
     pub rows: f64,
     pub plans: i64,
     pub last_run: String,
+    /// How many queries there were in the period. The list stops at 500.
+    pub of: i64,
 }
 
 /// One of the plans of a query.
@@ -101,6 +105,7 @@ fn top_query(r: Row<'_>) -> TopQuery {
         module: r.text("module"),
         runs: r.number("runs"),
         total: decimal(r, "total"),
+        share: decimal(r, "share"),
         average: decimal(r, "average"),
         longest: decimal(r, "longest"),
         cpu: decimal(r, "cpu"),
@@ -108,6 +113,7 @@ fn top_query(r: Row<'_>) -> TopQuery {
         rows: decimal(r, "result_rows"),
         plans: r.number("plans"),
         last_run: r.text("last_run"),
+        of: r.number("all_queries"),
     }
 }
 
@@ -146,12 +152,12 @@ pub fn query_rows(queries: &[TopQuery]) -> Arc<ResultSet> {
     ];
     let columns = COLUMNS.iter().map(|(n, ty)| Column { name: (*n).into(), type_name: String::new(), ty: *ty, nullable: true });
     let (set, mut w) = ResultSet::new(columns.collect(), Arc::new(Storage::new(64 << 20)));
-    let whole: f64 = queries.iter().map(|q| q.total).sum();
     // More places would only pretend to be exact.
     let short = |n: f64| if n.abs() >= 100.0 { n.round() } else { (n * 100.0).round() / 100.0 };
     for q in queries {
         w.f64(0, short(q.total));
-        w.f64(1, if whole > 0.0 { (q.total / whole * 1000.0).round() / 10.0 } else { 0.0 });
+        // Among thousands of queries, even the first ones may have less than a tenth.
+        w.f64(1, short(q.share));
         w.i64(2, q.runs);
         w.f64(3, short(q.average));
         w.f64(4, short(q.longest));
@@ -189,7 +195,8 @@ SELECT TOP (500) s.query_id, LEFT(t.query_sql_text, 2000) AS text, \
     ISNULL(OBJECT_SCHEMA_NAME(NULLIF(q.object_id, 0)) + '.' + OBJECT_NAME(NULLIF(q.object_id, 0)), '') AS module, s.runs, s.total, \
     s.total / NULLIF(s.runs, 0) AS average, s.longest, s.cpu / NULLIF(s.runs, 0) AS cpu, s.reads / NULLIF(s.runs, 0) AS reads, \
     s.result_rows / NULLIF(s.runs, 0) AS result_rows, s.plans, \
-    CONVERT(char(19), SWITCHOFFSET(s.last_run, DATENAME(TzOffset, SYSDATETIMEOFFSET())), 120) AS last_run
+    CONVERT(char(19), SWITCHOFFSET(s.last_run, DATENAME(TzOffset, SYSDATETIMEOFFSET())), 120) AS last_run, \
+    ISNULL(s.total * 100.0 / NULLIF(SUM(s.total) OVER (), 0), 0) AS share, COUNT(*) OVER () AS all_queries
 FROM s JOIN sys.query_store_query q ON q.query_id = s.query_id JOIN sys.query_store_query_text t ON t.query_text_id = q.query_text_id
 WHERE q.is_internal_query = 0 ORDER BY s.total DESC;";
 
@@ -215,11 +222,17 @@ mod tests {
     }
 
     #[test]
-    fn shares_add_up() {
-        let q = |total: f64| TopQuery { total, runs: 2, average: total / 2.0, text: "SELECT 1".into(), ..Default::default() };
-        let rows = query_rows(&[q(750.0), q(250.0)]);
+    fn small_shares_are_not_rounded_away() {
+        let q = |total: f64, share: f64| TopQuery {
+            total,
+            share,
+            runs: 2,
+            average: total / 2.0,
+            text: "SELECT 1".into(),
+            ..Default::default()
+        };
+        let rows = query_rows(&[q(750.0, 74.996), q(250.0, 0.0312), q(0.0, 0.0)]);
         let cell = |r, c| rows.full_text(r, c).unwrap().unwrap_or_default();
-        assert_eq!((cell(0, 1), cell(1, 1), cell(0, 3)), ("75".into(), "25".into(), "375".into()));
-        assert_eq!(query_rows(&[q(0.0)]).full_text(0, 1).unwrap().as_deref(), Some("0"));
+        assert_eq!([cell(0, 1), cell(1, 1), cell(2, 1), cell(0, 3)], ["75", "0.03", "0", "375"]);
     }
 }

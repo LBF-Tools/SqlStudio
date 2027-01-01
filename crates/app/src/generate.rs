@@ -1,7 +1,7 @@
 //! The dialog that scripts many objects at once.
 
 use crate::ask::notice;
-use crate::grid::grouped;
+use crate::grid::{counted, grouped};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -227,7 +227,7 @@ impl Render for Form {
         };
         let state = match &self.running {
             Some(p) => format!("{} of {} objects", grouped(p.done.load(Relaxed) as u64), grouped(p.total.load(Relaxed) as u64)),
-            None => format!("{} objects", grouped(self.picked as u64)),
+            None => counted(self.picked as u64, "object", "objects"),
         };
         let nothing = busy || self.picked == 0;
         div()

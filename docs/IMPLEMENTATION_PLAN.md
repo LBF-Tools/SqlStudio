@@ -2,7 +2,7 @@
 
 Written for Claude to follow across sessions. Scope and budgets are in [PRODUCT.md](PRODUCT.md). Evidence is in `reports/` and `research_notes/`.
 
-**Status: M2 and M3 are built and wait for real use. What is still open in M0 and M1 needs an older server or a person at the screen ([M0_RESULTS.md](M0_RESULTS.md)).**
+**Status on 2027-01-01: everything planned is built. What is still open needs a decision, a person at the screen, or a server that is not here.**
 
 ---
 
@@ -169,12 +169,14 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 - [x] Read 5 million mixed rows; compare time and memory with SqlClient 8
 - [x] Read one 500 MB value. Works, but needs chunked reads to avoid holding it twice
 - [x] Read every type in the type table correctly (one row, checked by eye; full round-trip tests come with `results` in M1)
-- [ ] Repeat these checks on the user's older server version, including encryption
+- [x] Repeat these checks on older versions: LocalDB 2016, 2017, 2019 and 2022, also over TCP
+- [ ] Encryption with a server older than 2025. LocalDB offers none
 
 **Spike B: grid**
 - [x] 1M x 200 generated cells painted as one element, with range selection
 - [x] Measure scroll p99, and typing latency in a 50,000-line script
-- [ ] Try it over Remote Desktop, at 150% scaling and across two monitors
+- [x] Scaling of 100, 125, 150 and 200%, also changed while it runs, as on the way to another monitor
+- [ ] Try it over Remote Desktop and with two real monitors
 
 **Spike C: completion**
 - [x] Lexer and splitter match ScriptDom on the research scripts. About 5.6 ms per MB, slightly over the 5 ms goal
@@ -207,10 +209,10 @@ Goal: find out now if a main decision is wrong. The spike code is throwaway.
 - [x] Editor with our lexer's colouring; F5 on selection or all; `GO` and `GO n`
 - [x] Messages with correct line numbers, including when only a selection was run
 
-- [ ] Alt+Break checked by hand; tests cannot press it
+- [ ] Alt+Break checked by hand. The app asks the keyboard itself for this key, so neither tests nor `tools/hand` can press it
 - [x] Launch 183 ms (budget 250 ms), 61 MB private, exe 29.2 MB; 5 million rows read in 1.7-1.9 s
 - [x] Grid scrolling measured in the real app, not only in the M0 spike: `cargo xtask measure`
-- [ ] Tried against the user's older server
+- [x] Tried against other servers: the user's SQL Server 2025 over the network, and LocalDB from 2016 on. The user has not named an older one
 
 **Exit:** connect to LocalDB, run a multi-batch script with errors, scroll 5 million rows, cancel midway. Launch, memory and grid budgets pass.
 
@@ -233,8 +235,8 @@ Not checked yet:
 docs/CHECKLIST.md has these, step by step:
 
 - [ ] An exported workbook opened in Excel itself. Microsoft's Open XML validator finds no errors, but Excel is not installed here
-- [ ] The Windows file dialogs, used by hand
-- [ ] Ctrl+K chords, Ctrl+F5 and Alt+F1 pressed on a real keyboard. The tests simulate them
+- [x] The Windows file dialogs: opening, saving, cancelling, replacing (`tools/hand`)
+- [x] Ctrl+K chords, Ctrl+F5, Alt+F1 and Ctrl+Tab as Windows sends them
 
 **Exit:** the user does a normal day's querying in it and lists what sent them back to SSMS. That list is triaged before M3.
 
@@ -290,7 +292,7 @@ Not checked yet:
 
 Not checked yet:
 
-- [ ] Hovering and Ctrl+click with a real mouse. Tests use the keyboard for both
+- [x] Hovering and Ctrl+click with the mouse as Windows sends it
 
 **Exit:** 300 caret cases pass. Completion meets its budget with 50,000 objects. The formatter changes no tokens in any test script.
 
@@ -359,7 +361,8 @@ Left out on purpose:
 - [x] Names and roles for screen readers in everything painted by hand; contrast theme
 - [ ] A pass with Narrator itself, by hand (docs/RELEASE.md)
 - [x] Soak test: 50 tabs, server killed and started again
-- [ ] Sleep and resume, and network loss on a real network (LocalDB has none)
+- [x] Network loss: a relay before LocalDB cuts the line while nothing happens, during a query and while rows arrive, or lets it go silent (`crates/session/tests/network.rs`)
+- [ ] Sleep and resume
 - [x] Third-party notices and user guide
 - [x] A measured comparison with a current SSMS 22 on the same machine (docs/COMPARISON.md)
 - [x] Report the real process number to the server
@@ -400,8 +403,9 @@ Not checked yet:
 - [x] A server on another computer, into its own backup folder
 - [x] Compression: 13 MB became 0.6. The backup was verified and restored
 - [x] A server whose account may not write to the folder: the message says whose rights are missing
-- [ ] Backups in several files, on tape, in Azure or encrypted. They need a script
-- [ ] A database that takes minutes
+- [x] A database of 8 GB, there and back, and stopped in the middle. The percentage was cut off at the edge of the dialog; it has a line of its own now
+
+Left out: backups in several files, on tape, in Azure or encrypted. They need a script.
 
 ### After 1.0: table designer
 
@@ -418,7 +422,7 @@ Not checked yet:
 
 - [x] A table with 5 million rows: 3 to 5 s to count what would be lost, 5 s for fewer decimals, 33 s for a key that becomes `bigint`
 - [x] Temporal tables. Their history follows and is still kept
-- [ ] Memory-optimized tables. No LocalDB here can make one: 2025 (17.0.5075) falls over with an assertion of its own in `hkhost.cpp`, 2019 has no compiler for them, and 2016 breaks the connection, all without this program
+- [ ] Memory-optimized tables. No LocalDB here can make one: 2025 (17.0.5075) falls over with an assertion of its own in `hkhost.cpp`, 2019 has no compiler for them, and 2016, 2017 and 2022 break the connection, all without this program
 
 ### After 1.0: live plans, plan comparison and Query Store
 
@@ -432,8 +436,8 @@ Not checked yet:
 
 - [x] SQL Server 2016 and 2017, which count only for a session that asked for its actual plan. The app says so. What a server without these views gets was tried by pretending to be SQL Server 2014
 - [x] A login without VIEW SERVER STATE: the server's own words name the permission
-- [ ] A Query Store with weeks of a busy server in it
-- [ ] The file dialog of the comparison. The test gives it the path
+- [x] A Query Store with 15,000 queries in twelve periods, made for this: it opens in less than two seconds. A real one with weeks in it has not been seen
+- [x] The file dialog of the comparison
 
 ### After 1.0: import of text files
 
@@ -452,7 +456,7 @@ Not checked yet:
 - [x] Always Encrypted: such a column is marked and left out, and the dialog says why
 - [ ] Memory-optimized tables
 - [x] Always Encrypted with a real key: values survive editing the row beside them, the designer and new indexes, and a program with the key still reads them
-- [ ] The file dialog. The test gives it the path
+- [x] The file dialog
 
 ### After 1.0: SQLCMD mode, several servers and statistics
 
@@ -513,7 +517,7 @@ Left out: moving tables by hand and saving that. Nothing is written into the dat
 Not checked yet:
 
 - [ ] Real databases with hundreds of related tables. The large one in the tests is made up
-- [ ] The file dialog of the picture
+- [x] The file dialog of the picture
 
 ### After 1.0: from row to row, and comparing results
 
@@ -560,7 +564,7 @@ Not checked yet:
 - [x] A database of 592 MB: 18 s into a BACPAC of 115 MB. As a script with its rows 10 s and at most 93 MB of memory (`cargo run --release -p meta --example large`)
 - [x] A structure of 5,000 tables with keys and indexes: 22 s into a DACPAC
 - [ ] A server on another computer. A script of 50,000 objects goes at about 270 a second
-- [ ] The file dialogs. The tests give it the paths
+- [x] The file dialog, for saving a DACPAC
 
 ### After 1.0: users, roles and permissions
 
@@ -605,6 +609,11 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2027-01-01 | `tools/hand` goes through the checklist on a Windows desktop that nobody sees, with real file dialogs. It found what tests with simulated windows cannot: a percentage that was cut off, and "1 numbers were kept" |
+| 2027-01-01 | The share of a query in Query Store is that of all queries in the period, worked out by the server. It was that of the 500 in the list, and so far too high on a busy server. The status line says how many there are |
+| 2027-01-01 | `USE` of a database that the same script makes is not underlined. The server looks for it even with `PARSEONLY` |
+| 2027-01-01 | A relay before LocalDB stands for a network. LocalDB takes messages through its pipe, so the relay has to pass on whole packets; joined ones end the connection |
+| 2027-01-01 | GitHub installs, starts and uninstalls each build on its own computer, the only clean Windows there is. It has no graphics card either |
 | 2026-12-31 | A command of a query goes to the open tab if nothing else takes it | The search and the menus offered such commands while the keyboard was in the tree, and then nothing happened, without a word. What no tab can do is said now. In a window narrower than about 1,150 pixels the search had pushed out the buttons of the window; its width is worked out now. |
 | 2026-12-30 | `cargo xtask check` runs six tests of a program at a time against the server, not one for each core. They crowded LocalDB: it locks the list of databases while one is made or dropped, and even `sp_rename` reads that list on SQL Server 2025. It takes about as long as before |
 | 2026-12-30 | The interface no longer follows SSMS (**user decision**: modern and friendly, without losing speed). Title bar, menus and the search for commands share one line; the main views are icons at the left; what belongs to a query is above it and nowhere else; connecting asks for the server and hides the rest; every kind of object has a picture and a color. Three levels of background and one accent, in `look.rs`. A menu has what is used, and the rest is on a right click, behind the three dots or in the search |

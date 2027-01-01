@@ -148,6 +148,7 @@ trait HasWork {
     fn work(&mut self) -> &mut Option<Arc<Work>>;
 }
 
+/// A line of its own: beside the buttons there is no room for it.
 pub fn progress(work: Option<&Arc<Work>>, cx: &App) -> Option<AnyElement> {
     let work = work?.clone();
     let text = if work.cancel.is_cancelled() {
@@ -157,7 +158,7 @@ pub fn progress(work: Option<&Arc<Work>>, cx: &App) -> Option<AnyElement> {
     };
     let stop =
         Button::new("work-stop").icon(Icon::new(IconName::Square)).label("Stop").ghost().on_click(move |_, _, _| work.cancel.cancel());
-    let line = div().flex_1().flex().items_center().gap_2().child(div().flex_1().text_color(cx.theme().muted_foreground).child(text));
+    let line = div().flex().items_center().gap_2().child(div().flex_1().min_w_0().text_color(cx.theme().muted_foreground).child(text));
     Some(line.child(stop).into_any_element())
 }
 
@@ -392,13 +393,13 @@ impl Render for BackupForm {
                 cx,
                 set(|b, on| b.verify = on),
             ))
+            .children(progress(self.work.as_ref(), cx))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_end()
                     .gap_2()
-                    .children(progress(self.work.as_ref(), cx))
                     .child(
                         Button::new("backup-script")
                             .icon(Icon::new(IconName::FileCode))
@@ -788,13 +789,13 @@ impl Render for RestoreForm {
                 ))
             })
             .children(why.map(|t| div().text_sm().text_color(muted).child(t)))
+            .children(progress(self.work.as_ref(), cx))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_end()
                     .gap_2()
-                    .children(progress(self.work.as_ref(), cx))
                     .child(
                         Button::new("restore-script")
                             .icon(Icon::new(IconName::FileCode))

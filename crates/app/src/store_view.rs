@@ -1,6 +1,6 @@
 //! The queries of a database that took the most time, from Query Store.
 
-use crate::grid::{Grid, GridEvent};
+use crate::grid::{Grid, GridEvent, counted, grouped};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
@@ -86,7 +86,11 @@ impl StoreView {
         match self.state {
             _ if self.reading => "Reading Query Store...".into(),
             _ if self.error.is_some() => "Query Store could not be read".into(),
-            Some(StoreState::On | StoreState::ReadOnly) => format!("{} queries. F5 reads again", self.queries.len()),
+            Some(StoreState::On | StoreState::ReadOnly) => {
+                let (shown, all) = (self.queries.len() as u64, self.queries.first().map_or(0, |q| q.of.max(0) as u64));
+                let first = if all > shown { format!("The first {} of ", grouped(shown)) } else { String::new() };
+                format!("{first}{}. F5 reads again", counted(all, "query", "queries"))
+            }
             _ => "There is no Query Store here".into(),
         }
     }

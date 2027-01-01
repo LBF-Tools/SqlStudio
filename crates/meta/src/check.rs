@@ -19,6 +19,16 @@ pub struct Mistake {
 /// Larger scripts are not checked while typing. F5 finds their errors.
 const LARGEST: usize = 1 << 20;
 
+/// "Database 'x' does not exist."
+const NO_SUCH_DATABASE: u32 = 911;
+
+/// Whether the script makes or restores a database before this place.
+fn makes_database(script: &str, tokens: &[tsql::Token], before: usize) -> bool {
+    let words: Vec<&str> = tokens.iter().filter(|t| t.kind == Kind::Word && (t.start as usize) < before).map(|t| t.text(script)).collect();
+    let makes = |w: &[&str]| w[1].eq_ignore_ascii_case("DATABASE") && ["CREATE", "RESTORE"].iter().any(|m| w[0].eq_ignore_ascii_case(m));
+    words.windows(2).any(makes)
+}
+
 impl Server {
     /// The syntax errors in a script. Runs nothing.
     ///
@@ -45,7 +55,13 @@ impl Server {
             let sql = &script[b.text.clone()];
             // One for each batch: what follows the first is often only its echo.
             match c.run_quietly(sql, &cancel).await {
-                Err(Error::Server(m)) => out.extend(m.into_iter().map(|m| Mistake { range: place(script, &b.text, &m), text: m.text })),
+                Err(Error::Server(m)) => {
+                    // It looks for the database of a `USE` even now. One that this script
+                    // makes before cannot be there yet.
+                    let new = makes_database(script, &tokens, b.text.start);
+                    let real = m.into_iter().filter(|m| !(new && m.number == NO_SUCH_DATABASE));
+                    out.extend(real.map(|m| Mistake { range: place(script, &b.text, &m), text: m.text }));
+                }
                 other => drop(other?),
             }
         }

@@ -609,13 +609,13 @@ impl Render for ImportForm {
             })
             .children(error)
             .children(wanted.as_ref().err().filter(|e| !e.is_empty()).map(|e| div().text_sm().text_color(danger).child(e.clone())))
+            .children(progress(self.work.as_ref(), cx))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_end()
                     .gap_2()
-                    .children(progress(self.work.as_ref(), cx))
                     .when(!busy, |d| d.child(div().flex_1().text_xs().text_color(muted).child("All rows are imported, or none.")))
                     .child(
                         Button::new("import-go")

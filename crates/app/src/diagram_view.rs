@@ -1,7 +1,7 @@
 //! The tables of a database and their foreign keys as a picture. Only for looking:
 //! nothing is changed here.
 
-use crate::grid::{clip, grouped, rect};
+use crate::grid::{clip, counted, rect};
 use crate::picture::{Camera, Picture, READABLE};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -101,7 +101,10 @@ impl DiagramView {
         let d = &self.diagram;
         match self.reading {
             true if d.cards.is_empty() => "Reading the tables...".into(),
-            _ => format!("{} tables, {} foreign keys. F5 reads again", grouped(d.cards.len() as u64), grouped(d.lines.len() as u64)),
+            _ => {
+                let (tables, keys) = (d.cards.len() as u64, d.lines.len() as u64);
+                format!("{}, {}. F5 reads again", counted(tables, "table", "tables"), counted(keys, "foreign key", "foreign keys"))
+            }
         }
     }
 

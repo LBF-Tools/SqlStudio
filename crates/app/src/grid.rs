@@ -911,10 +911,8 @@ impl Grid {
             String::new()
         } else if self.arranging.is_some() {
             "Searching...".into()
-        } else if found == 1 {
-            "1 row".into()
         } else {
-            format!("{} rows", grouped(found))
+            counted(found, "row", "rows")
         };
         let step = |id: &'static str, label: &'static str, tip: &'static str| Button::new(id).label(label).tooltip(tip).small().ghost();
         div()
@@ -1001,6 +999,11 @@ pub fn grouped(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// "1 row" or "2,000 rows".
+pub fn counted(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", grouped(n), if n == 1 { one } else { many })
 }
 
 impl Render for Grid {
