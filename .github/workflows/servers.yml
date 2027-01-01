@@ -1,0 +1,152 @@
+# The tests that LocalDB cannot do: a whole SQL Server over TCP, with encryption,
+# memory-optimized tables, SQL Server Agent, and a second server that gets jobs from it.
+#
+# Everything is installed on a computer of GitHub that is thrown away afterwards. Never
+# run these steps at home. There is no password anywhere: Windows signs in.
+name: Servers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/servers.yml"
+      - "crates/tds/**"
+      - "crates/session/**"
+      - "crates/meta/**"
+      - "crates/edit/**"
+      - "vendor/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: servers-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST: 1.100.1-x86_64-pc-windows-gnu
+
+jobs:
+  tests:
+    name: SQL Server ${{ matrix.version }}
+    runs-on: windows-2025
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 2019
+            number: 15
+            from: https://download.microsoft.com/download/8/4/c/84c6c430-e0f5-476d-bf43-eaaa222a72e0/SQLServer2019-DEV-x64-ENU
+          - version: 2022
+            number: 16
+            from: https://download.microsoft.com/download/3/8/d/38de7036-2433-4207-8eae-06e247e17b25/SQLServer2022-DEV-x64-ENU
+    defaults:
+      run:
+        # Windows PowerShell, which can talk to SQL Server by itself.
+        shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: |
+          rustup toolchain install $env:RUST --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$env:RUST" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+
+      - name: Build the tests
+        run: cargo test --locked --no-run -p tds -p session -p meta -p edit
+
+      - name: Download SQL Server
+        env:
+          FROM: ${{ matrix.from }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force C:\sql | Out-Null
+          foreach ($kind in 'exe', 'box') {
+            curl.exe --fail --silent --show-error --location --retry 5 --output "C:\sql\sql.$kind" "$env:FROM.$kind"
+            if ($LASTEXITCODE) { throw "The download ended with $LASTEXITCODE" }
+          }
+          $s = Get-AuthenticodeSignature C:\sql\sql.exe
+          if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'This is not from Microsoft' }
+          $p = Start-Process C:\sql\sql.exe -ArgumentList '/qs', '/x:C:\sql\setup' -PassThru -Wait
+          if ($p.ExitCode) { throw "Unpacking ended with $($p.ExitCode)" }
+
+      - name: Install it twice
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in 'MSSQLSERVER', 'TARGET') {
+            $p = Start-Process C:\sql\setup\setup.exe -PassThru -Wait -ArgumentList '/q', '/ACTION=Install', '/FEATURES=SQLEngine', "/INSTANCENAME=$name",
+              '/SQLSVCACCOUNT="NT AUTHORITY\SYSTEM"', '/AGTSVCACCOUNT="NT AUTHORITY\SYSTEM"', '/AGTSVCSTARTUPTYPE=Automatic', '/TCPENABLED=1', '/UPDATEENABLED=0',
+              "/SQLSYSADMINACCOUNTS=`"$env:USERDOMAIN\$env:USERNAME`" `"NT AUTHORITY\SYSTEM`"", '/IACCEPTSQLSERVERLICENSETERMS'
+            if ($p.ExitCode -notin 0, 3010) {
+              Get-ChildItem 'C:\Program Files\Microsoft SQL Server\*\Setup Bootstrap\Log\Summary.txt' | Get-Content
+              throw "Setup ended with $($p.ExitCode)"
+            }
+          }
+
+      - name: Ports, and one server as the master of the other
+        env:
+          NUMBER: ${{ matrix.number }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server'
+          foreach ($i in @{ id = 'MSSQLSERVER'; port = '1433' }, @{ id = 'TARGET'; port = '1435' }) {
+            $ip = "$root\MSSQL$env:NUMBER.$($i.id)\MSSQLServer\SuperSocketNetLib\Tcp\IPAll"
+            Set-ItemProperty $ip TcpPort $i.port; Set-ItemProperty $ip TcpDynamicPorts ''
+          }
+          # The Agent wants a trusted certificate of the master, unless it is told otherwise.
+          Set-ItemProperty "$root\MSSQL$env:NUMBER.TARGET\SQLServerAgent" MsxEncryptChannelOptions 0 -Type DWord
+          Restart-Service MSSQLSERVER, 'MSSQL$TARGET' -Force
+          Start-Service SQLSERVERAGENT, 'SQLAgent$TARGET'
+          function Ask($server, $sql) {
+            $c = New-Object System.Data.SqlClient.SqlConnection "Server=$server;Integrated Security=true;Connect Timeout=60"
+            $c.Open(); $q = $c.CreateCommand(); $q.CommandText = $sql; $q.CommandTimeout = 120
+            try { $q.ExecuteScalar() } finally { $c.Close() }
+          }
+          Ask 'localhost,1433' 'SELECT @@VERSION'
+          Ask 'localhost,1435' 'SELECT @@VERSION'
+          Start-Sleep 10
+          Ask 'localhost,1435' "EXEC msdb.dbo.sp_msx_enlist @msx_server_name = N'$env:COMPUTERNAME', @location = N'here';"
+          "Enlisted: " + (Ask 'localhost,1433' 'SELECT MAX(server_name) FROM msdb.dbo.systargetservers')
+
+      - name: Encryption with the certificate that the server made up
+        env:
+          TEST_SQL_SERVER: localhost,1433
+        run: cargo test --locked -p tds --test encryption -- --ignored --nocapture
+
+      - name: All tests
+        if: always()
+        env:
+          TEST_SQL_SERVER: localhost,1433
+        run: cargo test --locked --no-fail-fast -p tds -p session -p meta -p edit
+
+      - name: Memory-optimized tables, compression and jobs
+        if: always()
+        env:
+          TEST_SQL_SERVER: localhost,1433
+          TEST_SQL_TARGET: localhost,1435
+        run: |
+          cargo test --locked -p edit --test server -- --ignored --nocapture memory_optimized; $a = $LASTEXITCODE
+          cargo test --locked -p meta --test server -- --ignored --nocapture --test-threads 1 memory_optimized a_job_ a_compressed_backup; $b = $LASTEXITCODE
+          if ($a -or $b) { exit 1 }
+
+      - name: Encryption with a certificate that this computer trusts
+        if: always()
+        env:
+          NUMBER: ${{ matrix.number }}
+          TEST_SQL_SERVER: localhost,1433
+          TEST_SQL_CERTIFICATE: 1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $c = New-SelfSignedCertificate -DnsName localhost, $env:COMPUTERNAME -CertStoreLocation Cert:\LocalMachine\My -KeySpec KeyExchange -Provider 'Microsoft RSA SChannel Cryptographic Provider'
+          Export-Certificate $c -FilePath C:\sql\own.cer | Out-Null
+          Import-Certificate C:\sql\own.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          Set-ItemProperty "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\MSSQL$env:NUMBER.MSSQLSERVER\MSSQLServer\SuperSocketNetLib" Certificate $c.Thumbprint.ToLower()
+          Restart-Service MSSQLSERVER -Force
+          $ErrorActionPreference = 'Continue'
+          cargo test --locked -p tds --test encryption -- --ignored --nocapture
+          exit $LASTEXITCODE

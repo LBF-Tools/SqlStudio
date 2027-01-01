@@ -59,6 +59,10 @@ pub struct Job {
     pub last: JobOutcome,
     pub last_run: Option<String>,
     pub next_run: Option<String>,
+    /// The master server that sent it here. Only there it can be changed.
+    pub master: Option<String>,
+    /// This is the master server, and the job runs on others.
+    pub sent_out: bool,
 }
 
 /// Whether anything can run at all.
@@ -96,6 +100,15 @@ pub struct JobRun {
     pub message: String,
 }
 
+/// Another server that runs a job of this one, and how it went there.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct JobTarget {
+    pub server: String,
+    pub last: JobOutcome,
+    pub last_run: Option<String>,
+    pub message: String,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct JobDetails {
     pub steps: Vec<JobStep>,
@@ -105,6 +118,8 @@ pub struct JobDetails {
     pub history: Vec<JobRun>,
     /// More than that is not shown.
     pub cut: bool,
+    /// Where a job of a master server runs. This server itself is not among them.
+    pub targets: Vec<JobTarget>,
 }
 
 /// Lines of history that are kept.
@@ -129,8 +144,10 @@ impl Server {
             Err(Error::Server(_)) => Agent::Unknown,
             Err(e) => return Err(e),
         };
+        let me = lease.query("SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ServerName')) AS name;").await?;
+        let me = me.first().and_then(Table::first).map(|r| r.text("name")).unwrap_or_default();
         let t = lease.query("EXEC dbo.sp_help_job;").await?;
-        let mut jobs: Vec<Job> = t.first().map(|t| t.rows().map(job).collect()).unwrap_or_default();
+        let mut jobs: Vec<Job> = t.first().map(|t| t.rows().map(|r| job(r, &me)).collect()).unwrap_or_default();
         jobs.sort_by_cached_key(|j| (j.doing.is_none(), j.name.to_lowercase()));
         Ok((agent, jobs))
     }
@@ -141,6 +158,13 @@ impl Server {
         let steps = lease.query(&format!("EXEC dbo.sp_help_jobstep @job_id = '{id}';")).await?;
         let schedules = lease.query(&format!("EXEC dbo.sp_help_jobschedule @job_id = '{id}', @include_description = 1;")).await?;
         let history = lease.query(&format!("EXEC dbo.sp_help_jobhistory @job_id = '{id}', @mode = 'FULL';")).await?;
+        let targets = match lease.query(&format!("EXEC dbo.sp_help_jobserver @job_id = '{id}', @show_last_run_details = 1;")).await {
+            // 0 is this server.
+            Ok(t) => t.first().map(|t| t.rows().filter(|r| r.number("server_id") != 0).map(target).collect()).unwrap_or_default(),
+            // Whoever may see the job may not see this on every version. The rest is worth more.
+            Err(Error::Server(_)) => vec![],
+            Err(e) => return Err(e),
+        };
         let steps: Vec<JobStep> = steps.first().map(|t| t.rows().map(step).collect()).unwrap_or_default();
         let sentence = |r: Row<'_>| {
             let off = if r.flag("enabled") { "" } else { " (turned off)" };
@@ -150,7 +174,7 @@ impl Server {
         let mut lines = history.first().map(|t| t.rows().take(MOST + 1).map(run).collect::<Vec<_>>()).unwrap_or_default();
         let cut = lines.len() > MOST;
         lines.truncate(MOST);
-        Ok(JobDetails { steps, schedules, history: in_order(lines), cut })
+        Ok(JobDetails { steps, schedules, history: in_order(lines), cut, targets })
     }
 
     /// Asks the Agent to start a job. It goes on after this returns.
@@ -170,7 +194,24 @@ fn guid(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_hexdigit() || *c == '-').collect()
 }
 
-fn job(r: Row<'_>) -> Job {
+/// Who sent a job here, if that was not this server. The name may be cut off.
+fn master(from: &str, me: &str) -> Option<String> {
+    let (from, me) = (from.trim(), me.to_lowercase());
+    let here = from.is_empty() || from.eq_ignore_ascii_case("(local)") || me.is_empty() || me == from.to_lowercase();
+    (!here && !(from.chars().count() == 30 && me.starts_with(&from.to_lowercase()))).then(|| from.to_string())
+}
+
+fn target(r: Row<'_>) -> JobTarget {
+    let last_run = moment(r.number("last_run_date"), r.number("last_run_time"));
+    JobTarget {
+        server: r.text("server_name"),
+        last: if last_run.is_some() { JobOutcome::of(Some(r.number("last_run_outcome"))) } else { JobOutcome::Unknown },
+        last_run,
+        message: r.text("last_outcome_message"),
+    }
+}
+
+fn job(r: Row<'_>, me: &str) -> Job {
     let step = r.text("current_execution_step");
     let at = if step.is_empty() || step.starts_with("0 ") { String::new() } else { format!(", step {step}") };
     let doing = match r.number("current_execution_status") {
@@ -195,6 +236,8 @@ fn job(r: Row<'_>) -> Job {
         last: if last_run.is_some() { JobOutcome::of(Some(r.number("last_run_outcome"))) } else { JobOutcome::Unknown },
         last_run,
         next_run: moment(r.number("next_run_date"), r.number("next_run_time")),
+        master: master(&r.text("originating_server"), me),
+        sent_out: r.number("type") == 2,
     }
 }
 
@@ -348,6 +391,18 @@ mod tests {
         assert_eq!((seconds(13005), seconds(1_000_000), seconds(7)), (5405, 360_000, 7));
         assert_eq!((long(5405), long(7), long(60)), ("1:30:05".into(), "7 s".into(), "0:01:00".into()));
         assert_eq!(guid("7a15'; DROP TABLE x--"), "7a15DABE--");
+    }
+
+    #[test]
+    fn only_another_server_is_a_master() {
+        for here in ["", "(local)", "box\\one", "BOX\\ONE"] {
+            assert_eq!(master(here, "BOX\\One"), None, "{here}");
+        }
+        assert_eq!(master("BOX", "BOX\\ONE").as_deref(), Some("BOX"));
+        let long = "a-computer-with-a-long-name\\and-an-instance";
+        assert_eq!(master(&long[..30], long), None);
+        // Nobody told us who we are, so nothing is claimed.
+        assert_eq!(master("BOX", ""), None);
     }
 
     #[test]

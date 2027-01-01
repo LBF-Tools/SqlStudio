@@ -18,6 +18,8 @@ pub struct Columns(HashSet<String>);
 pub const ADDED: &[(&str, u32)] = &[
     ("tables.is_memory_optimized", 12),
     ("tables.durability", 12),
+    ("table_types.is_memory_optimized", 12),
+    ("hash_indexes", 12),
     ("tables.temporal_type", 13),
     ("tables.history_table_id", 13),
     ("tables.history_retention_period", 14),

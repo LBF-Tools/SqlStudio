@@ -642,3 +642,45 @@ async fn a_login_with_few_rights_edits_what_it_may() {
     assert_eq!(db.list(&format!("SELECT COUNT(*) FROM sys.server_principals WHERE name = '{user}'")).await, ["0"]);
     db.drop().await;
 }
+
+/// The server locks no rows of these, and wants to be told in a transaction how they are read.
+#[tokio::test]
+#[ignore = "needs memory-optimized tables, which LocalDB cannot make, see TEST_SQL_SERVER"]
+async fn rows_of_a_memory_optimized_table_are_edited() {
+    let mut db = Db::new(
+        "DECLARE @f nvarchar(400) = (SELECT REPLACE(physical_name, '.mdf', '_memory') FROM sys.database_files WHERE file_id = 1); \
+         ALTER DATABASE CURRENT ADD FILEGROUP InMemory CONTAINS MEMORY_OPTIMIZED_DATA; \
+         EXEC(N'ALTER DATABASE CURRENT ADD FILE (NAME = memory, FILENAME = ''' + @f + N''') TO FILEGROUP InMemory');\nGO\n\
+         CREATE TABLE dbo.Fast (Id int NOT NULL PRIMARY KEY NONCLUSTERED HASH WITH (BUCKET_COUNT = 64), Name nvarchar(50) NULL) WITH (MEMORY_OPTIMIZED = ON);\nGO\n\
+         INSERT dbo.Fast VALUES (1, N'one'), (2, N'two'), (3, N'three');",
+    )
+    .await;
+    let all = "SELECT CONCAT(Id, ' ', Name) FROM dbo.Fast ORDER BY Id";
+    let mut e = db.open("dbo.Fast").await;
+    assert!(e.table.in_memory);
+    e.set(0, "Name", Some("first"));
+    e.changes.deleted.insert(1);
+    e.add(&[("Id", Some("4")), ("Name", Some("four"))]);
+    e.apply().await.unwrap();
+    assert_eq!(db.list(all).await, ["1 first", "3 three", "4 four"]);
+    // The script works by itself as well.
+    let mut e = db.open("dbo.Fast").await;
+    e.set(0, "Name", Some("again"));
+    let text = e.script().text();
+    db.run(&text).await;
+    assert_eq!(db.list(all).await[0], "1 again");
+    // Somebody was faster.
+    let mut e = db.open("dbo.Fast").await;
+    e.set(0, "Name", Some("mine"));
+    db.run("UPDATE dbo.Fast SET Name = N'theirs' WHERE Id = 1").await;
+    assert!(matches!(e.apply().await, Err(Failure::Conflicts(c)) if c.len() == 1));
+    // Somebody is at it just now. There is no lock to wait for.
+    let mut e = db.open("dbo.Fast").await;
+    e.set(0, "Name", Some("mine"));
+    db.run("BEGIN TRANSACTION; UPDATE dbo.Fast WITH (SNAPSHOT) SET Name = N'not yet' WHERE Id = 1").await;
+    let refused = e.refused().await;
+    db.run("ROLLBACK").await;
+    assert!(refused.contains("at the same moment"), "{refused}");
+    assert_eq!(db.list(all).await, ["1 theirs", "3 three", "4 four"]);
+    db.drop().await;
+}

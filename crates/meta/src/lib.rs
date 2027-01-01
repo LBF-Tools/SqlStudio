@@ -43,7 +43,7 @@ pub use details::{Check, Column, Details, ForeignKey, Index, IndexKind, NamedTex
 pub use follow::Jump;
 pub use generate::{Generate, Progress};
 pub use import::{Import, ImportColumn, ImportError, Problem, TableColumn};
-pub use jobs::{Agent, Job, JobDetails, JobOutcome, JobRun, JobStep, history_rows, job_rows, step_rows};
+pub use jobs::{Agent, Job, JobDetails, JobOutcome, JobRun, JobStep, JobTarget, history_rows, job_rows, step_rows};
 pub use rows::{quote, text_literal};
 pub use script::How;
 pub use server::{Database, Server};

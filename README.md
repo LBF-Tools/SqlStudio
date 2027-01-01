@@ -84,7 +84,7 @@ It takes the same switches as SSMS: `app.exe -S server -d database file.sql`.
 | `cargo xtask measure` | Every other budget, in the real window |
 | `cargo xtask package` | The installer, in `target/installer` |
 
-The tests need a SQL Server they may create databases on: the LocalDB instance `SqlStudioDev` (`sqllocaldb create SqlStudioDev`), or the server named in `TEST_SQL_SERVER`.
+The tests need a SQL Server they may create databases on: the LocalDB instance `SqlStudioDev` (`sqllocaldb create SqlStudioDev`), or the server named in `TEST_SQL_SERVER`. What LocalDB cannot do, such as encryption and jobs, runs [on GitHub](.github/workflows/servers.yml) with SQL Server 2019 and 2022.
 
 The code is a set of small crates, and only `app` knows about the window:
 

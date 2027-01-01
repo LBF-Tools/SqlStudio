@@ -4,7 +4,7 @@
 //! that nobody takes an incomplete script for a complete one.
 
 use crate::catalog::Object;
-use crate::details::{Check, Compression, Details, ForeignKey, Graph, Index, IndexKind, Space};
+use crate::details::{Check, Compression, Details, ForeignKey, Graph, InMemory, Index, IndexKind, Space};
 use crate::rows::{quote, text_literal};
 use std::fmt::Write as _;
 use tsql::{Kind as Token, lex};
@@ -110,7 +110,27 @@ fn index_options(i: &Index) -> Vec<String> {
 fn key(i: &Index) -> String {
     let kind = if i.kind == IndexKind::PrimaryKey { "PRIMARY KEY" } else { "UNIQUE" };
     let clustered = if i.clustered { "CLUSTERED" } else { "NONCLUSTERED" };
+    if i.buckets > 0 {
+        return format!("{kind} {}", hash(i));
+    }
     format!("{kind} {clustered} ({}){}", key_list(i), with(&index_options(i)))
+}
+
+/// `NONCLUSTERED HASH ([Id]) WITH (BUCKET_COUNT = 1024)`. Its columns have no order.
+fn hash(i: &Index) -> String {
+    let columns: Vec<&String> = i.keys.iter().map(|k| &k.0).collect();
+    format!("NONCLUSTERED HASH ({}) WITH (BUCKET_COUNT = {})", names(columns), i.buckets)
+}
+
+/// An index that is made with its table, as a memory-optimized one wants it.
+fn index_inside(i: &Index) -> String {
+    let name = quote(&i.name);
+    let unique = if i.unique { "UNIQUE " } else { "" };
+    match () {
+        () if i.buckets > 0 => format!("INDEX {name} {unique}{}", hash(i)),
+        () if i.columnstore => format!("INDEX {name} CLUSTERED COLUMNSTORE{}", with(&i.options)),
+        () => format!("INDEX {name} {unique}NONCLUSTERED ({})", key_list(i)),
+    }
 }
 
 /// Adds a check to a table that is there. One that was switched off stays so.
@@ -202,8 +222,12 @@ impl Details {
         if let Some(t) = &self.table.temporal {
             lines.push(format!("PERIOD FOR SYSTEM_TIME ({}, {})", quote(&t.from), quote(&t.to)));
         }
-        let keys = self.indexes.iter().filter(|i| i.kind != IndexKind::Index);
-        lines.extend(keys.map(|i| format!("{}{}{}", named(&i.name, i.unnamed && !i.disabled), key(i), index_on(i, &self.table.space))));
+        let (keys, indexes): (Vec<&Index>, Vec<&Index>) = self.indexes.iter().partition(|i| i.kind != IndexKind::Index);
+        let place = |i: &Index| if self.table.memory.is_some() { String::new() } else { index_on(i, &self.table.space) };
+        lines.extend(keys.iter().map(|i| format!("{}{}{}", named(&i.name, i.unnamed && !i.disabled), key(i), place(i))));
+        if self.table.memory.is_some() {
+            lines.extend(indexes.iter().map(|i| index_inside(i)));
+        }
         let graph = match self.table.graph {
             Some(Graph::Node) => " AS NODE",
             Some(Graph::Edge) => " AS EDGE",
@@ -211,11 +235,18 @@ impl Details {
         };
         // An edge can do without columns of its own.
         let lines = if lines.is_empty() { String::new() } else { format!(" (\n    {}\n)", lines.join(",\n    ")) };
-        let mut sql = format!("CREATE TABLE {}{lines}{graph}{}", self.quoted(), on(&self.table.space));
-        if let Some(g) = &self.table.large_values {
-            let _ = write!(sql, " TEXTIMAGE_ON {}", quote(g));
+        let mut sql = format!("CREATE TABLE {}{lines}{graph}", self.quoted());
+        let mut options = vec![];
+        if let Some(m) = self.table.memory {
+            let keeps = if m == InMemory::Durable { "SCHEMA_AND_DATA" } else { "SCHEMA_ONLY" };
+            options.extend(["MEMORY_OPTIMIZED = ON".to_string(), format!("DURABILITY = {keeps}")]);
+        } else {
+            sql += &on(&self.table.space);
+            if let Some(g) = &self.table.large_values {
+                let _ = write!(sql, " TEXTIMAGE_ON {}", quote(g));
+            }
+            options = compression(&self.table.heap_compression, false);
         }
-        let mut options = compression(&self.table.heap_compression, false);
         if let Some(t) = self.table.temporal.as_ref().filter(|t| !t.history.is_empty()) {
             let keep = t.retention.as_ref().map(|r| format!(", HISTORY_RETENTION_PERIOD = {r}")).unwrap_or_default();
             options.push(format!("SYSTEM_VERSIONING = ON (HISTORY_TABLE = {}{keep})", t.history));
@@ -273,6 +304,10 @@ impl Details {
 
     /// Indexes that are not keys, also those of a view.
     pub(crate) fn indexes_to(&self, out: &mut Script) {
+        if self.table.memory.is_some() {
+            // They were made with the table.
+            return;
+        }
         for i in self.indexes.iter().filter(|i| i.kind == IndexKind::Index) {
             out.batch(&self.create_index(i));
         }
@@ -292,7 +327,7 @@ impl Details {
         }
         self.indexes_to(out);
         let table = self.quoted();
-        if !matches!(self.table.lock_escalation.as_str(), "" | "TABLE") {
+        if !matches!(self.table.lock_escalation.as_str(), "" | "TABLE") && self.table.memory.is_none() {
             out.batch(&format!("ALTER TABLE {table} SET (LOCK_ESCALATION = {});", self.table.lock_escalation));
         }
         for c in &self.checks {
@@ -339,7 +374,9 @@ impl Details {
     pub(crate) fn create_type(&self) -> String {
         let mut lines = self.column_lines(true);
         for i in &self.indexes {
-            lines.push(if i.kind == IndexKind::Index {
+            lines.push(if i.kind == IndexKind::Index && self.table.memory.is_some() {
+                index_inside(i)
+            } else if i.kind == IndexKind::Index {
                 let clustered = if i.clustered { "CLUSTERED" } else { "NONCLUSTERED" };
                 let unique = if i.unique { "UNIQUE " } else { "" };
                 format!("INDEX {} {unique}{clustered} ({})", quote(&i.name), key_list(i))
@@ -348,7 +385,8 @@ impl Details {
             });
         }
         lines.extend(self.checks.iter().map(check));
-        format!("CREATE TYPE {} AS TABLE (\n    {}\n);", self.quoted(), lines.join(",\n    "))
+        let memory = if self.table.memory.is_some() { "\nWITH (MEMORY_OPTIMIZED = ON)" } else { "" };
+        format!("CREATE TYPE {} AS TABLE (\n    {}\n){memory};", self.quoted(), lines.join(",\n    "))
     }
 
     // ---- Statements to start from ----------------------------------------------
@@ -499,6 +537,48 @@ mod tests {
         assert_eq!(module("CREATE TRIGGER t ON DATABASE", &object("", "t"), How::Create).unwrap(), "CREATE TRIGGER t ON DATABASE");
         assert_eq!(module("CREATE TABLE x (a int)", &o, How::Create), None);
         assert_eq!(module("", &o, How::Create), None);
+    }
+
+    /// As an ordinary table it would be another one, and nobody would notice.
+    #[test]
+    fn a_memory_optimized_table_stays_one() {
+        let column = |name: &str| crate::details::Column { name: name.into(), type_name: "int".into(), ..Default::default() };
+        let keys = |names: &[(&str, bool)]| names.iter().map(|(n, d)| (n.to_string(), *d)).collect();
+        // The server gives every index a place, which must not be written here.
+        let space = Space { name: "Other".into(), default: false, partitioned_by: None };
+        let mut d = Details {
+            schema: "dbo".into(),
+            name: "Fast".into(),
+            columns: vec![column("Id"), column("Code")],
+            indexes: vec![
+                Index {
+                    name: "PK".into(),
+                    kind: IndexKind::PrimaryKey,
+                    buckets: 64,
+                    keys: keys(&[("Id", false)]),
+                    space: space.clone(),
+                    ..Default::default()
+                },
+                Index { name: "IX".into(), unique: true, keys: keys(&[("Code", true), ("Id", false)]), space, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        d.table.ansi_nulls = true;
+        d.table.memory = Some(InMemory::StructureOnly);
+        let mut out = Script::default();
+        d.table_to(&mut out);
+        assert_eq!(
+            out.0,
+            "CREATE TABLE [dbo].[Fast] (\n    [Id] int NOT NULL,\n    [Code] int NOT NULL,\n    \
+             CONSTRAINT [PK] PRIMARY KEY NONCLUSTERED HASH ([Id]) WITH (BUCKET_COUNT = 64),\n    \
+             INDEX [IX] UNIQUE NONCLUSTERED ([Code] DESC, [Id])\n)\nWITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_ONLY);\nGO\n"
+        );
+        assert!(d.create_type().ends_with("\n)\nWITH (MEMORY_OPTIMIZED = ON);"), "{}", d.create_type());
+        // The designer says so before it does anything.
+        let mut design = crate::Design::of(&d);
+        assert_eq!(design.changes(&d).unwrap().script, "");
+        design.fields.remove(1);
+        assert!(design.changes(&d).unwrap_err()[0].contains("memory-optimized"));
     }
 
     #[test]

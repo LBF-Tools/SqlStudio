@@ -25,6 +25,8 @@ pub struct Table {
     pub unreadable: Vec<String>,
     pub may_insert: bool,
     pub may_delete: bool,
+    /// Memory-optimized: the server keeps versions of its rows instead of locking them.
+    pub in_memory: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -78,7 +80,8 @@ impl Table {
             (0..s.rows()).map(|r| (0..s.columns().len()).map(|c| text(r, c)).collect()).collect()
         };
         let first = |s: &ResultSet| rows(s).into_iter().filter_map(|r| r.into_iter().next()).collect::<Vec<_>>();
-        let Some([schema, table, inserts, deletes]) = rows(name).into_iter().next().and_then(|r| <[String; 4]>::try_from(r).ok()) else {
+        let Some([schema, table, inserts, deletes, memory]) = rows(name).into_iter().next().and_then(|r| <[String; 5]>::try_from(r).ok())
+        else {
             return Err(Error::Connection("The table is not there any more, or you may not see it.".into()));
         };
         let yes = |t: &str| t == "1";
@@ -115,6 +118,7 @@ impl Table {
             unreadable: hidden.into_iter().filter_map(|r| r.into_iter().next()).collect(),
             may_insert: yes(&inserts),
             may_delete: yes(&deletes),
+            in_memory: yes(&memory),
         })
     }
 
@@ -198,7 +202,8 @@ impl Table {
 /// script needs would take the server most of a second the first time.
 const TABLE: &str = "\
 SELECT s.name, o.name, ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + '.' + QUOTENAME(o.name), 'OBJECT', 'INSERT'), 1), \
-    ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + '.' + QUOTENAME(o.name), 'OBJECT', 'DELETE'), 1)
+    ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + '.' + QUOTENAME(o.name), 'OBJECT', 'DELETE'), 1), \
+    ISNULL(CONVERT(int, OBJECTPROPERTYEX(@id, 'TableIsMemoryOptimized')), 0)
 FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.object_id = @id;
 SELECT c.name, CAST(c.is_nullable AS int), CASE WHEN c.is_identity = 1 OR c.is_computed = 1 OR c.system_type_id = 189 OR c.is_column_set = 1 \
     OR COLUMNPROPERTY(c.object_id, c.name, 'GeneratedAlwaysType') > 0 THEN 1 ELSE 0 END, CASE WHEN c.default_object_id <> 0 THEN 1 ELSE 0 END, ISNULL(c.collation_name, ''), \

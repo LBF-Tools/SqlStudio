@@ -8,7 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, resizable::resizable_panel, resizable::v_resizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use meta::{Agent, Job, JobDetails, JobOutcome, Server, history_rows, job_rows, step_rows};
+use meta::{Agent, Job, JobDetails, JobOutcome, JobTarget, Server, history_rows, job_rows, step_rows};
 use session::Engine;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,6 +16,16 @@ use std::time::Duration;
 
 /// How often it is read again while a job runs.
 const PAUSE: Duration = Duration::from_secs(3);
+
+/// Lines about other servers, so that the history keeps its room.
+const MOST_TARGETS: usize = 5;
+
+/// How a job of a master server went on one of the others.
+fn told(t: &JobTarget) -> String {
+    let Some(at) = &t.last_run else { return format!("Runs on {}. It has not reported anything yet.", t.server) };
+    let message = if t.message.trim().is_empty() { String::new() } else { format!(". {}", t.message.trim()) };
+    format!("Runs on {}. Last run {at}: {}{message}", t.server, if t.last.name().is_empty() { "not known how" } else { t.last.name() })
+}
 
 pub enum JobsEvent {
     /// The status bar has news.
@@ -273,6 +283,11 @@ impl JobsView {
         } else {
             "The step that runs now is broken off, and the ones after it do not run. What was done before stays.".into()
         });
+        if j.sent_out {
+            lines.push(
+                "This job belongs to other servers: each of them is told, and does it when it asks for its orders the next time.".into(),
+            );
+        }
         if start && !j.enabled {
             lines.push("This job is turned off, so it only runs when somebody starts it.".into());
         }
@@ -358,11 +373,25 @@ impl JobsView {
             Some(Ok(d)) if d.cut => vec![line(format!("Only the last {} lines are shown.", grouped(d.history.len() as u64)), muted)],
             Some(Ok(_)) => vec![],
         };
+        let mut places = vec![];
+        if let Some(m) = &j.master {
+            places.push(line(format!("The master server {m} sent this job. It can only be changed there."), muted));
+        }
+        if let Some(Ok(d)) = &self.details {
+            // Where it failed comes first, because not all of them may fit.
+            let (bad, good): (Vec<_>, Vec<_>) = d.targets.iter().partition(|t| t.last == JobOutcome::Failed);
+            let all = bad.into_iter().chain(good).map(|t| line(told(t), if t.last == JobOutcome::Failed { danger } else { muted }));
+            places.extend(all.take(MOST_TARGETS));
+            if d.targets.len() > MOST_TARGETS {
+                places.push(line(format!("It runs on {} servers in all.", d.targets.len()), muted));
+            }
+        }
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(bar)
+            .children(places)
             .children(details)
             .children(self.part_grid.as_ref().map(|g| div().flex_1().min_h_0().child(kept(g, window))))
             .into_any_element()

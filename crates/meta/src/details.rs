@@ -38,6 +38,16 @@ pub(crate) struct TableOptions {
     pub temporal: Option<Temporal>,
     pub graph: Option<Graph>,
     pub ledger: Option<Ledger>,
+    pub memory: Option<InMemory>,
+}
+
+/// A memory-optimized table or table type. It has no place in a filegroup, all of its
+/// indexes are made with it, and it cannot be changed in a transaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InMemory {
+    Durable,
+    /// Its rows are gone when the server starts again.
+    StructureOnly,
 }
 
 /// The server adds columns of its own to these. They have names such as `$node_id`
@@ -132,6 +142,8 @@ pub struct Index {
     pub kind: IndexKind,
     pub clustered: bool,
     pub columnstore: bool,
+    /// How many buckets a hash index has. 0 for every other kind.
+    pub(crate) buckets: i64,
     pub unique: bool,
     /// The server made the name up.
     pub(crate) unnamed: bool,
@@ -306,7 +318,7 @@ fn read(t: &[Rows]) -> Option<Details> {
                 d.table.heap_compression = compressed(0);
                 continue;
             }
-            1 | 2 | 5 | 6 => {}
+            1 | 2 | 5 | 6 | 7 => {}
             _ => {
                 d.unsupported.push(format!("{} index {}", r.text("type_desc").to_lowercase(), r.text("name")));
                 continue;
@@ -361,6 +373,7 @@ fn read(t: &[Rows]) -> Option<Details> {
             },
             clustered: matches!(kind, 1 | 5),
             columnstore,
+            buckets: r.number("buckets"),
             unique: r.flag("is_unique"),
             unnamed: r.flag("system_named"),
             keys,
@@ -440,6 +453,11 @@ fn read(t: &[Rows]) -> Option<Details> {
         (_, true) => Some(Graph::Edge),
         _ => None,
     };
+    d.table.memory = match (o.flag("in_memory"), o.number("durability")) {
+        (false, _) => None,
+        (true, 1) => Some(InMemory::StructureOnly),
+        (true, _) => Some(InMemory::Durable),
+    };
     if matches!(o.number("ledger_type"), 2 | 3) {
         d.table.ledger = Some(Ledger {
             append_only: o.number("ledger_type") == 3,
@@ -477,6 +495,7 @@ SELECT ISNULL(ts.name, s.name) AS schema_name, ISNULL(tt.name, o.name) AS name, 
     {?periods|CASE WHEN t.history_table_id IS NOT NULL AND OBJECT_NAME(t.history_table_id) IS NULL THEN 1 ELSE 0 END|0} AS history_unseen, \
     {t:tables.history_retention_period|0} AS retention, {t:tables.history_retention_period_unit_desc|''} AS retention_unit, \
     {t:tables.is_node|0} AS is_node, {t:tables.is_edge|0} AS is_edge, {t:tables.ledger_type|0} AS ledger_type, \
+    CASE WHEN {t:tables.is_memory_optimized|0} = 1 OR {tt:table_types.is_memory_optimized|0} = 1 THEN 1 ELSE 0 END AS in_memory, {t:tables.durability|0} AS durability, \
     (SELECT QUOTENAME(OBJECT_SCHEMA_NAME(v.id)) + '.' + QUOTENAME(OBJECT_NAME(v.id)) FROM (SELECT {t:tables.ledger_view_id|NULL} AS id) v) AS ledger_view
 FROM sys.all_objects o JOIN sys.schemas s ON s.schema_id = o.schema_id LEFT JOIN sys.tables t ON t.object_id = o.object_id
 LEFT JOIN sys.table_types tt ON tt.type_table_object_id = o.object_id LEFT JOIN sys.schemas ts ON ts.schema_id = tt.schema_id
@@ -506,7 +525,8 @@ SELECT i.index_id, i.name, i.type, i.type_desc, i.is_unique, i.ignore_dup_key, i
     i.is_disabled, i.allow_row_locks, i.allow_page_locks, i.filter_definition, \
     CASE WHEN i.has_filter = 1 AND i.filter_definition IS NULL THEN 1 ELSE 0 END AS filter_unseen, ds.name AS space_name, RTRIM(ds.type) AS space_type, ds.is_default AS space_default, \
     ISNULL(st.no_recompute, 0) AS no_recompute, {st:stats.is_incremental|0} AS is_incremental, ISNULL(k.is_system_named, 0) AS system_named, \
-    {i:indexes.optimize_for_sequential_key|0} AS sequential, {i:indexes.compression_delay|0} AS compression_delay
+    {i:indexes.optimize_for_sequential_key|0} AS sequential, {i:indexes.compression_delay|0} AS compression_delay, \
+    {?hash_indexes|(SELECT h.bucket_count FROM sys.hash_indexes h WHERE h.object_id = i.object_id AND h.index_id = i.index_id)|0} AS buckets
 FROM sys.indexes i LEFT JOIN sys.data_spaces ds ON ds.data_space_id = i.data_space_id
 LEFT JOIN sys.stats st ON st.object_id = i.object_id AND st.stats_id = i.index_id
 LEFT JOIN sys.key_constraints k ON k.parent_object_id = i.object_id AND k.unique_index_id = i.index_id
@@ -534,9 +554,8 @@ LEFT JOIN sys.columns c ON p.class = 1 AND c.object_id = p.major_id AND c.column
 LEFT JOIN sys.indexes i ON p.class = 7 AND i.object_id = p.major_id AND i.index_id = p.minor_id
 WHERE p.class IN (1, 7) AND (p.major_id = @id OR o.parent_object_id = @id AND o.type IN ('C', 'D', 'F', 'PK', 'UQ')) \
 ORDER BY p.class, p.major_id, p.minor_id, p.name;
-SELECT 'memory-optimized table' AS what FROM sys.tables t WHERE t.object_id = @id AND {t:tables.is_memory_optimized|0} = 1
+SELECT 'external table' AS what FROM sys.tables t WHERE t.object_id = @id AND {t:tables.is_external|0} = 1
 {?edge_constraints|UNION ALL SELECT 'edge constraint ' + name FROM sys.edge_constraints WHERE parent_object_id = @id|}
-UNION ALL SELECT 'external table' FROM sys.tables t WHERE t.object_id = @id AND {t:tables.is_external|0} = 1
 UNION ALL SELECT 'FileTable' FROM sys.tables t WHERE t.object_id = @id AND t.is_filetable = 1
 UNION ALL SELECT 'change data capture' FROM sys.tables t WHERE t.object_id = @id AND t.is_tracked_by_cdc = 1
 UNION ALL SELECT 'replication' FROM sys.tables t WHERE t.object_id = @id AND (t.is_published = 1 OR t.is_merge_published = 1)

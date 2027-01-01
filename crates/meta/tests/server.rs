@@ -2838,3 +2838,146 @@ async fn a_database_moves_to_another_version() {
     a.drop().await;
     b.drop().await;
 }
+
+const IN_MEMORY: &str = "DECLARE @f nvarchar(400) = (SELECT REPLACE(physical_name, '.mdf', '_memory') FROM sys.database_files WHERE file_id = 1); \
+    ALTER DATABASE CURRENT ADD FILEGROUP InMemory CONTAINS MEMORY_OPTIMIZED_DATA; \
+    EXEC(N'ALTER DATABASE CURRENT ADD FILE (NAME = memory, FILENAME = ''' + @f + N''') TO FILEGROUP InMemory');";
+
+/// Scripts make the same tables again, an import fills one, and what would need a
+/// transaction is refused before anything happens.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs memory-optimized tables, which LocalDB cannot make, see TEST_SQL_SERVER"]
+async fn memory_optimized_tables_stay_what_they_are() {
+    let (mut a, mut b) = (Db::new().await, Db::new().await);
+    a.run(IN_MEMORY).await;
+    b.run(IN_MEMORY).await;
+    a.run(
+        "CREATE TABLE dbo.Fast (Id int IDENTITY(1, 1) NOT NULL CONSTRAINT PK_Fast PRIMARY KEY NONCLUSTERED, \
+             Code varchar(20) COLLATE Latin1_General_BIN2 NOT NULL, Amount decimal(9, 2) NOT NULL CONSTRAINT DF_Amount DEFAULT 0, \
+             INDEX IX_Code UNIQUE NONCLUSTERED HASH (Code) WITH (BUCKET_COUNT = 1024), INDEX IX_Amount NONCLUSTERED (Amount DESC, Id), \
+             CONSTRAINT CK_Amount CHECK (Amount >= 0)) WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA);\nGO\n\
+         CREATE TABLE dbo.Part (Id int NOT NULL PRIMARY KEY NONCLUSTERED HASH WITH (BUCKET_COUNT = 64), Fast int NOT NULL \
+             CONSTRAINT FK_Fast FOREIGN KEY REFERENCES dbo.Fast (Id)) WITH (MEMORY_OPTIMIZED = ON);\nGO\n\
+         CREATE TABLE dbo.Gone (Id int NOT NULL PRIMARY KEY NONCLUSTERED) WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_ONLY);\nGO\n\
+         CREATE TABLE dbo.Store (Id int NOT NULL PRIMARY KEY NONCLUSTERED, Price money, INDEX CCI CLUSTERED COLUMNSTORE) WITH (MEMORY_OPTIMIZED = ON);\nGO\n\
+         CREATE TABLE dbo.Kept (Id int NOT NULL PRIMARY KEY NONCLUSTERED, Since datetime2 GENERATED ALWAYS AS ROW START NOT NULL, \
+             Until datetime2 GENERATED ALWAYS AS ROW END NOT NULL, PERIOD FOR SYSTEM_TIME (Since, Until)) \
+             WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA, SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.OldKept));\nGO\n\
+         CREATE TYPE dbo.List AS TABLE (Id int NOT NULL, INDEX IX_Id NONCLUSTERED HASH (Id) WITH (BUCKET_COUNT = 256)) WITH (MEMORY_OPTIMIZED = ON);\nGO\n\
+         CREATE TYPE dbo.Ordinary AS TABLE (Id int NOT NULL PRIMARY KEY);\nGO\n\
+         CREATE PROCEDURE dbo.Count_Fast WITH NATIVE_COMPILATION, SCHEMABINDING AS BEGIN ATOMIC WITH (TRANSACTION ISOLATION LEVEL = SNAPSHOT, LANGUAGE = N'English') \
+             SELECT COUNT(*) AS n FROM dbo.Fast END;\nGO\n\
+         INSERT dbo.Fast (Code, Amount) VALUES ('a', 1), ('b', 2.5); INSERT dbo.Part VALUES (1, 1);",
+    )
+    .await;
+    let s = Server::new(options("master"), None);
+    let with_data = Generate { data: true, ..Default::default() };
+    let script = generate(&s, &a.name, with_data).await;
+    println!("{script}");
+    b.run(&script).await;
+    assert_eq!(generate(&s, &b.name, with_data).await.replace(&b.name, &a.name), script);
+    let facts = "SELECT CONCAT(t.name, ' ', t.is_memory_optimized, ' ', t.durability_desc, ' ', t.temporal_type) AS t FROM sys.tables t \
+        UNION ALL SELECT CONCAT(name, ' ', is_memory_optimized) FROM sys.table_types \
+        UNION ALL SELECT CONCAT(OBJECT_NAME(object_id), ' ', name, ' ', bucket_count) FROM sys.hash_indexes WHERE is_primary_key = 0 \
+        UNION ALL SELECT CONCAT(Id, Code, Amount) FROM dbo.Fast ORDER BY t";
+    let (was, is) = (values(a.rows(facts).await), values(b.rows(facts).await));
+    assert_eq!(was, is);
+
+    // An import of more rows, all of them or none.
+    let (path, mut i) = import(&a.name, "Fast", b"Code,Amount\nc,7.5\nd,8\n");
+    i.create = false;
+    let columns = s.import_columns(&a.name, "dbo", "Fast").await.unwrap().unwrap();
+    let one =
+        |c: &meta::TableColumn| Some(ImportColumn { name: c.name.clone(), ty: c.ty.clone(), nullable: c.nullable, identity: c.identity });
+    i.columns = columns.iter().filter(|c| c.name != "Id").map(one).collect();
+    let filled = s.import(&i, &Work::default()).await.map_err(|e| e.to_string());
+    std::fs::remove_file(path).unwrap();
+    let (path, mut j) = import(&a.name, "Fast", b"Code,Amount\ne,1\na,2\n");
+    (j.create, j.columns) = (false, i.columns.clone());
+    let twice = s.import(&j, &Work::default()).await.map_err(|e| e.to_string());
+    std::fs::remove_file(path).unwrap();
+    let count = values(a.rows("SELECT COUNT(*) AS n FROM dbo.Fast").await);
+
+    // The designer opens it, and says why it changes nothing.
+    let id: i32 = a.rows("SELECT OBJECT_ID('dbo.Fast') AS id").await[0][0].1.as_ref().unwrap().parse().unwrap();
+    let old = s.details(&a.name, id).await.unwrap();
+    let mut d = Design::of(&old);
+    assert_eq!(d.changes(&old).unwrap().script, "");
+    d.fields.push(Field { name: "Note".into(), type_name: "nvarchar(50)".into(), nullable: true, ..Default::default() });
+    let refused = d.changes(&old).unwrap_err().join(" ");
+    assert!(old.unsupported.is_empty(), "{:?}", old.unsupported);
+    // So does a comparison.
+    b.run("ALTER TABLE dbo.Fast ADD Note nvarchar(50) NULL").await;
+    let (near, left) = bring_nearer(&a, &mut b).await;
+    println!("{near}\n{left:?}");
+    let still = values(b.rows("SELECT COUNT(*) AS n FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Fast') AND name = 'Note'").await);
+    a.drop().await;
+    b.drop().await;
+    assert_eq!(filled, Ok(2));
+    assert!(twice.is_err(), "{twice:?}");
+    assert_eq!(count, [["4"]]);
+    assert!(refused.contains("memory-optimized"), "{refused}");
+    assert!(near.contains("memory-optimized") && !near.contains("BEGIN TRANSACTION"), "{near}");
+    assert_eq!((left.len(), still), (1, vec![vec!["1".to_string()]]), "{left:?}");
+}
+
+/// A job that one server sends to another: `TEST_SQL_SERVER` is the master, and
+/// `TEST_SQL_TARGET` has been enlisted there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a master server and a target, see TEST_SQL_TARGET"]
+async fn a_job_runs_on_another_server() {
+    let there = std::env::var("TEST_SQL_TARGET").expect("TEST_SQL_TARGET names the target");
+    let mut o = options("msdb");
+    o.server.clone_from(&there);
+    let (master, target) = (Server::new(options(""), None), Server::new(o.clone(), None));
+    let mut c = Connection::connect(&options("msdb"), &Cancel::default(), |_| {}).await.unwrap();
+    let mut t = Connection::connect(&o, &Cancel::default(), |_| {}).await.unwrap();
+    let text = async |c: &mut Connection| {
+        let e = c.run_quietly("SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ServerName'))", &Cancel::default()).await.unwrap();
+        let Some(Event::Results(s)) = e.into_iter().find(|e| matches!(e, Event::Results(_))) else { panic!("no name") };
+        s.full_text(0, 0).unwrap().unwrap()
+    };
+    let (me, other) = (text(&mut c).await, text(&mut t).await);
+    let name = format!("meta_test_{}", std::process::id());
+    let make = format!(
+        "DECLARE @id uniqueidentifier; EXEC dbo.sp_add_job @job_name = N'{name}', @job_id = @id OUTPUT; \
+         EXEC dbo.sp_add_jobstep @job_id = @id, @step_name = N'look', @subsystem = N'TSQL', @command = N'SELECT 1', @database_name = N'tempdb'; \
+         EXEC dbo.sp_add_jobserver @job_id = @id, @server_name = N'{other}';"
+    );
+    c.run_quietly(&make, &Cancel::default()).await.unwrap();
+    // The target asks for its orders once a minute.
+    let hurry =
+        async |t: &mut Connection| t.run_quietly("EXEC dbo.sp_sqlagent_notify @op_type = N'P';", &Cancel::default()).await.map(|_| ());
+    let until = async |s: &Server, t: &mut Connection, good: &dyn Fn(&meta::Job, &meta::JobDetails) -> bool| {
+        for n in 0..90 {
+            if let Some(j) = s.jobs().await.unwrap().1.into_iter().find(|j| j.name == name) {
+                let d = s.job_details(&j.id).await.unwrap();
+                if good(&j, &d) {
+                    return Some((j, d));
+                }
+            }
+            if n % 10 == 0 {
+                let _ = hurry(t).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        None
+    };
+    let new = until(&master, &mut t, &|_, _| true).await;
+    let arrived = until(&target, &mut t, &|_, _| true).await;
+    let started = match &new {
+        Some((j, _)) => master.start_job(&j.id).await.map_err(|e| e.to_string()),
+        None => Err("no job".into()),
+    };
+    let ran = until(&target, &mut t, &|j, _| j.last_run.is_some()).await;
+    let told = until(&master, &mut t, &|_, d| d.targets.iter().any(|t| t.last_run.is_some())).await;
+    let gone = c.run_quietly(&format!("EXEC dbo.sp_delete_job @job_name = N'{name}';"), &Cancel::default()).await.map(|_| ());
+    println!("master {me}, target {other}\n{new:#?}\n{arrived:#?}\n{started:?}\n{ran:#?}\n{told:#?}\n{gone:?}");
+    let (new, arrived, ran, told) = (new.unwrap(), arrived.unwrap(), ran.unwrap(), told.unwrap());
+    assert_eq!((new.0.sent_out, new.0.master.as_deref(), new.1.targets.len()), (true, None, 1));
+    assert!(new.1.targets[0].server.eq_ignore_ascii_case(&other) && new.1.targets[0].last_run.is_none());
+    assert!(!arrived.0.sent_out && arrived.1.targets.is_empty());
+    assert!(arrived.0.master.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&me)), "{:?}", arrived.0.master);
+    started.unwrap();
+    assert_eq!((ran.0.last, told.1.targets[0].last), (JobOutcome::Succeeded, JobOutcome::Succeeded));
+}

@@ -96,18 +96,20 @@ impl Script {
         }
         let mut s = Self { table, set, statements: vec![], checks: vec![], letters: vec![], patience: PATIENCE };
         let t = s.table.clone();
+        // In a transaction the server wants to be told how such a table is read.
+        let hint = if t.in_memory { " WITH (SNAPSHOT)" } else { "" };
         // First what goes away, so that its values are free for others.
         for row in &changes.deleted {
             let key = s.place(*row).map_err(|e| (Some(Change::Delete(*row)), e))?;
             s.check(*row, &key);
-            s.add(Change::Delete(*row), format!("DELETE FROM {}\nWHERE {key};", t.name));
+            s.add(Change::Delete(*row), format!("DELETE FROM {}{hint}\nWHERE {key};", t.name));
         }
         for (row, values) in changes.updated.iter().filter(|(r, _)| !changes.deleted.contains(r)) {
             let change = Change::Update(*row);
             let key = s.place(*row).map_err(|e| (Some(change), e))?;
             s.check(*row, &key);
             let set: Vec<String> = s.assign(change, values)?.into_iter().map(|(n, v)| format!("{n} = {v}")).collect();
-            s.add(change, format!("UPDATE {}\nSET {}\nWHERE {key};", t.name, set.join(",\n    ")));
+            s.add(change, format!("UPDATE {}{hint}\nSET {}\nWHERE {key};", t.name, set.join(",\n    ")));
         }
         for (i, values) in changes.added.iter().enumerate() {
             let change = Change::Insert(i);
@@ -176,8 +178,11 @@ impl Script {
     }
 
     fn check(&mut self, row: u64, key: &str) {
-        // The lock keeps everybody out until the change is written.
-        let sql = format!("SELECT {}\nFROM {} WITH (UPDLOCK, HOLDLOCK)\nWHERE {key};", self.table.columns(), self.table.name);
+        // The lock keeps everybody out until the change is written. A memory-optimized
+        // table has none: whoever changes a row that somebody else has changed since our
+        // transaction began is refused by the server.
+        let hint = if self.table.in_memory { "SNAPSHOT" } else { "UPDLOCK, HOLDLOCK" };
+        let sql = format!("SELECT {}\nFROM {} WITH ({hint})\nWHERE {key};", self.table.columns(), self.table.name);
         self.checks.push(Check { row, sql });
     }
 
@@ -315,6 +320,10 @@ fn explain(e: &Error) -> String {
     match e {
         Error::Server(m) if m.iter().any(|m| m.number == 1222) => {
             "Another connection has locked the row and did not let go of it in time.".into()
+        }
+        // Only memory-optimized tables say these.
+        Error::Server(m) if m.iter().any(|m| matches!(m.number, 41301 | 41302 | 41305 | 41325)) => {
+            "Another connection changed the same rows at the same moment. Read them again and try once more.".into()
         }
         e => e.to_string(),
     }

@@ -609,6 +609,8 @@ Not checked yet:
 
 | Date | Decision |
 |---|---|
+| 2027-01-01 | What LocalDB cannot do is tested on a whole SQL Server 2019 and 2022, which GitHub installs on a computer of its own (`.github/workflows/servers.yml`): encryption, memory-optimized tables, compression, the Agent, and jobs sent to a second server. Its items are ticked when it has passed |
+| 2027-01-01 | Memory-optimized tables have no locks and cannot be changed in a transaction. So their rows are edited `WITH (SNAPSHOT)`, where the server refuses whoever comes second, and the designer and the comparison say why they change nothing, instead of leaving half a change behind. Scripts make them, and table types of this kind, as what they are; a type became an ordinary one before, without a word |
 | 2027-01-01 | `tools/hand` goes through the checklist on a Windows desktop that nobody sees, with real file dialogs. It found what tests with simulated windows cannot: a percentage that was cut off, and "1 numbers were kept" |
 | 2027-01-01 | The share of a query in Query Store is that of all queries in the period, worked out by the server. It was that of the 500 in the list, and so far too high on a busy server. The status line says how many there are |
 | 2027-01-01 | `USE` of a database that the same script makes is not underlined. The server looks for it even with `PARSEONLY` |

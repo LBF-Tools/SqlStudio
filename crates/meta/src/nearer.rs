@@ -44,6 +44,14 @@ impl Server {
         if !unseen.is_empty() {
             return Ok(Nearer { left: unseen, ..Default::default() });
         }
+        if old.table.memory.is_some() || wanted.table.memory.is_some() {
+            let why = if old.table.memory.is_some() == wanted.table.memory.is_some() {
+                "it is memory-optimized, and the server does not change such a table in a transaction"
+            } else {
+                "only one of them is memory-optimized"
+            };
+            return Ok(Nearer { left: vec![why.into()], ..Default::default() });
+        }
         let held = self.held(database, id).await?;
         let mut left = vec![];
 

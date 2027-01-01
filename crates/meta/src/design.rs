@@ -326,6 +326,9 @@ impl Design {
         }
         let mut wrong = self.mistakes();
         let before = Self::of(old);
+        if old.table.memory.is_some() && *self != before {
+            return Err(vec![IN_MEMORY.into()]);
+        }
         let was = |f: &Field| f.from.as_ref().and_then(|n| before.fields.iter().zip(&old.columns).find(|o| o.0.name == *n));
         let table = before.quoted();
         let mut s = Steps::default();
@@ -634,6 +637,10 @@ impl Design {
         Ok(s)
     }
 }
+
+/// The server does not change such a table in a transaction. Without one, a change that
+/// fails halfway would stay half done.
+const IN_MEMORY: &str = "This table is memory-optimized. The server changes such a table only step by step, without a way back if a later step fails, so it cannot be changed here. Use ALTER TABLE in a query.";
 
 /// All of it or nothing. A failing `sp_rename` does not end a batch by itself.
 pub(crate) fn wrap(steps: &[String]) -> String {
