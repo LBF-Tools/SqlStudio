@@ -1123,6 +1123,16 @@ async fn query_store_says_what_took_long() {
          CREATE PROCEDURE dbo.Slow AS SELECT COUNT(*) AS n FROM dbo.T a JOIN dbo.T b ON b.Id = a.Id % 50;",
     )
     .await;
+    // It is on at once, but only keeps what runs a moment later.
+    for n in 0..100 {
+        db.run("SELECT COUNT(*) AS probe FROM sys.schemas").await;
+        let seen = values(db.rows("SELECT COUNT(*) AS n FROM sys.query_store_query_text WHERE query_sql_text LIKE '%AS probe%' AND query_sql_text NOT LIKE '%LIKE%'").await);
+        if seen != [["0"]] {
+            break;
+        }
+        assert!(n < 99, "Query Store keeps nothing");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let find = "SELECT n AS found FROM dbo.T WHERE Id = 77";
     for _ in 0..3 {
         db.run("EXEC dbo.Slow").await;
@@ -2880,7 +2890,7 @@ async fn memory_optimized_tables_stay_what_they_are() {
     // Names of the server and of types have different collations.
     let facts = "SELECT CONCAT(t.name, ' ', t.is_memory_optimized, ' ', t.durability_desc, ' ', t.temporal_type) COLLATE Latin1_General_BIN2 AS t FROM sys.tables t \
         UNION ALL SELECT CONCAT(name, ' ', is_memory_optimized) COLLATE Latin1_General_BIN2 FROM sys.table_types \
-        UNION ALL SELECT CONCAT(OBJECT_NAME(object_id), ' ', name, ' ', bucket_count) COLLATE Latin1_General_BIN2 FROM sys.hash_indexes WHERE is_primary_key = 0 \
+        UNION ALL SELECT CONCAT(OBJECT_NAME(h.object_id), ' ', h.name, ' ', h.bucket_count) COLLATE Latin1_General_BIN2 FROM sys.hash_indexes h JOIN sys.tables t ON t.object_id = h.object_id WHERE h.is_primary_key = 0 \
         UNION ALL SELECT CONCAT(Id, Code, Amount) COLLATE Latin1_General_BIN2 FROM dbo.Fast ORDER BY t";
     let (was, is) = (values(a.rows(facts).await), values(b.rows(facts).await));
     assert_eq!(was, is);
