@@ -88,7 +88,7 @@ jobs:
             }
           }
 
-      - name: Ports, and one server as the master of the other
+      - name: Ports and sign-in
         env:
           NUMBER: ${{ matrix.number }}
         run: |
@@ -97,11 +97,17 @@ jobs:
           foreach ($i in @{ id = 'MSSQLSERVER'; port = '1433' }, @{ id = 'TARGET'; port = '1435' }) {
             $ip = "$root\MSSQL$env:NUMBER.$($i.id)\MSSQLServer\SuperSocketNetLib\Tcp\IPAll"
             Set-ItemProperty $ip TcpPort $i.port; Set-ItemProperty $ip TcpDynamicPorts ''
+            # The tests make logins of their own, with passwords that they make up. `sa` stays off.
+            Set-ItemProperty "$root\MSSQL$env:NUMBER.$($i.id)\MSSQLServer" LoginMode 2 -Type DWord
           }
           # The Agent wants a trusted certificate of the master, unless it is told otherwise.
           Set-ItemProperty "$root\MSSQL$env:NUMBER.TARGET\SQLServerAgent" MsxEncryptChannelOptions 0 -Type DWord
           Restart-Service MSSQLSERVER, 'MSSQL$TARGET' -Force
           Start-Service SQLSERVERAGENT, 'SQLAgent$TARGET'
+
+      - name: One server as the master of the other
+        run: |
+          $ErrorActionPreference = 'Stop'
           function Ask($server, $sql) {
             $c = New-Object System.Data.SqlClient.SqlConnection "Server=$server;Integrated Security=true;Connect Timeout=60"
             $c.Open(); $q = $c.CreateCommand(); $q.CommandText = $sql; $q.CommandTimeout = 120
@@ -109,11 +115,13 @@ jobs:
           }
           Ask 'localhost,1433' 'SELECT @@VERSION'
           Ask 'localhost,1435' 'SELECT @@VERSION'
+          Ask 'localhost,1433' "EXEC msdb.dbo.sp_add_operator @name = N'MSXOperator';"
           Start-Sleep 10
           Ask 'localhost,1435' "EXEC msdb.dbo.sp_msx_enlist @msx_server_name = N'$env:COMPUTERNAME', @location = N'here';"
           "Enlisted: " + (Ask 'localhost,1433' 'SELECT MAX(server_name) FROM msdb.dbo.systargetservers')
 
       - name: Encryption with the certificate that the server made up
+        if: always()
         env:
           TEST_SQL_SERVER: localhost,1433
         run: cargo test --locked -p tds --test encryption -- --ignored --nocapture
@@ -143,7 +151,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $c = New-SelfSignedCertificate -DnsName localhost, $env:COMPUTERNAME -CertStoreLocation Cert:\LocalMachine\My -KeySpec KeyExchange -Provider 'Microsoft RSA SChannel Cryptographic Provider'
-          Export-Certificate $c -FilePath C:\sql\own.cer | Out-Null
+          Export-Certificate -Cert $c -FilePath C:\sql\own.cer | Out-Null
           Import-Certificate C:\sql\own.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
           Set-ItemProperty "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\MSSQL$env:NUMBER.MSSQLSERVER\MSSQLServer\SuperSocketNetLib" Certificate $c.Thumbprint.ToLower()
           Restart-Service MSSQLSERVER -Force

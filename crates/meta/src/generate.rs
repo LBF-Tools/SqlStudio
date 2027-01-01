@@ -592,7 +592,9 @@ impl Server {
             return Ok(());
         }
         let list: Vec<String> = columns.iter().map(|c| quote(&c.name)).collect();
-        let sql = format!("SELECT {} FROM {}", list.join(", "), d.quoted());
+        // Everything here reads uncommitted, which these tables refuse. They have no locks anyway.
+        let hint = if d.table.memory.is_some() { " WITH (SNAPSHOT)" } else { "" };
+        let sql = format!("SELECT {} FROM {}{hint}", list.join(", "), d.quoted());
         let mut lease = self.lease(database).await?;
         let events = read_rows(&mut lease, &sql, progress).await?;
         drop(lease);
